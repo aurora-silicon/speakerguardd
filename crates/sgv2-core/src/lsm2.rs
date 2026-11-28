@@ -2148,7 +2148,18 @@ impl Unit {
             0,
             1.0,
             vlim,
-            &|req, _| velocity_band_gains(&c.vb, &c.vcar, 0, vlim, 1.0, c.vel_active, req, vfloor),
+            &|req, _, apply_floor| {
+                velocity_band_gains(
+                    &c.vb,
+                    &c.vcar,
+                    0,
+                    vlim,
+                    1.0,
+                    c.vel_active,
+                    req,
+                    if apply_floor { vfloor } else { 0.0 },
+                )
+            },
             [1.0; BANDS],
         );
         if used_fallback {
@@ -2380,8 +2391,8 @@ fn enforce_fast_axes(
     vfirst: usize,
     sg: f32,
     vlim_g: f32,
-    solve_vel: &impl Fn([f32; BANDS], bool) -> [f32; BANDS],
-    mut req: [f32; BANDS],
+    solve_vel: &impl Fn([f32; BANDS], bool, bool) -> [f32; BANDS],
+    req: [f32; BANDS],
 ) -> ([f32; BANDS], bool) {
     let all = (0, BANDS);
     let disp_room = 0.25 * (c.disp_limit as f32 - c.disp_bound_new).max(0.0);
@@ -2392,37 +2403,51 @@ fn enforce_fast_axes(
         disp_on && (modeled_velocity_peak(&c.db, &c.rd, 0, sg, r) > c.disp_limit as f32 || disp_pass(*r) != *r)
     };
     let vel_bad = |r: &[f32; BANDS]| {
-        vel_on && modeled_velocity_peak(&c.vb, &c.vcar, vfirst, sg, r) > vlim_g && solve_vel(*r, false) != *r
+        vel_on && modeled_velocity_peak(&c.vb, &c.vcar, vfirst, sg, r) > vlim_g && solve_vel(*r, false, false) != *r
     };
     let peak_bad = |r: &[f32; BANDS]| peak_on && modeled_velocity_peak(&c.peak_ab, &[], 0, sg, r) > c.amp_limit as f32;
     let all_ok = |r: &[f32; BANDS]| !disp_bad(r) && !vel_bad(r) && !peak_bad(r);
 
-    for _ in 0..16 {
-        let prev = req;
-        if disp_on {
-            req = disp_pass(req);
+    let run_passes = |mut r: [f32; BANDS], max_iters: usize, apply_floor: bool, record_cut: bool| -> [f32; BANDS] {
+        for _ in 0..max_iters {
+            let prev = r;
+            if disp_on {
+                r = disp_pass(r);
+            }
+            if vel_on && modeled_velocity_peak(&c.vb, &c.vcar, vfirst, sg, &r) > vlim_g {
+                r = solve_vel(r, record_cut, apply_floor);
+            }
+            if peak_on && modeled_velocity_peak(&c.peak_ab, &[], 0, sg, &r) > c.amp_limit as f32 {
+                r = velocity_band_gains(&c.peak_ab, &[], 0, c.amp_limit as f32, sg, all, r, 0.0);
+            }
+            if r == prev {
+                break;
+            }
         }
-        if vel_on && modeled_velocity_peak(&c.vb, &c.vcar, vfirst, sg, &req) > vlim_g {
-            req = solve_vel(req, true);
-        }
-        if peak_on && modeled_velocity_peak(&c.peak_ab, &[], 0, sg, &req) > c.amp_limit as f32 {
-            req = velocity_band_gains(&c.peak_ab, &[], 0, c.amp_limit as f32, sg, all, req, 0.0);
-        }
-        if req == prev {
-            break;
-        }
-    }
+        r
+    };
+
+    let req = run_passes(req, 16, true, true);
     if all_ok(&req) {
         return (req, false);
     }
 
     let vfloor = c.vel_floor as f32 / sg;
     let is_vel_active = |k: usize| vel_on && k >= c.vel_active.0 && k < c.vel_active.1;
-    let floor_lo: [f32; BANDS] = core::array::from_fn(|k| if is_vel_active(k) { req[k].min(vfloor) } else { 0.0 });
+    let need_non_vel_cuts = disp_bad(&req) || peak_bad(&req);
+    let floor_lo: [f32; BANDS] = core::array::from_fn(|k| {
+        if is_vel_active(k) {
+            req[k].min(vfloor)
+        } else if need_non_vel_cuts {
+            0.0
+        } else {
+            req[k]
+        }
+    });
     let floor_req: [f32; BANDS] = core::array::from_fn(|k| {
         if is_vel_active(k) {
             req[k].min(vfloor)
-        } else if disp_on || peak_on {
+        } else if need_non_vel_cuts {
             0.0
         } else {
             req[k]
@@ -2817,7 +2842,7 @@ fn enforce_fast_axes(
     // `[lo, req]`, check whether `disp_on`/`peak_on` can be satisfied while
     // `solve_vel` leaves the solution unchanged (e.g. pinning active velocity
     // bands at `lo`).
-    let find_feasible_in_box_vel_pin = |lo: [f32; BANDS], hi: [f32; BANDS]| -> BoxSearch {
+    let find_feasible_in_box_vel_pin = |lo: [f32; BANDS], hi: [f32; BANDS], apply_floor: bool| -> BoxSearch {
         let hi_all_pinned: [f32; BANDS] = core::array::from_fn(|k| if is_vel_active(k) { lo[k] } else { hi[k] });
         match find_feasible_linear_box(lo, hi_all_pinned, disp_on, false, peak_on) {
             BoxSearch::Feasible(f) if all_ok(&f) => return BoxSearch::Feasible(f),
@@ -2877,7 +2902,7 @@ fn enforce_fast_axes(
         }
 
         let mut visited = 0u32;
-        dfs(0, &mut visited, lo, hi, c.vel_active, &all_ok, solve_vel, &|b_lo, b_hi| {
+        dfs(0, &mut visited, lo, hi, c.vel_active, &all_ok, &|r, rc| solve_vel(r, rc, apply_floor), &|b_lo, b_hi| {
             find_feasible_linear_box(b_lo, b_hi, disp_on, false, peak_on)
         })
     };
@@ -2891,14 +2916,23 @@ fn enforce_fast_axes(
             BoxSearch::Feasible(feasible) => return (bisect(feasible, req), true),
             BoxSearch::Infeasible | BoxSearch::Undecided => {}
         }
-        match find_feasible_in_box_vel_pin(floor_lo, req) {
+        match find_feasible_in_box_vel_pin(floor_lo, req, true) {
             BoxSearch::Feasible(feasible) => return (bisect(feasible, req), true),
             BoxSearch::Infeasible | BoxSearch::Undecided => {}
         }
     }
 
     // No verified feasible point was found in `[floor_lo, req]` (or velocity
-    // floor is inactive); allow below-floor cuts to satisfy `disp_on`/`peak_on`.
+    // floor is inactive). First try the alternating water-fill passes without
+    // `vel_floor` so floor-limited velocity violations cut only `c.vel_active`
+    // without touching ignored bands; if that still leaves a limit violated,
+    // allow `keep_floor` and the box search to satisfy all enabled limits.
+    if vel_on && vfloor > 0.0 {
+        let unfloored = run_passes(req, 64, false, true);
+        if all_ok(&unfloored) {
+            return (unfloored, true);
+        }
+    }
     let mut keep_floor = floor_req;
     for _ in 0..16 {
         let prev = keep_floor;
@@ -2912,19 +2946,35 @@ fn enforce_fast_axes(
             break;
         }
     }
-    let out = if all_ok(&keep_floor) {
-        bisect(keep_floor, req)
-    } else if let BoxSearch::Feasible(feasible) = find_feasible_linear_box([0.0; BANDS], req, disp_on, vel_on, peak_on)
-    {
-        bisect(feasible, req)
-    } else if vel_on {
-        if let BoxSearch::Feasible(feasible) = find_feasible_in_box_vel_pin([0.0; BANDS], req) {
-            bisect(feasible, req)
+    if all_ok(&keep_floor) {
+        return (bisect(keep_floor, req), true);
+    }
+    let vel_active_lo: [f32; BANDS] = core::array::from_fn(|k| if is_vel_active(k) { 0.0 } else { req[k] });
+    let below_lo: [f32; BANDS] =
+        core::array::from_fn(|k| if is_vel_active(k) || need_non_vel_cuts { 0.0 } else { req[k] });
+    let try_box = |lo_box: [f32; BANDS]| -> Option<[f32; BANDS]> {
+        if let BoxSearch::Feasible(feasible) = find_feasible_linear_box(lo_box, req, disp_on, vel_on, peak_on) {
+            return Some(bisect(feasible, req));
+        }
+        if vel_on {
+            if let BoxSearch::Feasible(feasible) = find_feasible_in_box_vel_pin(lo_box, req, false) {
+                return Some(bisect(feasible, req));
+            }
+        }
+        None
+    };
+    let out = if vel_on && vel_active_lo != below_lo {
+        if let Some(found) = try_box(vel_active_lo) {
+            found
+        } else if let Some(found) = try_box(below_lo) {
+            found
         } else if all_ok(&[0.0; BANDS]) {
             bisect([0.0; BANDS], req)
         } else {
             [0.0; BANDS]
         }
+    } else if let Some(found) = try_box(below_lo) {
+        found
     } else if all_ok(&[0.0; BANDS]) {
         bisect([0.0; BANDS], req)
     } else {
@@ -3534,9 +3584,10 @@ impl Run {
                              mut r: [f32; BANDS],
                              start_episode: bool,
                              record_cut: bool,
-                             active: (usize, usize)|
+                             active: (usize, usize),
+                             apply_floor: bool|
              -> [f32; BANDS] {
-                let vfloor = c.vel_floor as f32 / sg;
+                let vfloor = if apply_floor { c.vel_floor as f32 / sg } else { 0.0 };
                 let ordinary = velocity_band_gains(&c.vb, &c.vcar, vfirst, vlim_g, sg, active, r, vfloor);
                 let ordinary_cut = (c.vel_active.0..c.vel_active.1).any(|k| ordinary[k] < r[k]);
                 let retained = if stream_ready && c.vel_bound_ready {
@@ -3559,9 +3610,10 @@ impl Run {
                 }
                 let q = if retained_episode.get() { retained } else { ordinary };
                 for k in c.vel_active.0..c.vel_active.1 {
-                    // MaxVelocityAttenuation bounds the cut on every
-                    // solve, the retarget solve included.
-                    let v = (sg * q[k]).max(c.vel_floor as f32) / sg;
+                    // MaxVelocityAttenuation bounds the cut on the floored
+                    // solves; the unfloored fallback (`apply_floor = false`)
+                    // is allowed below it when the floor cannot meet `vlim`.
+                    let v = if apply_floor { (sg * q[k]).max(c.vel_floor as f32) / sg } else { q[k] };
                     if record_cut {
                         velocity_cut.set(velocity_cut.get() || v < r[k]);
                     }
@@ -3587,7 +3639,7 @@ impl Run {
                     );
                 }
                 if vel_on {
-                    r = solve_vel(c, r, true, true, all);
+                    r = solve_vel(c, r, true, true, all, true);
                 }
                 if peak_on {
                     r = velocity_band_gains(&c.peak_ab, &[], 0, c.amp_limit as f32, sg, all, r, 0.0);
@@ -3648,7 +3700,7 @@ impl Run {
                     vfirst,
                     sg,
                     vlim_g,
-                    &|r, record_cut| solve_vel(c, r, false, record_cut, c.vel_active),
+                    &|r, record_cut, apply_floor| solve_vel(c, r, false, record_cut, c.vel_active, apply_floor),
                     req,
                 );
                 req = verified;
@@ -4707,7 +4759,18 @@ mod fault_tests {
             0,
             sg,
             vlim_g,
-            &|req, _| velocity_band_gains(&c.vb, &c.vcar, 0, vlim_g, sg, c.vel_active, req, vfloor),
+            &|req, _, apply_floor| {
+                velocity_band_gains(
+                    &c.vb,
+                    &c.vcar,
+                    0,
+                    vlim_g,
+                    sg,
+                    c.vel_active,
+                    req,
+                    if apply_floor { vfloor } else { 0.0 },
+                )
+            },
             [1.0; BANDS],
         );
         assert!(used_fallback, "expected fallback entry after 16 passes exhausted");
@@ -4764,7 +4827,18 @@ mod fault_tests {
             0,
             sg,
             vlim_g,
-            &|req, _| velocity_band_gains(&c.vb, &c.vcar, 0, vlim_g, sg, c.vel_active, req, vfloor),
+            &|req, _, apply_floor| {
+                velocity_band_gains(
+                    &c.vb,
+                    &c.vcar,
+                    0,
+                    vlim_g,
+                    sg,
+                    c.vel_active,
+                    req,
+                    if apply_floor { vfloor } else { 0.0 },
+                )
+            },
             [1.0; BANDS],
         );
         assert!(used_fallback, "expected fallback entry after 16 passes exhausted");
@@ -4787,7 +4861,18 @@ mod fault_tests {
             0,
             sg,
             vlim_g,
-            &|req, _| velocity_band_gains(&c.vb, &c.vcar, 0, vlim_g, sg, c.vel_active, req, sliver_vfloor),
+            &|req, _, apply_floor| {
+                velocity_band_gains(
+                    &c.vb,
+                    &c.vcar,
+                    0,
+                    vlim_g,
+                    sg,
+                    c.vel_active,
+                    req,
+                    if apply_floor { sliver_vfloor } else { 0.0 },
+                )
+            },
             [1.0; BANDS],
         );
         assert!(used_sliver, "expected fallback entry on thin-sliver disp/peak fixture");
@@ -4816,7 +4901,18 @@ mod fault_tests {
             0,
             sg,
             vlim_g,
-            &|req, _| velocity_band_gains(&c.vb, &c.vcar, 0, vlim_g, sg, c.vel_active, req, round_vfloor),
+            &|req, _, apply_floor| {
+                velocity_band_gains(
+                    &c.vb,
+                    &c.vcar,
+                    0,
+                    vlim_g,
+                    sg,
+                    c.vel_active,
+                    req,
+                    if apply_floor { round_vfloor } else { 0.0 },
+                )
+            },
             [1.0; BANDS],
         );
         assert!(used_round, "expected fallback entry on f32-rounding disp/peak fixture");
@@ -4877,7 +4973,18 @@ mod fault_tests {
             0,
             sg,
             vlim_g,
-            &|req, _| velocity_band_gains(&c.vb, &c.vcar, 0, vlim_g, sg, c.vel_active, req, vfloor),
+            &|req, _, apply_floor| {
+                velocity_band_gains(
+                    &c.vb,
+                    &c.vcar,
+                    0,
+                    vlim_g,
+                    sg,
+                    c.vel_active,
+                    req,
+                    if apply_floor { vfloor } else { 0.0 },
+                )
+            },
             [1.0; BANDS],
         );
         assert!(used_fallback, "expected fallback entry when BoxSearch::Undecided");
