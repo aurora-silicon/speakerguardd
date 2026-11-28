@@ -1035,12 +1035,16 @@ fn velocity_retry_re_enforces_displacement_limit() {
 
 #[test]
 fn fast_axis_fallback_enforces_limits_when_retry_budget_exhausted() {
-    // S4c: Exercise both (1) multi-axis streaming protection on `Unit` with a
-    // feasible velocity floor (`>= 0.99 * floor`) and (2) `enforce_fast_axes`
-    // fallback entry when 16 passes exhaust on coupled cancelling axes,
-    // including the `2a - 1.9b` / `-1.996a + 1.9b` floor-preserving case and
-    // a truly floor-infeasible case that permits below-floor cuts only after
-    // `[floor, req]` is shown infeasible.
+    // S4c: Exercise (1) multi-axis streaming protection on `Unit` with a
+    // feasible velocity floor (`vlim = 1.20`, `6 dB` floor `0.5011872` holds
+    // `>= 0.99 * floor` while all three fast axes engage), (1b) the tighter
+    // `vlim = 1.05` fixture on the same signal where the `6 dB` floor is
+    // infeasible because `200 Hz` is velocity-ignored and holding `vlim = 1.05`
+    // requires cutting active band 1 to `~0.364 < 0.5011872`, and (2)
+    // `enforce_fast_axes` fallback entry when 16 passes exhaust on coupled
+    // cancelling axes, including the `2a - 1.9b` / `-1.996a + 1.9b`
+    // floor-preserving case and a truly floor-infeasible case that permits
+    // below-floor cuts only after `[floor, req]` is shown infeasible.
     let mut x = vec![0.0f32; 24_000];
     let f0 = 200.0f64;
     let sig: Vec<f32> = (0..(0.6 * RATE as f64) as usize)
@@ -1052,40 +1056,48 @@ fn fast_axis_fallback_enforces_limits_when_retry_budget_exhausted() {
     x.extend(sig);
     x.extend(vec![0.0; 4800]);
 
-    let mut p = only([true, true, true, false, true]);
-    let db = 6.0f32;
-    let floor = 10f32.powf(-db / 20.0);
-    for c in &mut p.ch[..2] {
-        c.band_center_hz = [200.0, 600.0, 1200.0, 2400.0, 5000.0];
-        c.amplitude_limit = 0.85;
-        c.displacement_limit = 0.00055;
-        c.velocity_limit = [1.20, 1.20, 1.20];
-        c.max_velocity_attenuation_db = db;
-    }
-    let mut u = Unit::new(p);
-    let vfs = p.ch[0].volts_full_scale as f64;
-    let settle = 24_000 + LATENCY + 256 * 2;
-    let mut dout = TestMotionModel::disp(&p.ch[0], RATE as f64);
-    let mut vout = TestVelModel::new(&p.ch[0], RATE as f64);
-    let (mut max_amp, mut max_disp, mut max_vel) = (0.0f32, 0.0f64, 0.0f64);
-    let mut min_active_gain = f32::MAX;
-    for (bi, block) in x.chunks(256).enumerate() {
-        let out = run(&mut u, &[block.to_vec(), block.to_vec()], block.len());
-        let t = tel(&u).channels[0];
-        for &g in &t.band_gain[1..4] {
-            min_active_gain = min_active_gain.min(g * t.gain);
+    let run_multiaxis = |vlim_val: f32| {
+        let mut p = only([true, true, true, false, true]);
+        let db = 6.0f32;
+        let floor = 10f32.powf(-db / 20.0);
+        for c in &mut p.ch[..2] {
+            c.band_center_hz = [200.0, 600.0, 1200.0, 2400.0, 5000.0];
+            c.amplitude_limit = 0.85;
+            c.displacement_limit = 0.00055;
+            c.velocity_limit = [vlim_val, vlim_val, vlim_val];
+            c.max_velocity_attenuation_db = db;
         }
-        for (j, &y) in out[0].iter().enumerate() {
-            let idx = bi * 256 + j;
-            let d = dout.step(vfs * y as f64).abs();
-            let v = vout.step(vfs * y as f64).abs();
-            if idx >= settle {
-                max_amp = max_amp.max(y.abs());
-                max_disp = max_disp.max(d);
-                max_vel = max_vel.max(v);
+        let mut u = Unit::new(p);
+        let vfs = p.ch[0].volts_full_scale as f64;
+        let settle = 24_000 + LATENCY + 256 * 2;
+        let mut dout = TestMotionModel::disp(&p.ch[0], RATE as f64);
+        let mut vout = TestVelModel::new(&p.ch[0], RATE as f64);
+        let (mut max_amp, mut max_disp, mut max_vel) = (0.0f32, 0.0f64, 0.0f64);
+        let mut min_active_gain = f32::MAX;
+        let mut min_vel_axis_gain = f32::MAX;
+        for (bi, block) in x.chunks(256).enumerate() {
+            let out = run(&mut u, &[block.to_vec(), block.to_vec()], block.len());
+            let t = tel(&u).channels[0];
+            for &g in &t.band_gain[1..4] {
+                min_active_gain = min_active_gain.min(g * t.gain);
+            }
+            min_vel_axis_gain = min_vel_axis_gain.min(t.axis_gain[2]);
+            for (j, &y) in out[0].iter().enumerate() {
+                let idx = bi * 256 + j;
+                let d = dout.step(vfs * y as f64).abs();
+                let v = vout.step(vfs * y as f64).abs();
+                if idx >= settle {
+                    max_amp = max_amp.max(y.abs());
+                    max_disp = max_disp.max(d);
+                    max_vel = max_vel.max(v);
+                }
             }
         }
-    }
+        (p, floor, min_active_gain, min_vel_axis_gain, max_amp, max_disp, max_vel)
+    };
+
+    let (p, floor, min_active_gain, min_vel_axis_gain, max_amp, max_disp, max_vel) = run_multiaxis(1.20);
+    assert!(min_vel_axis_gain < 1.0, "expected velocity axis to engage at vlim=1.20, got {min_vel_axis_gain}");
     assert!(
         min_active_gain >= 0.99 * floor * (1.0 - 1e-5),
         "active band gain {min_active_gain} dropped below feasible velocity floor {floor}"
@@ -1100,6 +1112,23 @@ fn fast_axis_fallback_enforces_limits_when_retry_budget_exhausted() {
         max_vel <= p.ch[0].velocity_limit[0] as f64 * 1.02,
         "steady velocity {max_vel:.4} exceeded {} (min active gain {min_active_gain}, floor {floor})",
         p.ch[0].velocity_limit[0]
+    );
+
+    // Restoring the tighter `vlim = 1.05` on the same fixture makes the 6 dB
+    // floor (`0.5011872`) infeasible because the velocity-ignored 200 Hz band
+    // plus floor-pinned 600 Hz band exceeds `1.05`; `enforce_fast_axes` must
+    // drop active band 1 below the floor (`~0.364`) to satisfy `vlim = 1.05`.
+    let (p_tight, floor_tight, min_active_tight, _, max_amp_tight, max_disp_tight, max_vel_tight) = run_multiaxis(1.05);
+    assert!(
+        min_active_tight < floor_tight,
+        "expected infeasible 6 dB floor ({floor_tight}) at vlim=1.05 to cut below floor, got {min_active_tight}"
+    );
+    assert!(max_amp_tight <= p_tight.ch[0].amplitude_limit, "tight peak {max_amp_tight:.4}");
+    assert!(max_disp_tight <= p_tight.ch[0].displacement_limit as f64 * 1.02, "tight disp {max_disp_tight:.6}");
+    assert!(
+        max_vel_tight <= p_tight.ch[0].velocity_limit[0] as f64 * 1.02,
+        "tight steady velocity {max_vel_tight:.4} exceeded {}",
+        p_tight.ch[0].velocity_limit[0]
     );
 
     // 1) Coupled displacement (2a - 1.9b) and sample peak (-1.996a + 1.9b) on
@@ -1224,6 +1253,29 @@ fn fast_axis_fallback_enforces_limits_when_retry_budget_exhausted() {
     assert!((2.0 * got_below[1] - 1.9 * got_below[2]).abs() <= 0.0012, "{got_below:?}");
     assert!((-1.996 * got_below[1] + 1.9 * got_below[2]).abs() <= 0.0012, "{got_below:?}");
     assert!(got_below[1] < 0.7 && got_below[1] > 0.0, "{got_below:?}");
+
+    // 4) Unfloored velocity solver 1-ULP stall: `2.0 - 1.5 = 0.5` against
+    // `vlim = 0.49999997` stalls `velocity_band_gains` at `[1.0; 5]`; fallback
+    // must still trigger based on modeled peak and cut to `<= vlim`.
+    let vlim_stall = f32::from_bits(0.5f32.to_bits() - 1);
+    let mut probe_vel = Unit::new(only([false, false, true, false, true]));
+    assert!(!probe_vel.is_failsafe());
+    for (i, vel_floor) in [0.5f64, 1.0f64].into_iter().enumerate() {
+        let (got_stall, used_stall) = probe_vel.fast_axis_probe(
+            0,
+            [0.0; BANDS],
+            [0.0, 2.0, -1.5, 0.0, 0.0],
+            [0.0; BANDS],
+            1.0,
+            vlim_stall,
+            1.0,
+            vel_floor,
+        );
+        assert!(used_stall, "expected fallback entry on unfloored velocity stall (vel_floor={vel_floor})");
+        assert_eq!(probe_vel.fast_axis_fallback_count(0), (i + 1) as u64);
+        let peak_stall = (2.0f32 * got_stall[1]) - (1.5f32 * got_stall[2]);
+        assert!(peak_stall.abs() <= vlim_stall, "vel_floor={vel_floor}: peak {peak_stall:.9} > {vlim_stall:.9}");
+    }
 }
 
 #[test]

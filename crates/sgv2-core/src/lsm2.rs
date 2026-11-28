@@ -2402,9 +2402,23 @@ fn enforce_fast_axes(
     let disp_bad = |r: &[f32; BANDS]| {
         disp_on && (modeled_velocity_peak(&c.db, &c.rd, 0, sg, r) > c.disp_limit as f32 || disp_pass(*r) != *r)
     };
-    let vel_bad = |r: &[f32; BANDS]| {
-        vel_on && modeled_velocity_peak(&c.vb, &c.vcar, vfirst, sg, r) > vlim_g && solve_vel(*r, false, false) != *r
+    let vel_reducible = |r: &[f32; BANDS]| {
+        let n = c.vb[0].len();
+        for i in vfirst..n {
+            let mut y = if c.vcar.is_empty() { 0.0f32 } else { c.vcar[i] };
+            for k in 0..BANDS {
+                y += (r[k] * sg) * c.vb[k][i];
+            }
+            if y.abs() > vlim_g {
+                let sign = if y >= 0.0 { 1.0f32 } else { -1.0 };
+                if (c.vel_active.0..c.vel_active.1).any(|k| r[k] > 0.0 && (sign * sg) * c.vb[k][i] > 0.0) {
+                    return true;
+                }
+            }
+        }
+        false
     };
+    let vel_bad = |r: &[f32; BANDS]| vel_on && vel_reducible(r);
     let peak_bad = |r: &[f32; BANDS]| peak_on && modeled_velocity_peak(&c.peak_ab, &[], 0, sg, r) > c.amp_limit as f32;
     let all_ok = |r: &[f32; BANDS]| !disp_bad(r) && !vel_bad(r) && !peak_bad(r);
 
@@ -4991,5 +5005,88 @@ mod fault_tests {
         assert!(modeled_velocity_peak(&c.db, &c.rd, 0, sg, &got) <= c.disp_limit as f32, "{got:?}");
         assert!(modeled_velocity_peak(&c.peak_ab, &[], 0, sg, &got) <= c.amp_limit as f32, "{got:?}");
         assert!(got[1] > 0.0 && got[2] > 0.0 && got[1] < vfloor, "{got:?}");
+    }
+
+    #[test]
+    fn fast_axis_fallback_triggers_when_unfloored_solver_stalls_over_vlim() {
+        let mut p = params();
+        p.control_sample_peak = 0;
+        p.control_displacement = 0;
+        p.control_velocity = 1;
+        let mut u = Unit::new(p);
+        let r = u.run.as_mut().unwrap();
+        let od = r.od;
+        let c = &mut r.ch[0];
+        c.vel_active = (1, 4);
+        c.vcar.fill(0.0);
+        for b in &mut c.vb {
+            b.fill(0.0);
+        }
+        // `2.0 - 1.5 = 0.5 > 0.49999997`, where `0.49999997 - (-1.5)` rounds to
+        // `2.0` in binary32 so `velocity_band_gains` stalls at `[1.0; 5]`, even
+        // unfloored, whereas stepping band 1 down by 1 ULP gives `0.49999988`.
+        c.vb[1].fill(2.0);
+        c.vb[2].fill(-1.5);
+
+        let vlim_g = f32::from_bits(0.5f32.to_bits() - 1); // 0.49999997
+        assert_eq!(vlim_g, 0.499_999_97);
+        let sg = 1.0f32;
+        assert_eq!(velocity_band_gains(&c.vb, &c.vcar, 0, vlim_g, sg, c.vel_active, [1.0; BANDS], 0.0), [1.0; BANDS]);
+
+        for vel_floor in [0.5f64, 1.0f64] {
+            c.vel_floor = vel_floor;
+            let vfloor = vel_floor as f32 / sg;
+            let (got, used_fallback) = enforce_fast_axes(
+                c,
+                false,
+                true,
+                false,
+                od,
+                0,
+                sg,
+                vlim_g,
+                &|req, _, apply_floor| {
+                    velocity_band_gains(
+                        &c.vb,
+                        &c.vcar,
+                        0,
+                        vlim_g,
+                        sg,
+                        c.vel_active,
+                        req,
+                        if apply_floor { vfloor } else { 0.0 },
+                    )
+                },
+                [1.0; BANDS],
+            );
+            assert!(used_fallback, "expected fallback entry for vel_floor={vel_floor}");
+            let peak = modeled_velocity_peak(&c.vb, &c.vcar, 0, sg, &got);
+            assert!(peak <= vlim_g, "vel_floor={vel_floor}: peak {peak:.9} > {vlim_g:.9}, got {got:?}");
+        }
+
+        // An over-limit velocity violation solely in an ignored band (`band 0`)
+        // cannot be reduced by `c.vel_active = (1, 4)` and must not trigger
+        // fallback or attenuate the ignored band.
+        for b in &mut c.vb {
+            b.fill(0.0);
+        }
+        c.vb[0].fill(1.0);
+        c.vel_floor = 0.5;
+        let (got_ignored, used_ignored) = enforce_fast_axes(
+            c,
+            false,
+            true,
+            false,
+            od,
+            0,
+            sg,
+            0.5,
+            &|req, _, apply_floor| {
+                velocity_band_gains(&c.vb, &c.vcar, 0, 0.5, sg, c.vel_active, req, if apply_floor { 0.5 } else { 0.0 })
+            },
+            [1.0; BANDS],
+        );
+        assert!(!used_ignored, "ignored-band-only violation must not enter fallback");
+        assert_eq!(got_ignored, [1.0; BANDS]);
     }
 }
