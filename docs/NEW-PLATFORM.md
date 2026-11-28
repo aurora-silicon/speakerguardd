@@ -9,7 +9,7 @@ hand-written template and with nobody at the machine.
 
 | Item | Automatic? | What a new Mac needs |
 |---|---|---|
-| Protection unit | per type | spp3, atsp and lsm2 are at parity in the shipped policy; LSID is pending. |
+| Protection unit | per type | spp3, atsp, lsm2 and LSID's static class are at parity in the shipped policy. |
 | Kernel driver | no | A `macaudio` match entry and a device tree for the board. |
 | Tuning | yes | The installer collects the Mac's tuning bundle. |
 | Parameter blob | yes | Compiled and bound at boot by `speakerguardd-provision`. The compiler has no table of boards. |
@@ -17,7 +17,7 @@ hand-written template and with nobody at the machine.
 | Fleet gate | derived | `gate.json` supplies build-wide `units_at_parity` and deny/override policy; current compilation, own-Mac provenance and silent self-check records qualify the board automatically. |
 | Channel map and V/I order | yes | Derived from the device tree and the tuning, then checked by the self-check (MCA and AOP paths; the J700 is derived but cannot be proven silently). |
 | PipeWire and WirePlumber files | yes | Generated from the self-check's record. |
-| Machine description | yes | Derived from the device tree (`wiring.describe`): the machine key, card id, model, amp and sense counts, plugin variant, speaker format and buffering (per transport driver); the self-check confirms the card id and the format against ALSA. There is no `machines.json`. |
+| Machine description | yes | Built from the speaker path's capabilities (`wiring.probe`, [CAPABILITIES.md](CAPABILITIES.md)): the machine key, model, amp and sense counts, plugin variant, speaker format and buffering (per transport driver) from the device tree, and the card id from the running card bound to the device tree's sound node; the self-check checks the format against ALSA. Every value carries its source (`wiring.py caps`). There is no `machines.json`. |
 | Supervisor | yes, for SN012776 and MAX98360A amps | Takes its machine description from the self-check's record; there is no table of boards. |
 | LV2 plugin variant | 2, 4 or 6 amps | Any other amp count needs a new variant. |
 | Voicing (the stages before protection) | yes | A new board compiles its own full chain; an unsupported graph fails closed. |
@@ -155,9 +155,10 @@ test root, and `--bundle` names another tuning source.
 
 ## 5. The fleet gate (`speakerguardd-gate`)
 
-Distributions install v2 on every Mac beside the older daemons
-(speakerguardd 0.1 and speakersafetyd). The gate is the `ExecCondition=` of
-both, so exactly one stack runs on a board:
+speakerguardd v2 is the only speaker protection. The gate is the
+`ExecCondition=` of its units; there is no fallback to an older daemon
+(speakerguardd 0.1, speakersafetyd), and no unit of this tree starts,
+enables or hands the speakers to one:
 
 - v2 runs when every protection type in the Mac's own tuning graph compiles
   without refusals and appears in this build's `units_at_parity`, the silent
@@ -165,11 +166,19 @@ both, so exactly one stack runs on a board:
   verified installer extraction names this board and this individual Mac's
   unit ID from its own macOS. A new blob or kernel requires a fresh check.
   The kernel must expose the v2 interface ("Speaker Protection").
-- the older daemons run only on kernels without that interface. On a v2
-  kernel, an unqualified board stays muted at the kernel's floor.
+- anywhere else no speaker daemon runs: an unqualified board, or a kernel
+  without the v2 interface, stays at the kernel's own limit. On a dual
+  kernel ("Speaker Protection Interface") v2 also needs the upgrade's
+  setting (aurora-speaker-upgrade); without it nothing runs and the
+  kernel's volume lock holds the speakers.
+- `speakerguardd-gate legacy` is still accepted and always answers no, so
+  a leftover `legacy-gate.conf` drop-in from an older package skips the
+  older daemon instead of starting it.
 
-The primary unit and any LSID companion are checked separately: `lsid` is
-not at parity, so K114/K116 (AID49/50) remain muted. Parity is a property of
+The primary unit and any LSID companion are checked separately: `lsid` is at
+parity only where the compiler releases the companion on its static model
+(the four-lane J713/J813 and the six-lane K114/K116 tunings, docs/LSID.md);
+any other companion compiles muted and fails provisioning. Parity is a property of
 the unit implementation in the build, never of a board. There is no board
 allowlist. `denied_boards` and `board_overrides` (`allow` or `deny`) are
 policy data; deny wins, and an explicit allow cannot bypass any proof.
@@ -307,6 +316,11 @@ on the J413. A boot that has a valid record only checks the binding.
    build (including LSID when present).
 3. Confirm the amp count has an LV2 variant (1, 2, 4 or 6), and the speaker
    link's CPU DAI driver is in `wiring.py` TRANSPORTS.
+   If the kernel lifts the speaker under the lease only to a fixed ceiling
+   below 0 dB (`macaudio` spk_fixed_ceiling: the J873g), nothing is added:
+   the card reports it as the amp volumes' TLV maximum under the grant, and
+   the supervisor grants only while every amp sits exactly there.
+   `gate.json` `operating_volume_cap_db` can only lower that ceiling.
 4. The installer collects the tuning on this Mac's own macOS with board and
    unit provenance. Provisioning compiles and binds it, the first-boot
    silent self-check derives and proves the wiring, and the graph is

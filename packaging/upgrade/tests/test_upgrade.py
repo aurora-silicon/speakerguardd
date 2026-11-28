@@ -3,7 +3,8 @@ import base64, contextlib, hashlib, json, os, plistlib, struct, sys, unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
-from aurora_speaker_upgrade import aea_ro, collect  # noqa: E402
+from aurora_speaker_upgrade import collect  # noqa: E402
+from aurora_speaker_upgrade.asahi_firmware import aea_ro  # noqa: E402
 
 
 def fixture(name):
@@ -167,59 +168,15 @@ class SpeakerId(unittest.TestCase):
         self.assertIsNone(at.probe_speaker_id(collect.FakeRun(I(), "25C56", None)))
 
 
-class UnknownSpeakerIdGoesToRoute3(unittest.TestCase):
-    """An AID that selects its tuning by speaker ID, with no speaker ID from
-    the boot chain: routes 1 and 2 read the same tuning and cannot select
-    it, but the macOS collection (route 3) records the ID and must still be
-    tried."""
-
-    def test_route3_after_unknown_speaker_id(self):
-        import tempfile, types
-        from unittest import mock
-        from aurora_speaker_upgrade import upgrade as up
-        from aurora_speaker_upgrade.asahi_firmware import audio_tuning as at
-        tried = []
-        unit = "u" * 64
-        bundle = {at.MANIFEST: json.dumps({"unit_id": unit, "aid": "AID40", "macos_build": "26A428",
-                                           "speaker_id": 3}).encode()}
-
-        def r0(identity, a):
-            tried.append("0")
-            raise collect.CollectError("no installer bundle on this Mac")
-
-        def r1(identity, a, spid, known, scratch):
-            tried.append("1")
-            raise collect.SpeakerIdUnknown("AID40 selects its speaker tuning by speaker ID")
-
-        def r2(identity, a, spid, known, scratch):
-            tried.append("2")
-            return bundle, {"route": "2", "source": "ipsw"}
-
-        def r3(identity, a):
-            tried.append("3")
-            return bundle, {"route": "3", "source": "collection"}
-
-        with tempfile.TemporaryDirectory() as d:
-            a = types.SimpleNamespace(route="auto", chosen=None, installer_dirs=[], scratch=d, collection="c.tar.gz")
-            ident = types.SimpleNamespace(unit=unit)
-            with mock.patch.object(up, "speaker_id_source", return_value=(None, False, None)), \
-                    mock.patch.object(up, "route0", r0), mock.patch.object(up, "route1", r1), \
-                    mock.patch.object(up, "route2", r2), mock.patch.object(up, "route3", r3):
-                b, prov = up.acquire(ident, a)
-        self.assertEqual(tried, ["0", "1", "3"])
-        self.assertEqual(prov["route"], "3")
-        self.assertEqual(prov["speaker_id"], 3)
-
-
 class RecordsThisReaderDoesNotRead(unittest.TestCase):
-    """A collection made by the installer's collector while it wrote the
-    BuzzKill matrix by default (aurora-installer#119): this speakerguardd's
-    tuning reader refuses the unknown `buzzkill_quadrature` key, so the tool
-    stores the bundle without it."""
+    """A record a newer installer writes before this speakerguardd reads it
+    (UNREAD_RECORDS) is dropped with its file; `buzzkill_quadrature`, which
+    speakerguardd v2 reads since #244, is kept."""
 
     BIN = "buzzkill-quadrature.bin"
+    FUTURE = {"future_record": "future-record.bin"}
 
-    def manifest(self, buzzkill):
+    def manifest(self, buzzkill, future=False):
         from aurora_speaker_upgrade.asahi_firmware import audio_tuning as at
         doc = {"schema": 2, "kind": "aurora-audio-tuning", "aid": "AID36", "acoustic_id": 36,
                "unit_id": "u" * 64, "board": "j999", "macos_build": "00A000", "complete": True,
@@ -230,73 +187,75 @@ class RecordsThisReaderDoesNotRead(unittest.TestCase):
             doc["buzzkill_quadrature"] = {"path": self.BIN, "bytes": 80, "sha256": "0" * 64,
                                           "version": 1, "format": "f32le-sos4-output-major",
                                           "sections": 4}
+        if future:
+            doc["future_record"] = {"path": "future-record.bin", "bytes": 4, "sha256": "0" * 64}
         return at.MANIFEST, json.dumps(doc, indent=2, sort_keys=True).encode("utf-8")
 
-    def bundle(self, buzzkill, with_file=True):
-        name, data = self.manifest(buzzkill)
+    def bundle(self, buzzkill, future=False, with_file=True):
+        name, data = self.manifest(buzzkill, future)
         b = {name: data, "AID36/a.plist": b"abc", "lsm2-mask-lattice.bin": b"L" * 800}
-        if buzzkill and with_file:
+        if buzzkill:
             b[self.BIN] = b"\x01" * 80
+        if future and with_file:
+            b["future-record.bin"] = b"FFFF"
         return b
 
-    def test_the_record_and_its_file_are_dropped(self):
-        b, dropped = collect.for_this_reader(self.bundle(True))
-        self.assertEqual(dropped, ["buzzkill_quadrature"])
-        # Exactly the bundle the collector writes without the matrix.
-        self.assertEqual(b, self.bundle(False))
-
-    def test_the_vendored_collector_keeps_the_record_without_its_file(self):
-        # The vendored collector predates the record: it carries the
-        # manifest unchanged but not the file the record names.
-        b, dropped = collect.for_this_reader(self.bundle(True, with_file=False))
-        self.assertEqual(dropped, ["buzzkill_quadrature"])
-        self.assertEqual(b, self.bundle(False))
-
-    def test_a_bundle_without_them_is_unchanged(self):
-        plain = self.bundle(False)
+    def test_the_buzzkill_matrix_is_kept(self):
+        self.assertNotIn("buzzkill_quadrature", collect.UNREAD_RECORDS)
+        plain = self.bundle(True)
         b, dropped = collect.for_this_reader(plain)
         self.assertIs(b, plain)
         self.assertEqual(dropped, [])
 
-    def test_a_malformed_record_refuses(self):
+    def test_an_unread_record_and_its_file_are_dropped(self):
+        from unittest import mock
+        with mock.patch.dict(collect.UNREAD_RECORDS, self.FUTURE):
+            b, dropped = collect.for_this_reader(self.bundle(True, future=True))
+            self.assertEqual(dropped, ["future_record"])
+            self.assertEqual(b, self.bundle(True))
+            b, dropped = collect.for_this_reader(self.bundle(True, future=True, with_file=False))
+            self.assertEqual(dropped, ["future_record"])
+            self.assertEqual(b, self.bundle(True))
+
+    def test_a_malformed_unread_record_refuses(self):
+        from unittest import mock
         from aurora_speaker_upgrade.asahi_firmware import audio_tuning as at
-        b = self.bundle(True)
+        b = self.bundle(False, future=True)
         m = json.loads(b[at.MANIFEST])
-        m["buzzkill_quadrature"]["path"] = "AID36/a.plist"
+        m["future_record"]["path"] = "AID36/a.plist"
         b[at.MANIFEST] = json.dumps(m).encode()
-        with self.assertRaises(collect.CollectError):
+        with mock.patch.dict(collect.UNREAD_RECORDS, self.FUTURE), self.assertRaises(collect.CollectError):
             collect.for_this_reader(b)
 
-    def test_acquire_stores_a_route3_collection_without_it(self):
-        import tempfile, types
-        from unittest import mock
-        from aurora_speaker_upgrade import upgrade as up
+def buzz_strip(subtype=0x62757A6B, kind=0x61756678, fmt=plistlib.FMT_BINARY):
+    """A strip naming one Audio Unit, the way the tuning's strips do."""
+    return plistlib.dumps({"Boxes": [{"unit": {"type": kind, "subtype": subtype, "manufacturer": "appl"}}]},
+                          fmt=fmt)
+
+
+class BuzzUnit(unittest.TestCase):
+    """has_buzz_unit: whether the tuning's graph names a BuzzKill unit."""
+
+    def test_integer_fourccs(self):
+        self.assertTrue(collect.has_buzz_unit({"AID1/s.austrip": buzz_strip()}))
+
+    def test_string_fourccs(self):
+        self.assertTrue(collect.has_buzz_unit({"AID1/s.austrip": buzz_strip("buzk", "aufx", plistlib.FMT_XML)}))
+
+    def test_other_units_and_files(self):
+        self.assertFalse(collect.has_buzz_unit({
+            "AID1/s.austrip": buzz_strip(subtype=0x7662656E),       # vben
+            "AID1/t.austrip": buzz_strip(kind=0x61756D78),          # aumx/buzk
+            "lsm2-mask-lattice.bin": b"buzk" * 200,                  # not a property list
+        }))
+
+    def test_the_manifest_is_not_read(self):
         from aurora_speaker_upgrade.asahi_firmware import audio_tuning as at
-
-        def r0(identity, a):
-            raise collect.CollectError("no installer bundle on this Mac")
-
-        def r3(identity, a):
-            return self.bundle(True, with_file=False), {"route": "3", "source": "collection"}
-
-        with tempfile.TemporaryDirectory() as d:
-            a = types.SimpleNamespace(route="auto", chosen=None, installer_dirs=[], scratch=d,
-                                      collection="c.tar.gz")
-            ident = types.SimpleNamespace(unit="u" * 64)
-            with mock.patch.object(up, "speaker_id_source", return_value=(None, False, None)), \
-                    mock.patch.object(up, "route0", r0), \
-                    mock.patch.object(up, "route1", mock.Mock(side_effect=collect.CollectError("x"))), \
-                    mock.patch.object(up, "route2", mock.Mock(side_effect=collect.CollectError("y"))), \
-                    mock.patch.object(up, "route3", r3), mock.patch.object(up, "say") as said:
-                b, prov = up.acquire(ident, a)
-        self.assertEqual(prov["route"], "3")
-        self.assertNotIn("buzzkill_quadrature", json.loads(b[at.MANIFEST]))
-        self.assertEqual(b, self.bundle(False))
-        self.assertTrue(any("buzzkill_quadrature" in c.args[0] for c in said.call_args_list))
+        self.assertFalse(collect.has_buzz_unit({at.MANIFEST: buzz_strip()}))
 
 
 class DualKernelRun(unittest.TestCase):
-    """cmd_run on a dual kernel (linux 98cb6a86+): legacy stops, the tuning
+    """cmd_run on a dual kernel (linux 98cb6a86+): any older daemon stops, the tuning
     compiles, the interface goes to the lease right before the self-check
     (which makes this kernel's hardware record with --switch-interface, then
     verifies), and only then the setting is written and v2 restarted."""
@@ -315,7 +274,10 @@ class DualKernelRun(unittest.TestCase):
         self.assertEqual(names.count("session_stop"), 1)
         self.assertEqual(names.count("session_start"), 1)
 
-    def test_rollback_starts_the_session_on_the_legacy_graph(self):
+    def test_refusal_leaves_the_speakers_at_the_floor(self):
+        """A refused switch stops v2 and brings the session back on the
+        distribution's graph; it never writes the volume lock back and never
+        starts an older daemon."""
         calls, rc, iface = self.dual_run(verify_rc=1)
         self.assertEqual(rc, "refused")
         self.assertIsNone(iface)
@@ -323,11 +285,17 @@ class DualKernelRun(unittest.TestCase):
         i = names.index
         last = len(names) - 1 - names[::-1].index("session_start")
         self.assertLess(i("session_stop"), i("iface"))
-        legacy = calls.index(("iface", "Speaker Volume Unlock"))
-        self.assertLess(legacy, last)
+        self.assertLess(calls.index(("systemctl", "stop", "speakerguardd-v2.service")), last)
         self.assertLess(names.index("speakerguardd-provision deactivate"), last)
-        self.assertLess(last, i("legacy_start"))
+        self.assertNotIn(("iface", "Speaker Volume Unlock"), calls)
         self.assertNotIn(("systemctl", "restart", "speakerguardd-v2.service"), calls)
+        self.assert_no_older_start(calls)
+
+    def assert_no_older_start(self, calls):
+        for c in calls:
+            if c[0] == "systemctl" and c[1] in ("start", "restart", "enable", "unmask", "reset-failed"):
+                self.assertNotIn("speakersafetyd", " ".join(c), c)
+                self.assertNotEqual(c[-1], "speakerguardd.service", c)
 
     def test_session_that_will_not_stop_refuses_before_the_switch(self):
         calls, rc, iface = self.dual_run(session_stop_ok=False)
@@ -335,8 +303,8 @@ class DualKernelRun(unittest.TestCase):
         names = self.names(calls)
         self.assertNotIn(("iface", "Speaker Protection"), calls)
         self.assertNotIn("speakerguardd-selfcheck run", names)
-        self.assertIn("legacy_start", names)
         self.assertIn("session_start", names)
+        self.assert_no_older_start(calls)
 
     def test_session_stop_timeout_is_a_refusal(self):
         import subprocess
@@ -395,7 +363,8 @@ class DualKernelRun(unittest.TestCase):
             with contextlib.ExitStack() as es:
                 es.enter_context(mock.patch.object(up.collect, "Identity", Ident))
                 es.enter_context(mock.patch.object(up, "interface_mode", return_value=("dual", "1")))
-                es.enter_context(mock.patch.object(up, "acquire", return_value=({}, {"route": 1, "aid": "AID9"})))
+                es.enter_context(mock.patch.object(up, "card_identity", return_value="AppleJ316"))
+                es.enter_context(mock.patch.object(up, "acquire", return_value=({}, {"source": "ipsw", "aid": "AID9"})))
                 es.enter_context(mock.patch.object(up, "digest", return_value="dg"))
                 es.enter_context(mock.patch.object(up.Store, "put_bundle", lambda self, b: None))
                 es.enter_context(mock.patch.object(up.Store, "read_bundle", lambda self: None))
@@ -403,9 +372,7 @@ class DualKernelRun(unittest.TestCase):
                 es.enter_context(mock.patch.object(up, "V2_CONF", conf))
                 es.enter_context(mock.patch.object(up, "tool", lambda name: "/x/" + name))
                 es.enter_context(mock.patch.object(up, "run", run))
-                es.enter_context(mock.patch.object(up, "legacy_stop", lambda: calls.append(("legacy_stop",))))
-                es.enter_context(mock.patch.object(up, "legacy_start", lambda: calls.append(("legacy_start",))))
-                es.enter_context(mock.patch.object(up, "pcm_settle", lambda card: True))
+                es.enter_context(mock.patch.object(up, "older_stop", lambda: calls.append(("older_stop",))))
                 es.enter_context(mock.patch.object(up, "session_stop", stop))
                 es.enter_context(mock.patch.object(up, "session_start", lambda: calls.append(("session_start",))))
                 es.enter_context(mock.patch.object(up, "interface_set", lambda card, v: calls.append(("iface", v))))
@@ -424,7 +391,7 @@ class DualKernelRun(unittest.TestCase):
         calls, rc, _ = self.dual_run()
         names = self.names(calls)
         i = names.index
-        self.assertLess(i("legacy_stop"), i("speakerguardd-provision run"))
+        self.assertLess(i("older_stop"), i("speakerguardd-provision run"))
         self.assertLess(i("speakerguardd-provision run"), i("iface"))
         self.assertLess(i("iface"), i("speakerguardd-selfcheck run"))
         self.assertLess(i("speakerguardd-selfcheck run"), i("speakerguardd-selfcheck verify"))
@@ -499,6 +466,24 @@ class BootRefusalRecord(unittest.TestCase):
         self.assertRegex(k, r"^[0-9a-f]{64}$")
         self.assertNotEqual(k, self.saved[2](types.SimpleNamespace(unit="u2")))
 
+    def test_stage2_repair_retries_a_refusal_without_a_kernel_update(self):
+        from subprocess import CompletedProcess
+        from unittest.mock import patch
+
+        up = self.up
+        up.refusal_key = self.saved[2]
+        result = CompletedProcess([], 0, "1234567890abcdef\n")
+        with patch.object(up, "tool", return_value="/fixture/selfcheck"), patch.object(up, "run", return_value=result):
+            with self.assertRaises(up.Refused):
+                up.cmd_run(self.a(True))
+            self.assertEqual(up.cmd_run(self.a(True)), up.EXIT_OK)
+            self.assertEqual(self.calls, 1)
+            result.stdout = "fedcba0987654321\n"
+            self.result = "pass"
+            self.assertEqual(up.cmd_run(self.a(True)), up.EXIT_OK)
+            self.assertEqual(self.calls, 2)
+            self.assertFalse(os.path.exists(os.path.join(self.dir, "refused.json")))
+
 
 class V2Umask(unittest.TestCase):
     def test_v2_programs_run_with_the_units_umask(self):
@@ -562,37 +547,12 @@ class ConfigDirPermissions(unittest.TestCase):
             os.umask(old)
 
 
-class LegacyStart(unittest.TestCase):
-    """RC8 E2E B2: a revert starts the older daemon the packaged udev rules
-    want for the sense PCM, never every installed one (speakerguardd 0.1
-    on an M2 exits 78/CONFIG)."""
+class NoOlderDaemon(unittest.TestCase):
+    """speakerguardd v2 is the only speaker protection: when a switch does
+    not go through, nothing starts an older daemon (speakersafetyd,
+    speakerguardd 0.1) and the volume lock is never written back."""
 
-    def test_only_the_wanted_unit(self):
-        import types
-        from unittest import mock
-        from aurora_speaker_upgrade import upgrade as up
-        props = {"/dev/snd/pcmC0D2c": "DEVNAME=/dev/snd/pcmC0D2c\nSYSTEMD_WANTS=speakersafetyd.service\n",
-                 "/dev/snd/pcmC1D0c": "DEVNAME=/dev/snd/pcmC1D0c\n"}
-        calls = []
-
-        def run(argv, **kw):
-            out = props.get(argv[-1], "") if argv[:2] == ["udevadm", "info"] else ""
-            return types.SimpleNamespace(returncode=0, stdout=out, stderr="")
-        with mock.patch.object(up, "run", run), mock.patch.object(up.glob, "glob", lambda p: sorted(props)), \
-                mock.patch.object(up, "v2_unit", return_value="speakerguardd-v2.service"), \
-                mock.patch.object(up, "systemctl", lambda *a: calls.append(a) or types.SimpleNamespace(returncode=0)):
-            self.assertEqual(up.legacy_wanted(), ["speakersafetyd.service"])
-            up.legacy_start()
-        started = [a[-1] for a in calls if a[0] == "start"]
-        self.assertEqual(started, ["speakersafetyd.service"])
-
-
-class RevertSettle(unittest.TestCase):
-    """A same-boot revert on a dual kernel restarts the seat user's
-    PipeWire, waits until the speaker PCMs keep their state, and only then
-    starts the older daemon, so the two never configure the I2S at once."""
-
-    def test_order(self):
+    def floor(self, mode, at_boot):
         import types
         from unittest import mock
         from aurora_speaker_upgrade import upgrade as up
@@ -603,55 +563,48 @@ class RevertSettle(unittest.TestCase):
                 mock.patch.object(up, "graph_deactivate", lambda: order.append(("graph_deactivate",))), \
                 mock.patch.object(up, "session_stop", lambda: order.append(("session_stop",))), \
                 mock.patch.object(up, "session_start", lambda: order.append(("session_start",))), \
-                mock.patch.object(up, "pcm_settle", lambda card: order.append(("settle", card)) or True), \
-                mock.patch.object(up, "legacy_start", lambda: order.append(("legacy_start",))), \
+                mock.patch.object(up, "starts_at_boot", lambda u: at_boot), \
                 mock.patch.object(up, "v2_unit", return_value="speakerguardd-v2.service"), \
                 mock.patch.object(up, "PROVISION_CONF", "/nonexistent/sgb6-provision.conf"):
-            up.back_to_legacy(store, {}, "dual", "AppleJ316")
-        names = [o[0] for o in order]
-        self.assertEqual(names[0], "session_stop")
-        self.assertEqual(order[1], ("systemctl", "stop", "speakerguardd-v2.service"))
-        self.assertEqual(names[-5:], ["interface", "graph_deactivate", "session_start", "settle", "legacy_start"])
-        self.assertIn(("settle", "AppleJ316"), order)
+            up.back_to_floor(store, {}, mode, "AppleJ316")
+        return order
 
-    def test_settle_waits_for_a_steady_state(self):
+    def test_dual_kernel(self):
+        order = self.floor("dual", True)
+        self.assertEqual(order, [("session_stop",), ("systemctl", "stop", "speakerguardd-v2.service"),
+                                 ("graph_deactivate",), ("session_start",)])
+
+    def test_v2_only_kernel(self):
+        # v2 as it ran before (the installer's bundle), never anything else
+        self.assertEqual(self.floor("v2-only", True), [("systemctl", "restart", "speakerguardd-v2.service")])
+        self.assertEqual(self.floor("v2-only", False), [])
+
+    def test_no_code_path_starts_an_older_daemon(self):
+        from aurora_speaker_upgrade import upgrade as up
+        for gone in ("legacy_start", "legacy_wanted", "back_to_legacy", "cmd_revert", "pcm_settle"):
+            self.assertFalse(hasattr(up, gone), gone)
+        with open(up.__file__) as f:
+            src = f.read()
+        self.assertNotIn("interface_set(card, IF_UNLOCK)", src)
+        self.assertNotRegex(src, r'systemctl\("(start|enable|unmask)"[^)]*(speakersafetyd|older)')
+
+    def test_older_stop_only_stops(self):
+        import types
         from unittest import mock
         from aurora_speaker_upgrade import upgrade as up
-        now = [0.0]
-        seq = iter(["closed"] * 3 + ["SETUP", "PREPARED"] + ["RUNNING"] * 100)
-        with mock.patch.object(up, "pcm_states", lambda card: {"p1": next(seq)}), \
-                mock.patch.object(up.time, "monotonic", lambda: now[0]), \
-                mock.patch.object(up.time, "sleep", lambda t: now.__setitem__(0, now[0] + t)):
-            self.assertTrue(up.pcm_settle("AppleJ316", wait=10, quiet=1.5))
-            self.assertGreaterEqual(now[0], 0.4 + 1.5 - 1e-9)
-        flip = iter(["closed", "RUNNING"] * 200)
-        now[0] = 0.0
-        with mock.patch.object(up, "pcm_states", lambda card: {"p1": next(flip)}), \
-                mock.patch.object(up.time, "monotonic", lambda: now[0]), \
-                mock.patch.object(up.time, "sleep", lambda t: now.__setitem__(0, now[0] + t)):
-            self.assertFalse(up.pcm_settle("AppleJ316", wait=2, quiet=1.5))
-
-    def test_pcm_states_reads_proc(self):
-        import tempfile
-        from unittest import mock
-        from aurora_speaker_upgrade import upgrade as up
-        with tempfile.TemporaryDirectory() as d:
-            os.makedirs(f"{d}/pcm1p/sub0")
-            open(f"{d}/pcm1p/sub0/status", "w").write("state: RUNNING\nowner_pid   : 42\n")
-            os.makedirs(f"{d}/pcm0p/sub0")
-            open(f"{d}/pcm0p/sub0/status", "w").write("closed\n")
-            os.makedirs(f"{d}/pcm2c/sub0")
-            open(f"{d}/pcm2c/sub0/status", "w").write("state: SETUP\n")
-            real = up.glob.glob
-            with mock.patch.object(up.glob, "glob", lambda p: real(p.replace("/proc/asound/AppleJ316", d))):
-                self.assertEqual(sorted(up.pcm_states("AppleJ316").values()), ["RUNNING", "SETUP", "closed"])
+        calls = []
+        with mock.patch.object(up, "systemctl", lambda *a: calls.append(a) or types.SimpleNamespace(returncode=0)), \
+                mock.patch.object(up, "v2_unit", return_value="speakerguardd-v2.service"):
+            up.older_stop()
+        self.assertEqual(calls, [("stop", "speakersafetyd.service"), ("stop", "speakerguardd.service")])
 
 
 class CheckKeepsTheInterface(unittest.TestCase):
     """--check is a dry run: on a Mac whose speakers v2 already owns it never
-    lends them to the switch test (that left the kernel on the legacy
-    interface, lease 0 and the speakers at the floor until a reboot), and
-    otherwise the switch test hands back the interface it found."""
+    lends them to the switch test (that left the kernel on the volume lock,
+    lease 0 and the speakers at the floor until a reboot). Otherwise the
+    switch test gives v2's lease back where it found it, and never writes
+    the volume lock: from there the kernel returns by itself."""
 
     def amixer(self, value):
         import types
@@ -664,25 +617,31 @@ class CheckKeepsTheInterface(unittest.TestCase):
     def test_interface_get(self):
         from unittest import mock
         from aurora_speaker_upgrade import upgrade as up
-        for v, want in (("1", up.IF_V2), ("0", up.IF_LEGACY)):
+        for v, want in (("1", up.IF_V2), ("0", up.IF_UNLOCK)):
             with mock.patch.object(up, "run", lambda argv, **kw: self.amixer(v)):
                 self.assertEqual(up.interface_get("AppleJ616"), want)
 
-    def test_switch_test_hands_back_what_it_found(self):
+    def test_switch_test_hands_back_only_the_lease(self):
         import types
         from unittest import mock
         from aurora_speaker_upgrade import upgrade as up
-        sets = []
-        for found in (up.IF_V2, up.IF_LEGACY):
+        sets, ctl = [], []
+        for found, want in ((up.IF_V2, [up.IF_V2]), (up.IF_UNLOCK, []), (None, [])):
             sets.clear()
+            ctl.clear()
             with mock.patch.object(up, "interface_get", return_value=found), \
                     mock.patch.object(up, "interface_set", lambda c, v: sets.append(v)), \
-                    mock.patch.object(up, "legacy_units", return_value=[]), \
+                    mock.patch.object(up, "older_units", return_value=["speakersafetyd.service"]), \
+                    mock.patch.object(up, "systemctl", lambda *a: ctl.append(a) or types.SimpleNamespace(returncode=0)), \
+                    mock.patch.object(up, "session_stop", lambda: None), \
+                    mock.patch.object(up, "session_start", lambda: None), \
                     mock.patch.object(up, "v2_tuning_args", return_value=[]), \
                     mock.patch.object(up, "run", lambda argv, **kw: types.SimpleNamespace(returncode=2, stdout="", stderr="pcm1p stayed in use for 15 s")):
                 res, _ = up.check_hardware("/x/selfcheck", "AppleJ616", "/p", "/s", "/c")
             self.assertEqual(res, "cannot-run")
-            self.assertEqual(sets, [found])
+            self.assertEqual(sets, want, found)
+            # an older daemon that still ran is stopped, and stays stopped
+            self.assertEqual(ctl, [("stop", "speakersafetyd.service")])
 
     def test_check_does_not_take_the_speakers_from_v2(self):
         import types, tempfile
@@ -701,6 +660,7 @@ class CheckKeepsTheInterface(unittest.TestCase):
                 return types.SimpleNamespace(returncode=0, stdout="", stderr="")
             with mock.patch.object(up.collect, "Identity", return_value=ident), \
                     mock.patch.object(up, "interface_mode", return_value=("dual", "AppleJ616")), \
+                    mock.patch.object(up, "card_identity", return_value="AppleJ616"), \
                     mock.patch.object(up, "acquire", return_value=({}, {"route": 0, "source": "test"})), \
                     mock.patch.object(up, "digest", return_value="d"), \
                     mock.patch.object(up.collect, "write_bundle", lambda b, p: os.makedirs(p, exist_ok=True)), \
@@ -737,6 +697,7 @@ class RunRechecksTheLiveState(unittest.TestCase):
         with mock.patch.object(up, "Store", return_value=store), \
                 mock.patch.object(up.collect, "Identity", return_value=types.SimpleNamespace(unit="U1", matches_dt=lambda: True)), \
                 mock.patch.object(up, "interface_mode", return_value=("dual", "AppleJ316")), \
+                mock.patch.object(up, "card_identity", return_value="AppleJ316"), \
                 mock.patch.object(up, "read_text", return_value="v2\n"), \
                 mock.patch.object(up, "v2_owns_speakers", return_value=owns), \
                 mock.patch.object(up, "acquire", side_effect=lambda *x: acquired.append(1) or (_ for _ in ()).throw(up.Retry("stop here"))):
@@ -758,6 +719,123 @@ class RunRechecksTheLiveState(unittest.TestCase):
         self.assertEqual(self.run_with(True, False), (self.up.EXIT_OK, []))
 
 
+
+class BootMigrationNeedsPlaybackRows(unittest.TestCase):
+    """The boot unit moves a speaker to v2 only when protected playback rows
+    (loud step and thermal ramp) are on record for its AID; a silent
+    self-check pass alone does not move it. By hand, `run` still switches."""
+
+    def setUp(self):
+        import tempfile, types
+        from aurora_speaker_upgrade import upgrade as up
+        self.up, self.types = up, types
+        self.dir = tempfile.mkdtemp(prefix="sgup-rows-")
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def gate_file(self, record, covers=("loud-step", "thermal-ramp")):
+        p = os.path.join(self.dir, "gate.json")
+        with open(p, "w") as f:
+            f.write(record if isinstance(record, str) else
+                    json.dumps({"playback_covers": list(covers), "playback_rows": record}))
+        return p
+
+    def row(self, covers, evidence="lab row"):
+        return {"date": "2026-11-23", "board": "j000", "what": "w", "covers": covers, "evidence": evidence}
+
+    def test_proof_needs_every_cover_and_evidence(self):
+        up = self.up
+        both = self.row(["loud-step", "thermal-ramp"])
+        cases = [
+            ({"AID7": [both]}, [both]),
+            ({"AID7": [self.row(["loud-step"]), self.row(["thermal-ramp"])]}, 2),
+            ({"AID7": [self.row(["loud-step"])]}, []),
+            ({"AID7": [self.row(["loud-step", "thermal-ramp"], evidence="")]}, []),
+            ({"AID8": [both]}, []),
+            ({"AID7": [self.row(["loud-step", "thermal-ramp"], evidence=" ")]}, []),
+            ({"AID7": [self.row(["loud-step", "thermal-ramp"], evidence={"x": 1})]}, []),
+            ({"AID7": [self.row([{"a": 1}, "loud-step", "thermal-ramp"])]}, []),
+            ({"AID7": "yes"}, []),
+            (["AID7"], []),
+            ("{not json", []),
+        ]
+        for record, want in cases:
+            got = up.playback_proof(7, paths=(self.gate_file(record),))
+            if isinstance(want, int):
+                self.assertEqual(len(got), want, record)
+            else:
+                self.assertEqual(got, want, record)
+        self.assertEqual(up.playback_proof(7, paths=(self.gate_file({"AID7": [both]}, covers=()),)), [])
+        self.assertEqual(up.playback_proof(7, paths=(self.gate_file({"AID7": [both]}, covers=(["x"],)),)), [])
+        self.assertEqual(up.playback_proof(7, paths=(os.path.join(self.dir, "missing.json"),)), [])
+
+    def run_with(self, at_boot, proven, switched=False, bundle_unit=None):
+        import contextlib, io
+        from unittest import mock
+        up, types = self.up, self.types
+        bundle = {up.audio_tuning.MANIFEST: json.dumps({"unit_id": bundle_unit, "aid": "AID37"})} if bundle_unit else None
+        store = types.SimpleNamespace(state=lambda: {"switched": switched}, interface="/x/interface",
+                                      read_bundle=lambda: bundle)
+        acquired = []
+        ident = types.SimpleNamespace(unit="U1", acoustic=37, matches_dt=lambda: True)
+        with mock.patch.object(up, "Store", return_value=store), \
+                mock.patch.object(up.collect, "Identity", return_value=ident), \
+                mock.patch.object(up, "interface_mode", return_value=("v2-only", "AppleJ713")), \
+                mock.patch.object(up, "card_identity", return_value="AppleJ713"), \
+                mock.patch.object(up, "playback_proof", return_value=[{"evidence": "x"}] if proven else []), \
+                mock.patch.object(up, "acquire", side_effect=lambda *x: acquired.append(1) or (_ for _ in ()).throw(up.Retry("stop here"))):
+            a = types.SimpleNamespace(store="/x", adt=None, at_boot=at_boot)
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                try:
+                    rc = up._cmd_run(a)
+                except up.Retry:
+                    rc = "switching"
+        return rc, acquired, err.getvalue()
+
+    def test_boot_leaves_an_unproven_speaker_alone(self):
+        rc, acquired, err = self.run_with(True, False)
+        self.assertEqual((rc, acquired), (self.up.EXIT_OK, []))
+        self.assertIn("AID37: no protected playback row", err)
+
+    def test_a_switched_record_of_another_unit_does_not_skip_the_rule(self):
+        # A root file system moved from a switched Mac onto another one.
+        rc, acquired, err = self.run_with(True, False, switched=True, bundle_unit="OTHER")
+        self.assertEqual((rc, acquired), (self.up.EXIT_OK, []))
+        self.assertIn("no protected playback row", err)
+
+    def test_boot_moves_a_proven_speaker(self):
+        self.assertEqual(self.run_with(True, True)[:2], ("switching", [1]))
+
+    def test_by_hand_is_not_limited(self):
+        self.assertEqual(self.run_with(False, False)[:2], ("switching", [1]))
+
+    def test_a_new_playback_row_retries_a_refusal(self):
+        import types
+        from unittest import mock
+        up, g = self.up, os.path.join(self.dir, "gate.json")
+        ident = types.SimpleNamespace(unit="u1")
+        with mock.patch.object(up, "GATE", g):
+            self.gate_file({})
+            k1 = up.refusal_key(ident)
+            self.gate_file({"AID37": [self.row(["loud-step", "thermal-ramp"])]})
+            self.assertNotEqual(k1, up.refusal_key(ident))
+
+    def test_reads_the_shipped_gate_data(self):
+        # The source tree's gate.json (installed by speakerguardd-v2 as
+        # /usr/share/speakerguardd/gate.json): AID44, AID12, AID21 and AID37 are proven, AID42 not.
+        up = self.up
+        paths = up.gate_paths()[1:]
+        self.assertTrue(os.path.isfile(paths[0]), paths)
+        self.assertTrue(up.playback_proof(44, paths=paths))
+        self.assertTrue(up.playback_proof(12, paths=paths))
+        self.assertTrue(up.playback_proof(21, paths=paths))
+        self.assertTrue(up.playback_proof(37, paths=paths))
+        self.assertEqual(up.playback_proof(42, paths=paths), [])
+
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -770,9 +848,9 @@ class NoConfirmation(unittest.TestCase):
         import io
         from aurora_speaker_upgrade import upgrade as up
         self.up, self.io = up, io
-        self.saved = (up.cmd_run, up.cmd_check, up.cmd_status, up.cmd_revert, up.locked, os.geteuid, sys.stdin)
+        self.saved = (up.cmd_run, up.cmd_check, up.cmd_status, up.locked, os.geteuid, sys.stdin)
         self.ran = []
-        for name in ("run", "check", "status", "revert"):
+        for name in ("run", "check", "status"):
             setattr(up, f"cmd_{name}", (lambda n: lambda a: self.ran.append(n) or up.EXIT_OK)(name))
         import contextlib
         up.locked = contextlib.nullcontext
@@ -781,7 +859,7 @@ class NoConfirmation(unittest.TestCase):
 
     def tearDown(self):
         up = self.up
-        up.cmd_run, up.cmd_check, up.cmd_status, up.cmd_revert, up.locked, os.geteuid, sys.stdin = self.saved
+        up.cmd_run, up.cmd_check, up.cmd_status, up.locked, os.geteuid, sys.stdin = self.saved
 
     def main(self, *argv):
         import contextlib
@@ -799,8 +877,20 @@ class NoConfirmation(unittest.TestCase):
             self.assertNotIn("PREVIEW", err.upper(), argv)
 
     def test_other_commands_unchanged(self):
-        for argv, name in ((["--check"], "check"), (["status"], "status"), (["--revert"], "revert"),
-                           (["run", "--no-switch"], "run")):
+        for argv, name in ((["--check"], "check"), (["status"], "status"), (["run", "--no-switch"], "run")):
             self.ran.clear()
             rc, _ = self.main(*argv)
             self.assertEqual((rc, self.ran), (self.up.EXIT_OK, [name]), argv)
+
+    def test_revert_is_refused_and_changes_nothing(self):
+        """--revert / --purge went with the older protection: old scripts get
+        a clear refusal (exit 1) and nothing runs, root or not."""
+        for argv in (["--revert"], ["--revert", "--purge"], ["--purge"], ["revert"]):
+            for euid in (0, 1000):
+                os.geteuid = lambda e=euid: e
+                self.ran.clear()
+                rc, err = self.main(*argv)
+                self.assertEqual((rc, self.ran), (self.up.EXIT_REFUSED, []), argv)
+                self.assertIn("--revert was removed", err)
+                self.assertIn("no older one to go back to", err)
+                self.assertIn("Nothing changed", err)
