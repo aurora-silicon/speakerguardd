@@ -64,6 +64,20 @@ boot starts it again wherever the gate qualifies the board.
    same configuration digest over the strips, propstrips and property
    lists, and the same AudioDSP component (SHA-256). Otherwise the tool
    refuses. `status` reports a missing readback. Full presets need none.
+
+   The installer takes the readback only on a macOS whose AudioDSP is the
+   pinned image's (27.2 26B123 and 27.2.1 26B131 share it). A Mac
+   installed from another macOS, or whose readback failed, can take it
+   later without reinstalling: on its macOS 27.2 or 27.2.1, run
+   `python3 macos/collect-lsm2-fill DIR` (from this directory of a
+   speakerguardd checkout; it needs python3, which comes with the
+   Command Line Tools). It writes only `manifest.json` and
+   `lsm2-param-fill.bin` (0600). Copy DIR to Linux (the EFI partition
+   works) and run `sudo aurora-speaker-upgrade run --installer-dir DIR`.
+   The same checks as above apply. The tool keeps an accepted readback in
+   `/var/lib/aurora-speaker-upgrade/lsm2-fill`, which later runs search
+   after the installer's directories. The readback is this Mac's own
+   data: keep it private.
    A bundle that carries a record speakerguardd v2 does not read yet
    (`UNREAD_RECORDS` in `collect.py`; none today) is stored without that
    record and its file, and the tool says so: the tuning reader refuses any

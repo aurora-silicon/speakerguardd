@@ -63,5 +63,77 @@ class FillRouting(unittest.TestCase):
                 self.assertTrue(any("readback" in str(c) for c in say.call_args_list))
 
 
+def readback(path, effect, files):
+    """A synthetic unit that publishes every base ID."""
+    ids = sorted(collect.lsm2_fill.base_ids())
+    return {"unit_version": 0, "component_sha256": "0" * 64,
+            "published": [{"id": i, "name": "", "bits": struct.unpack("<I", struct.pack("<f", 0.25))[0]} for i in ids]}
+
+
+class LaterReadback(unittest.TestCase):
+    """macos/collect-lsm2-fill on the owner's macOS, then --installer-dir on Linux."""
+
+    def macos(self, tunings, out, build="SYN1", pins=("SYN1",)):
+        from aurora_speaker_upgrade import macos_fill
+        with mock.patch.object(collect.audio_tuning, "probe", return_value=((901).to_bytes(4, "little"), None)), \
+             mock.patch.object(collect.audio_tuning, "probe_identity", return_value=("synthetic", "synthetic")), \
+             mock.patch.object(collect.audio_tuning, "os_build", return_value=build):
+            return macos_fill.collect(out, tunings_root=tunings, readback=readback, pins=list(pins))
+
+    def tree(self, root, short=True):
+        strip = old_bundle(short)["AID901/DSP/Strips/generated.austrip"]
+        d = os.path.join(root, "AID901", "DSP", "Strips")
+        os.makedirs(d)
+        with open(os.path.join(d, "generated.austrip"), "wb") as f:
+            f.write(strip)
+        return root
+
+    def test_readback_taken_later_is_attached_and_kept(self):
+        from aurora_speaker_upgrade import macos_fill
+        with tempfile.TemporaryDirectory() as tmp:
+            tunings, out = self.tree(os.path.join(tmp, "Tunings")), os.path.join(tmp, "fill")
+            m = self.macos(tunings, out)
+            self.assertEqual(m["aid"], "AID901")
+            self.assertEqual(sorted(os.listdir(out)), ["lsm2-param-fill.bin", "manifest.json"])
+            self.assertEqual(os.stat(os.path.join(out, "lsm2-param-fill.bin")).st_mode & 0o777, 0o600)
+            bundle = old_bundle()
+            mf = json.loads(bundle[collect.audio_tuning.MANIFEST])
+            mf["macos_build"] = "SYN1"
+            bundle[collect.audio_tuning.MANIFEST] = json.dumps(mf).encode()
+            identity = types.SimpleNamespace(unit="synthetic", board="synthetic", acoustic=901)
+            b, d = up.with_fill(identity, bundle, "0" * 64, [out])
+            self.assertEqual(d, out)
+            self.assertIn(collect.lsm2_fill.NAME, b)
+            # A readback from another AudioDSP component is refused on Linux.
+            with self.assertRaises(up.Refused):
+                up.with_fill(identity, bundle, "1" * 64, [out])
+            store = up.Store(os.path.join(tmp, "store"))
+            os.makedirs(store.root)
+            store.put_fill(out)
+            store.put_fill(out)
+            self.assertEqual(up.with_fill(identity, bundle, "0" * 64, [store.fill_dir])[1], store.fill_dir)
+
+    def test_refuses_an_unpinned_macos_and_skips_complete_presets(self):
+        from aurora_speaker_upgrade import macos_fill
+        with tempfile.TemporaryDirectory() as tmp:
+            tunings = self.tree(os.path.join(tmp, "Tunings"))
+            with self.assertRaises(macos_fill.FillError):
+                self.macos(tunings, os.path.join(tmp, "a"), build="OTHER1")
+            self.assertFalse(os.path.exists(os.path.join(tmp, "a")))
+            full = self.tree(os.path.join(tmp, "Full"), short=False)
+            self.assertIsNone(self.macos(full, os.path.join(tmp, "b")))
+            self.assertFalse(os.path.exists(os.path.join(tmp, "b")))
+
+    def test_default_dirs_include_the_kept_readback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            seen = {}
+            def fake(a):
+                seen["dirs"] = a.installer_dirs
+                return 0
+            with mock.patch.object(up, "cmd_status", fake), mock.patch.object(up.os, "geteuid", return_value=0):
+                up.main(["status", "--store", tmp])
+            self.assertIn(os.path.join(tmp, "lsm2-fill"), seen["dirs"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -118,6 +118,9 @@ class Store:
         self.bundle = os.path.join(root, "bundle")
         self.state_path = os.path.join(root, "state.json")
         self.interface = os.path.join(root, "interface")
+        # An lsm2 readback taken later on this Mac's macOS (macos/collect-lsm2-fill),
+        # kept so that every later run finds it like the installer's.
+        self.fill_dir = os.path.join(root, "lsm2-fill")
 
     def ensure(self):
         os.makedirs(self.root, mode=0o700, exist_ok=True)
@@ -140,6 +143,24 @@ class Store:
             json.dump(state, f, indent=2, sort_keys=True)
             f.write("\n")
         os.rename(tmp, self.state_path)
+
+    def put_fill(self, src):
+        """Keep the readback directory src (manifest.json and the fill) in the
+        store, replacing the one kept before."""
+        new, old = self.fill_dir + ".new", self.fill_dir + ".old"
+        collect.rmtree(new)
+        os.makedirs(new, mode=0o700)
+        for name in (audio_tuning.MANIFEST, collect.lsm2_fill.NAME):
+            with open(os.path.join(src, name), "rb") as f:
+                data = f.read(collect.lsm2_fill.MAX_BYTES + 1)
+            fd = os.open(os.path.join(new, name), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+        collect.rmtree(old)
+        if os.path.lexists(self.fill_dir):
+            os.rename(self.fill_dir, old)
+        os.rename(new, self.fill_dir)
+        collect.rmtree(old)
 
     def put_bundle(self, bundle):
         new = self.bundle + ".new"
@@ -229,7 +250,9 @@ def with_fill(identity, b, component, dirs):
     raise Refused(f"{m.get('aid')} has short lsm2 presets, which need the parameter readback the installer "
                   f"takes on this Mac's macOS {m.get('macos_build')} from the same files; "
                   + ("; ".join(reasons) if reasons else "this unit's installer bundle has none")
-                  + ". The speakers stay as they are")
+                  + ". The speakers stay as they are. To take the readback without reinstalling: on this Mac's "
+                  "macOS 27.2 or 27.2.1 run packaging/upgrade/macos/collect-lsm2-fill, then here "
+                  "'aurora-speaker-upgrade run --installer-dir <the directory it wrote>'")
 
 
 # A write or open failing on this Mac (the staging directory on /run is full,
@@ -875,6 +898,12 @@ def _cmd_run(a):
     if not have or digest(have) != digest(b):
         store.put_bundle(b)
         say(f"stored in {store.bundle} (root only)")
+    fill_from = prov.get("lsm2_fill_from")
+    if fill_from and fill_from not in collect.INSTALLER_BUNDLES and fill_from != store.fill_dir:
+        # A readback given with --installer-dir (taken after the install on
+        # this Mac's macOS): keep it, so later runs do not refuse again.
+        store.put_fill(fill_from)
+        say(f"lsm2 readback from {fill_from} kept in {store.fill_dir}")
     if "provision_conf_before" not in state:
         state["provision_conf_before"] = read_text(PROVISION_CONF)
     state.update(prov, digest=digest(b), collected=time.strftime("%Y-%m-%dT%H:%M:%S%z"), switched=False)
@@ -1037,7 +1066,8 @@ def cmd_status(a):
     fill_needed = bool(b) and collect.lsm2_fill.needs_fill(b) and m.get("lsm2_param_fill") is None
     print(json.dumps({"lsm2_fill": "needed, not present" if fill_needed
                       else "present" if m.get("lsm2_param_fill") is not None else "not required",
-                      "lsm2_fill_next": "the installer's readback on this Mac's macOS, from the pinned build"
+                      "lsm2_fill_next": "on this Mac's macOS at a pinned build (27.2 or 27.2.1): macos/collect-lsm2-fill, then "
+                      "'aurora-speaker-upgrade run --installer-dir <its directory>'"
                       if fill_needed else None,
                       "kernel_interface": mode, "switched": bool(st.get("switched")),
                       "setting": (read_text(store.interface) or "").strip() or None,
@@ -1110,7 +1140,7 @@ def main(argv=None):
         return EXIT_REFUSED
     if a.check:
         a.cmd = "check"
-    a.installer_dirs = a.installer_dirs or list(collect.INSTALLER_BUNDLES)
+    a.installer_dirs = a.installer_dirs or list(collect.INSTALLER_BUNDLES) + [Store(a.store).fill_dir]
     # Staging (about 25 MB) in a root-only directory on /run, never in the store.
     a.scratch = a.scratch or "/run/aurora-speaker-upgrade.scratch"
     if os.geteuid() != 0:

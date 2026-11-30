@@ -1,0 +1,10 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# Run on the Mac's own macOS 27.2 or 27.2.1, from a checkout or tarball of
+# speakerguardd: python3 packaging/upgrade/macos/collect-lsm2-fill OUT_DIR
+# Then on Linux: sudo aurora-speaker-upgrade run --installer-dir OUT_DIR
+import os, sys
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+from aurora_speaker_upgrade.macos_fill import main  # noqa: E402
+sys.exit(main())
