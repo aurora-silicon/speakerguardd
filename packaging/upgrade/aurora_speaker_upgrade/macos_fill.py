@@ -60,9 +60,12 @@ def pinned_builds(paths=None):
         return []
 
 
-def collect(out, tunings_root=TUNINGS, run=subprocess.run, readback=None, pins=None):
-    """Write out/manifest.json and out/lsm2-param-fill.bin; returns the
-    manifest, or None when this Mac's presets need no readback."""
+IDENTITY_KIND = "aurora-lsm2-identity"
+
+
+def probe_identity(run=subprocess.run):
+    """This Mac's {kind, acoustic_id, board, unit_id} from its device tree.
+    unit_id is the SHA-256 unit ID (audio_tuning.unit_id), never the serial."""
     props = audio_tuning.probe(run)
     if props is None:
         raise FillError("this Mac's device tree has no audio node with an acoustic-id")
@@ -72,6 +75,45 @@ def collect(out, tunings_root=TUNINGS, run=subprocess.run, readback=None, pins=N
     board, unit = audio_tuning.probe_identity(run)
     if not unit:
         raise FillError("this Mac's serial number is unreadable, so a readback cannot name its unit")
+    return {"kind": IDENTITY_KIND, "acoustic_id": acoustic, "board": board, "unit_id": unit}
+
+
+def read_identity(path):
+    """An identity written by --identity-out on the Mac whose speakers the
+    readback is for. Used inside a macOS virtual machine, which has no
+    speakers, no acoustic-id and a serial of its own: the AudioUnit's
+    readback depends only on the tuning files and the AudioDSP component
+    (both checked on Linux), so the VM reads it for the host Mac's unit."""
+    try:
+        with open(path, "rb") as f:
+            obj = json.loads(f.read(4096))
+    except (OSError, ValueError) as e:
+        raise FillError(f"identity file unreadable: {e}") from None
+    if not isinstance(obj, dict) or obj.get("kind") != IDENTITY_KIND:
+        raise FillError("identity file is not an aurora-lsm2-identity")
+    acoustic, board, unit = obj.get("acoustic_id"), obj.get("board"), obj.get("unit_id")
+    if type(acoustic) is not int or not 0 < acoustic < 100000:
+        raise FillError("identity file has a malformed acoustic_id")
+    if board is not None and (not isinstance(board, str) or not audio_tuning.BOARD.match(board)):
+        raise FillError("identity file has a malformed board")
+    if not isinstance(unit, str) or not audio_tuning.UNIT_ID.match(unit):
+        raise FillError("identity file has a malformed unit_id")
+    return {"kind": IDENTITY_KIND, "acoustic_id": acoustic, "board": board, "unit_id": unit}
+
+
+def write_private(path, data):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+
+
+def collect(out, tunings_root=TUNINGS, run=subprocess.run, readback=None, pins=None, identity=None):
+    """Write out/manifest.json and out/lsm2-param-fill.bin; returns the
+    manifest, or None when this Mac's presets need no readback.
+    identity: read_identity()'s result when this macOS is a VM reading for
+    its host Mac; None reads this Mac's own device tree."""
+    ident = identity or probe_identity(run)
+    acoustic, board, unit = ident["acoustic_id"], ident["board"], ident["unit_id"]
     build = audio_tuning.os_build(run)
     pins = pinned_builds() if pins is None else pins
     if build not in pins:
@@ -91,9 +133,7 @@ def collect(out, tunings_root=TUNINGS, run=subprocess.run, readback=None, pins=N
     os.makedirs(out, mode=0o700)
     for name, data in ((lsm2_fill.NAME, fill),
                        (audio_tuning.MANIFEST, json.dumps(manifest, indent=2, sort_keys=True).encode() + b"\n")):
-        fd = os.open(os.path.join(out, name), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, "wb") as f:
-            f.write(data)
+        write_private(os.path.join(out, name), data)
     return manifest
 
 
@@ -101,13 +141,28 @@ def main(argv=None):
     import argparse
     import sys
     ap = argparse.ArgumentParser(prog="collect-lsm2-fill", description=__doc__.split("\n\n")[0])
-    ap.add_argument("out", help="the directory to write (must not exist), e.g. on the Linux install's EFI partition")
+    ap.add_argument("out", help="the directory to write (must not exist), e.g. on the Linux install's EFI partition; "
+                    "with --identity-out, the identity file to write")
+    ap.add_argument("--identity-out", action="store_true",
+                    help="only write this Mac's identity (acoustic ID, board, unit ID; no serial, no Apple data) to OUT, "
+                         "for a macOS VM to read for it (macos/fill-vm); works on any macOS")
+    ap.add_argument("--identity", metavar="FILE",
+                    help="inside a pinned macOS VM: read for the Mac this identity file names instead of this one")
     a = ap.parse_args(argv)
     if sys.platform != "darwin":
         print("collect-lsm2-fill: run this on the Mac's own macOS", file=sys.stderr)
         return 2
+    if a.identity_out:
+        try:
+            ident = probe_identity()
+            write_private(a.out, json.dumps(ident, sort_keys=True).encode() + b"\n")
+        except (FillError, OSError) as e:
+            print(f"collect-lsm2-fill: REFUSED: {e}", file=sys.stderr)
+            return 1
+        print(f"collect-lsm2-fill: wrote {a.out} (AID{ident['acoustic_id']}, {ident['board']})")
+        return 0
     try:
-        m = collect(a.out)
+        m = collect(a.out, identity=read_identity(a.identity) if a.identity else None)
     except (FillError, OSError) as e:
         print(f"collect-lsm2-fill: REFUSED: {e}", file=sys.stderr)
         return 1

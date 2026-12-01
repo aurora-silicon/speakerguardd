@@ -124,6 +124,52 @@ class LaterReadback(unittest.TestCase):
             self.assertIsNone(self.macos(full, os.path.join(tmp, "b")))
             self.assertFalse(os.path.exists(os.path.join(tmp, "b")))
 
+    def test_vm_reads_for_the_host_unit(self):
+        """macos/fill-vm: the host writes its identity, a pinned macOS VM
+        (no acoustic-id, a serial of its own) reads for that unit."""
+        from aurora_speaker_upgrade import macos_fill
+        host = "a" * 64
+        with tempfile.TemporaryDirectory() as tmp:
+            idf = os.path.join(tmp, "identity.json")
+            with mock.patch.object(collect.audio_tuning, "probe", return_value=((901).to_bytes(4, "little"), None)), \
+                 mock.patch.object(collect.audio_tuning, "probe_identity", return_value=("j999", host)), \
+                 mock.patch.object(sys, "platform", "darwin"), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(macos_fill.main(["--identity-out", idf]), 0)
+            self.assertEqual(os.stat(idf).st_mode & 0o777, 0o600)
+            ident = macos_fill.read_identity(idf)
+            self.assertEqual((ident["acoustic_id"], ident["board"], ident["unit_id"]), (901, "j999", host))
+            tunings, out = self.tree(os.path.join(tmp, "Tunings")), os.path.join(tmp, "fill")
+            with mock.patch.object(collect.audio_tuning, "probe", return_value=None), \
+                 mock.patch.object(collect.audio_tuning, "probe_identity", return_value=("vma2macos", "b" * 64)), \
+                 mock.patch.object(collect.audio_tuning, "os_build", return_value="SYN1"):
+                m = macos_fill.collect(out, tunings_root=tunings, readback=readback, pins=["SYN1"], identity=ident)
+            self.assertEqual((m["unit_id"], m["board"], m["acoustic_id"]), (host, "j999", 901))
+            bundle = old_bundle()
+            mf = json.loads(bundle[collect.audio_tuning.MANIFEST])
+            mf.update(macos_build="SYN1", unit_id=host)
+            bundle[collect.audio_tuning.MANIFEST] = json.dumps(mf).encode()
+            identity = types.SimpleNamespace(unit=host, board="j999", acoustic=901)
+            self.assertEqual(up.with_fill(identity, bundle, "0" * 64, [out])[1], out)
+            # Another unit's Linux does not take it.
+            other = types.SimpleNamespace(unit="c" * 64, board="j999", acoustic=901)
+            mf["unit_id"] = other.unit
+            bundle[collect.audio_tuning.MANIFEST] = json.dumps(mf).encode()
+            with self.assertRaises(up.Refused):
+                up.with_fill(other, bundle, "0" * 64, [out])
+
+    def test_identity_file_is_checked(self):
+        from aurora_speaker_upgrade import macos_fill
+        with tempfile.TemporaryDirectory() as tmp:
+            for bad in ({"kind": "x"}, {"kind": macos_fill.IDENTITY_KIND, "acoustic_id": 37, "board": "j713",
+                                        "unit_id": "SERIAL"},
+                        {"kind": macos_fill.IDENTITY_KIND, "acoustic_id": "37", "board": "j713", "unit_id": "a" * 64}):
+                p = os.path.join(tmp, "i.json")
+                with open(p, "w") as f:
+                    json.dump(bad, f)
+                with self.assertRaises(macos_fill.FillError):
+                    macos_fill.read_identity(p)
+                os.unlink(p)
+
     def test_default_dirs_include_the_kept_readback(self):
         with tempfile.TemporaryDirectory() as tmp:
             seen = {}

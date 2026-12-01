@@ -1,0 +1,151 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# collect-lsm2-fill-vm: take the lsm2 parameter readback on a Mac whose own
+# macOS is not a pinned build (a beta, an older or newer release). It runs the
+# pinned macOS's own AudioDSP AudioUnit in a small temporary macOS VM made from
+# Apple's restore image, for THIS Mac's unit, then deletes the VM.
+#
+#   packaging/upgrade/macos/collect-lsm2-fill-vm OUT_DIR [--build 26B123] [--gui] [--keep] [--work DIR]
+#       [--ipsw FILE]      a restore image (or ipsw-vm-subset.py output) already on this Mac
+#       [--identity FILE]  read for the Mac this --identity-out file names (lab checks), not this one
+#
+# Then on Linux:  sudo aurora-speaker-upgrade run --installer-dir OUT_DIR
+#
+# Needs: Apple silicon, macOS 13+, the Command Line Tools (swiftc, python3),
+# ~42 GiB free (peak; ~20 GiB restore image subset + the VM), an admin
+# password once (to prepare the VM's disk). Downloads only from Apple (the
+# restore image) and GitHub (a pinned standalone Python for the guest, which
+# has no Python of its own). Sends nothing anywhere; the guest has no network.
+# OUT_DIR holds this Mac's private readback: keep it private.
+set -euo pipefail
+HERE=$(cd "$(dirname "$0")" && pwd)
+UPG=$(cd "$HERE/.." && pwd)                       # packaging/upgrade
+VMSRC=$HERE/fill-vm
+PY_URL=https://github.com/astral-sh/python-build-standalone/releases/download/20261124/cpython-3.12.16%2B20261124-aarch64-apple-darwin-install_only.tar.gz
+PY_SHA=431b99a9c2cdd37ad9b06e425be0e520d2dbce0552abe454257abef592fe3634
+NEED_GIB=42
+BUILD=26B123 GUI=0 KEEP=0 WORK=$HOME/aurora-fill-vm OUT= IPSW= IDENT=
+while [ $# -gt 0 ]; do
+  case $1 in
+    --build) BUILD=$2; shift;; --gui) GUI=1;; --keep) KEEP=1;; --work) WORK=$2; shift;;
+    --ipsw) IPSW=$(cd "$(dirname "$2")" && pwd)/$(basename "$2"); shift;;
+    --identity) IDENT=$(cd "$(dirname "$2")" && pwd)/$(basename "$2"); shift;;
+    -*) echo "unknown option $1" >&2; exit 2;; *) OUT=$1;;
+  esac; shift
+done
+[ -n "$OUT" ] || { sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+say(){ echo "collect-lsm2-fill-vm: $*"; }
+die(){ echo "collect-lsm2-fill-vm: REFUSED: $*" >&2; exit 1; }
+[ "$(uname -s)" = Darwin ] && [ "$(uname -m)" = arm64 ] || die "run this on the Mac's own macOS (Apple silicon)"
+[ ! -e "$OUT" ] || die "$OUT exists"
+command -v xcrun >/dev/null && xcrun -f swiftc >/dev/null 2>&1 || die "no Swift compiler: run 'xcode-select --install' first"
+PY=$(command -v python3) || die "no python3: run 'xcode-select --install' first"
+URL=$("$PY" -I -c 'import json,sys; d=json.load(open(sys.argv[1])); print(next(i["url"] for i in d["restore_images"] if i["build"]==sys.argv[2]))' \
+      "$UPG/share/restore-images.json" "$BUILD" 2>/dev/null) || die "build $BUILD is not in share/restore-images.json"
+mkdir -p -m 700 "$WORK"; cd "$WORK"
+free_gib(){ df -g "$WORK" | awk 'NR==2{print $4}'; }
+
+# 1. This Mac's identity (acoustic ID, board, unit ID = a hash of the serial).
+mkdir -p -m 700 share
+if [ -n "$IDENT" ]; then
+  rm -f share/identity.json; install -m 600 "$IDENT" share/identity.json
+elif [ ! -s share/identity.json ]; then
+  "$PY" -I -B "$HERE/collect-lsm2-fill" --identity-out share/identity.json
+fi
+
+# 2. The VM tool, built here and signed ad hoc with the virtualization entitlement.
+if [ ! -x fill-vm ]; then
+  say "building fill-vm"
+  xcrun swiftc -O -o fill-vm.tmp "$VMSRC/FillVM.swift" -framework Virtualization -framework AppKit
+  codesign -s - -f --entitlements "$VMSRC/fill-vm.entitlements" fill-vm.tmp
+  mv fill-vm.tmp fill-vm
+fi
+
+# 3. The pinned image: can this macOS host it? (reads Apple's image remotely, a few MB)
+if [ ! -d vm ]; then
+  if [ -z "$IPSW" ]; then
+    rm -f probe.ipsw probe.ipsw.part
+    "$PY" -I -B "$VMSRC/ipsw-vm-subset.py" "$URL" probe.ipsw --probe >/dev/null
+    ./fill-vm check probe.ipsw; rm -f probe.ipsw
+  else
+    ./fill-vm check "$IPSW"
+  fi
+  IMG=${IPSW:-$WORK/image.ipsw}   # a real path: the framework does not follow a link to it
+  if [ ! -s "$IMG" ]; then
+    f=$(free_gib); [ "$f" -ge $NEED_GIB ] || die "only ${f} GiB free; this needs ~${NEED_GIB} GiB at its peak (free space, or use --work on an external disk)"
+    say "downloading the VM part of macOS $BUILD's restore image from Apple (~20 GiB)"
+    rm -f image.ipsw.part
+    "$PY" -I -B "$VMSRC/ipsw-vm-subset.py" "$URL" image.ipsw
+  fi
+  say "installing macOS $BUILD into a temporary VM (10-20 min)"
+  if ! ./fill-vm install "$IMG" "$WORK/vm.tmp" 64; then
+    rm -rf vm.tmp
+    die "the VM install from the image subset failed; keep $WORK and report the line above"
+  fi
+  mv vm.tmp vm
+  say "VM installed: it uses $(du -sh vm | cut -f1) on disk; $(free_gib) GiB free"
+  [ -n "$IPSW" ] || rm -f image.ipsw   # a caller's --ipsw stays
+fi
+
+# 4. Guest payload: standalone Python (pinned SHA-256) + the collector.
+if [ ! -s share/python.tar.gz ]; then
+  curl -fsSL --retry 3 -o share/python.tar.gz.part "$PY_URL"
+  echo "$PY_SHA  share/python.tar.gz.part" | shasum -a 256 -c - >/dev/null || die "standalone Python download does not match its pinned SHA-256"
+  mv share/python.tar.gz.part share/python.tar.gz
+fi
+rm -f share/collector.tar.gz share/DONE share/guest.log; rm -rf share/out
+COPYFILE_DISABLE=1 tar -czf share/collector.tar.gz -C "$UPG/.." --exclude __pycache__ --exclude tests \
+  --exclude '*/macos/fill-vm' upgrade/aurora_speaker_upgrade upgrade/macos upgrade/share
+cp "$VMSRC/guest-collect.sh" share/guest-collect.sh
+
+# 5. Seed the guest so it runs the collector at its first boot, without Setup Assistant.
+seed(){
+  local dev data mnt=$WORK/data rc=0
+  dev=$(hdiutil attach -nomount -imagekey diskimage-class=CRawDiskImage vm/disk.img | awk 'NR==1{print $1}') || return 1
+  data=$(diskutil apfs list -plist | "$PY" -I -c '
+import plistlib, sys
+dev = sys.argv[1].rsplit("/", 1)[-1]
+for c in plistlib.load(sys.stdin.buffer)["Containers"]:
+    if not any(s["DeviceIdentifier"].startswith(dev + "s") for s in c.get("PhysicalStores", [])):
+        continue
+    for v in c["Volumes"]:
+        if "Data" in v.get("Roles", []):
+            print(v["DeviceIdentifier"]); sys.exit(0)
+sys.exit(1)' "$dev") || { hdiutil detach "$dev" >/dev/null; say "the VM disk has no Data volume yet"; return 1; }
+  mkdir -p "$mnt"
+  say "preparing the VM's disk (admin password, once)"
+  if sudo diskutil mount -mountPoint "$mnt" "$data" >/dev/null; then
+    sudo diskutil enableOwnership "$mnt" >/dev/null || true
+    sudo install -d -o root -g wheel -m 755 "$mnt/Library/LaunchDaemons" "$mnt/private/var/db" &&
+    sudo install -d -o root -g wheel -m 700 "$mnt/private/var/aurora-fill" &&
+    sudo install -o root -g wheel -m 755 "$VMSRC/guest-collect.sh" "$mnt/private/var/aurora-fill/guest-collect.sh" &&
+    sudo install -o root -g wheel -m 644 "$VMSRC/org.aurora-silicon.lsm2-fill.plist" "$mnt/Library/LaunchDaemons/" &&
+    sudo touch "$mnt/private/var/db/.AppleSetupDone" || rc=1
+    sudo diskutil unmount "$mnt" >/dev/null || sudo diskutil unmount force "$mnt" >/dev/null
+  else
+    say "the VM's Data volume does not mount on this Mac"; rc=1
+  fi
+  hdiutil detach "$dev" >/dev/null || hdiutil detach -force "$dev" >/dev/null
+  return $rc
+}
+if [ $GUI = 0 ] && [ ! -e vm/seeded ] && seed; then touch vm/seeded; fi
+
+# 6. Run it.
+if [ -e vm/seeded ] && [ $GUI = 0 ]; then
+  say "running the VM headless (no network); it powers off when done (usually 2-5 min)"
+  ./fill-vm run vm share 1800 || true
+else
+  say "opening the VM in a window. In it: finish Setup Assistant (skip Apple Account, any local user),"
+  say "then open Terminal and run:   sudo sh \"/Volumes/My Shared Files/guest-collect.sh\""
+  say "the VM powers itself off when the readback is written"
+  ./fill-vm run vm share 7200 --gui || true
+fi
+[ -s share/DONE ] || die "the VM finished without a result (see $WORK/share/guest.log); $WORK kept"
+case $(cat share/DONE) in rc=0*) ;; *) cat share/guest.log >&2; die "the collector refused inside the VM ($(cat share/DONE)); $WORK kept";; esac
+[ -s share/out/lsm2-param-fill.bin ] && [ -s share/out/manifest.json ] || die "no readback written; $WORK kept"
+
+mkdir -m 700 "$OUT"
+cp share/out/manifest.json share/out/lsm2-param-fill.bin "$OUT/"; chmod 600 "$OUT"/*
+say "wrote $OUT ($(cat share/DONE)); readback sha256 $(shasum -a 256 "$OUT/lsm2-param-fill.bin" | cut -c1-16)"
+if [ $KEEP = 0 ]; then cd /; rm -rf "$WORK"; say "deleted the VM and the downloads ($WORK)"; fi
+say "next, on Linux: sudo aurora-speaker-upgrade run --installer-dir <a copy of $OUT>"
