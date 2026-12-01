@@ -261,7 +261,7 @@ fn waterfill_step(
     }
     let mut changed = false;
     for k in (0..5).filter(|&k| is_active(k) && !pinned[k]) {
-        if share[k] > level && (!floor_on || share[k] > 0.0) {
+        if share[k] > level && share[k] > 0.0 {
             let r = (level / share[k]).clamp(0.0, 1.0);
             let next = if floor_on { (g[k] * r).max(floor.min(g[k])) } else { g[k] * r };
             if next != g[k] {
@@ -333,8 +333,7 @@ fn velocity_band_gains_inner(
             if ay > thresh {
                 let sign = if y >= 0.0 { 1.0f32 } else { -1.0 };
                 let reducible = sample_has_room(i, sign, l_i, &g, &pinned)
-                    && (0..5)
-                        .any(|k| is_active(k) && !pinned[k] && (!floor_on || (sign * s) * (g[k] * vb[k][i]) > 0.0));
+                    && (0..5).any(|k| is_active(k) && !pinned[k] && (sign * s) * (g[k] * vb[k][i]) > 0.0);
                 if reducible && (!has_reducible || ay > red_worst.abs()) {
                     has_reducible = true;
                     red_worst = y;
@@ -1042,6 +1041,30 @@ mod tests {
         let vb_one = [vec![1.2, 1.0], vec![0.0; 2], vec![0.0; 2], vec![0.0; 2], vec![0.0; 2]];
         let got_one = velocity_band_gains_limit_window(&vb_one, &[], 0, &[1.3, 0.5], 0.0, 1.0, (0, 5), [1.0; 5], 0.25);
         assert_eq!(got_one[0], 0.5, "{got_one:?}");
+    }
+
+    #[test]
+    fn unfloored_carry_only_peak_does_not_zero_unrelated_bands() {
+        // Sample 0 is a carry-only peak where both active bands are zero; sample 1
+        // is reducible to 0.25 and sample 2 is already within vlim = 1.0.
+        // Without excluding zero-share cuts when floor == 0.0, sample 0 divides
+        // negative room by zero share and zeroes both active bands instead of
+        // continuing to sample 1.
+        let vb = [vec![0.0, 4.0, 0.0], vec![0.0, 0.0, 0.5], vec![0.0; 3], vec![0.0; 3], vec![0.0; 3]];
+        for carry in [[3.0, 0.0, 0.0], [5.0, 0.0, 0.0]] {
+            let got = velocity_band_gains(&vb, &carry, 0, 1.0, 1.0, (0, 2), [1.0; 5], 0.0);
+            assert_eq!(got[0], 0.25, "carry={carry:?}: {got:?}");
+            assert_eq!(got[1], 1.0, "carry={carry:?}: {got:?}");
+
+            let got_seeded = velocity_band_gains(&vb, &carry, 0, 1.0, 1.0, (0, 2), [0.5, 1.0, 1.0, 1.0, 1.0], 0.0);
+            assert_eq!(got_seeded[0], 0.25, "seeded carry={carry:?}: {got_seeded:?}");
+            assert_eq!(got_seeded[1], 1.0, "seeded carry={carry:?}: {got_seeded:?}");
+
+            let got_win =
+                velocity_band_gains_limit_window(&vb, &carry, 0, &[1.0, 1.0, 1.0], 0.0, 1.0, (0, 2), [1.0; 5], 0.0);
+            assert_eq!(got_win[0], 0.25, "win carry={carry:?}: {got_win:?}");
+            assert_eq!(got_win[1], 1.0, "win carry={carry:?}: {got_win:?}");
+        }
     }
 
     #[test]

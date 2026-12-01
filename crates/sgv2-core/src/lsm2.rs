@@ -5088,5 +5088,35 @@ mod fault_tests {
         );
         assert!(!used_ignored, "ignored-band-only violation must not enter fallback");
         assert_eq!(got_ignored, [1.0; BANDS]);
+
+        // Carry-only peak at sample 0 with floor 0.5 and vlim 1.0: the unfloored
+        // retry must cut only band 1 on reducible sample 1 (`[0, 4, 0]` -> 0.25)
+        // and preserve unrelated band 2 (`[0, 0, 0.5]` -> 1.0).
+        c.vel_active = (1, 3);
+        c.vcar.fill(0.0);
+        c.vcar[0] = 3.0;
+        for b in &mut c.vb {
+            b.fill(0.0);
+        }
+        c.vb[1][1] = 4.0;
+        c.vb[2][2] = 0.5;
+        c.vel_floor = 0.5;
+        let (got_carry, used_carry) = enforce_fast_axes(
+            c,
+            false,
+            true,
+            false,
+            od,
+            0,
+            sg,
+            1.0,
+            &|req, _, apply_floor| {
+                velocity_band_gains(&c.vb, &c.vcar, 0, 1.0, sg, c.vel_active, req, if apply_floor { 0.5 } else { 0.0 })
+            },
+            [1.0; BANDS],
+        );
+        assert!(used_carry, "expected unfloored fallback when floor 0.5 leaves sample 1 at 2.0 > 1.0");
+        assert_eq!(got_carry[1], 0.25, "{got_carry:?}");
+        assert_eq!(got_carry[2], 1.0, "{got_carry:?}");
     }
 }
