@@ -2105,9 +2105,9 @@ impl Unit {
         self.run.as_ref().and_then(|r| r.ch.get(ch)).map_or(0, |c| c.fast_axis_fallback_count)
     }
 
-    #[doc(hidden)]
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
-    pub fn fast_axis_probe(
+    fn fast_axis_probe(
         &mut self,
         ch: usize,
         db: [f32; BANDS],
@@ -2122,10 +2122,12 @@ impl Unit {
             return ([0.0; BANDS], false);
         };
         let disp_on = r.axis[1];
-        let vel_on = r.axis[2] && !r.ch[ch].vel_off;
+        let vel_on = r.axis[2] && r.ch.get(ch).is_some_and(|c| !c.vel_off);
         let peak_on = r.axis[0];
         let od = r.od;
-        let c = &mut r.ch[ch];
+        let Some(c) = r.ch.get_mut(ch) else {
+            return ([0.0; BANDS], false);
+        };
         c.disp_limit = disp_limit;
         c.disp_bound_old = disp_limit as f32;
         c.disp_bound_new = disp_limit as f32;
@@ -2394,6 +2396,7 @@ fn enforce_fast_axes(
     solve_vel: &impl Fn([f32; BANDS], bool, bool) -> [f32; BANDS],
     req: [f32; BANDS],
 ) -> ([f32; BANDS], bool) {
+    let req_in = req;
     let all = (0, BANDS);
     let disp_room = 0.25 * (c.disp_limit as f32 - c.disp_bound_new).max(0.0);
     let disp_pass = |r: [f32; BANDS]| {
@@ -2414,6 +2417,47 @@ fn enforce_fast_axes(
                 if (c.vel_active.0..c.vel_active.1).any(|k| r[k] > 0.0 && (sign * sg) * c.vb[k][i] > 0.0) {
                     return true;
                 }
+            }
+        }
+        false
+    };
+    let is_vel_active = |k: usize| vel_on && k >= c.vel_active.0 && k < c.vel_active.1;
+    let vel_active_lo_in: [f32; BANDS] = core::array::from_fn(|k| if is_vel_active(k) { 0.0 } else { req_in[k] });
+    let vel_full_ok = |r: &[f32; BANDS]| !vel_on || modeled_velocity_peak(&c.vb, &c.vcar, vfirst, sg, r) <= vlim_g;
+    // Classify velocity samples against the gains actually fixed at the point
+    // or box being checked: active velocity bands span `[0, req_in[k]]` so
+    // narrowed fallback boxes cannot mask controllable cancellation samples,
+    // while velocity-ignored bands use `[lo[k], hi[k]]` (or `[r[k], r[k]]` for
+    // point checks) so cuts on ignored bands do not hide avoidable overshoots.
+    let vel_sample_avoidable = |i: usize, lo: &[f32; BANDS], hi: &[f32; BANDS]| -> bool {
+        let base = if c.vcar.is_empty() { 0.0f32 } else { c.vcar[i] };
+        let mut y_min = base;
+        let mut y_max = base;
+        for k in 0..BANDS {
+            let (g_lo, g_hi) = if is_vel_active(k) { (0.0, req_in[k]) } else { (lo[k], hi[k]) };
+            let a = (g_lo * sg) * c.vb[k][i];
+            let b = (g_hi * sg) * c.vb[k][i];
+            y_min += a.min(b);
+            y_max += a.max(b);
+        }
+        y_min <= vlim_g && y_max >= -vlim_g
+    };
+    let vel_avoidable = |r: &[f32; BANDS]| -> bool {
+        if !vel_on {
+            return false;
+        }
+        if vel_reducible(r) {
+            return true;
+        }
+        let n = c.vb[0].len();
+        for i in vfirst..n {
+            let base = if c.vcar.is_empty() { 0.0f32 } else { c.vcar[i] };
+            let mut y = base;
+            for k in 0..BANDS {
+                y += (r[k] * sg) * c.vb[k][i];
+            }
+            if y.abs() > vlim_g && vel_sample_avoidable(i, r, r) {
+                return true;
             }
         }
         false
@@ -2441,13 +2485,14 @@ fn enforce_fast_axes(
         r
     };
 
-    let req = run_passes(req, 16, true, true);
-    if all_ok(&req) {
+    let vel_point_ok = |r: &[f32; BANDS]| vel_full_ok(r) || !vel_avoidable(r);
+    let axes_point_ok = |r: &[f32; BANDS]| !disp_bad(r) && !peak_bad(r) && vel_point_ok(r);
+    let req = run_passes(req_in, 16, true, true);
+    if axes_point_ok(&req) {
         return (req, false);
     }
 
     let vfloor = c.vel_floor as f32 / sg;
-    let is_vel_active = |k: usize| vel_on && k >= c.vel_active.0 && k < c.vel_active.1;
     let need_non_vel_cuts = disp_bad(&req) || peak_bad(&req);
     let floor_lo: [f32; BANDS] = core::array::from_fn(|k| {
         if is_vel_active(k) {
@@ -2468,11 +2513,16 @@ fn enforce_fast_axes(
         }
     });
     let bisect = |lo_r: [f32; BANDS], hi_r: [f32; BANDS]| -> [f32; BANDS] {
+        let keep_vel_full = vel_on && vel_full_ok(&lo_r);
+        let keep_vel_unavoidable = vel_on && !vel_avoidable(&lo_r);
         let (mut lo, mut hi) = (0.0f32, 1.0f32);
         for _ in 0..24 {
             let mid = 0.5 * (lo + hi);
             let cand: [f32; BANDS] = core::array::from_fn(|k| lo_r[k] + mid * (hi_r[k] - lo_r[k]));
-            if all_ok(&cand) {
+            if all_ok(&cand)
+                && (!keep_vel_full || vel_full_ok(&cand))
+                && (!keep_vel_unavoidable || !vel_avoidable(&cand))
+            {
                 lo = mid;
             } else {
                 hi = mid;
@@ -2481,7 +2531,7 @@ fn enforce_fast_axes(
         core::array::from_fn(|k| lo_r[k] + lo * (hi_r[k] - lo_r[k]))
     };
 
-    if all_ok(&floor_req) {
+    if axes_point_ok(&floor_req) {
         return (bisect(floor_req, req), true);
     }
 
@@ -2500,437 +2550,482 @@ fn enforce_fast_axes(
     // Search a box `[lo, hi]` using an exact `f64` cutting-plane Phase-I
     // Simplex LP over active coordinates (at most `BANDS = 5`), distinguishing
     // established infeasibility from search failure.
-    let find_feasible_linear_box =
-        |lo: [f32; BANDS], hi: [f32; BANDS], check_disp: bool, check_vel: bool, check_peak: bool| -> BoxSearch {
-            let axes_ok = |r: &[f32; BANDS]| {
-                (!check_disp || !disp_bad(r)) && (!check_vel || !vel_bad(r)) && (!check_peak || !peak_bad(r))
-            };
-            let mut active = [0usize; BANDS];
-            let mut d = 0usize;
-            let mut upper = [0.0f64; BANDS];
-            for k in 0..BANDS {
-                if hi[k] > lo[k] {
-                    active[d] = k;
-                    upper[d] = hi[k] as f64 - lo[k] as f64;
-                    d += 1;
+    let find_feasible_linear_box = |lo: [f32; BANDS],
+                                    hi: [f32; BANDS],
+                                    check_disp: bool,
+                                    check_vel: bool,
+                                    check_peak: bool,
+                                    skip_unavoidable_vel: bool|
+     -> BoxSearch {
+        let vel_box_ok = |r: &[f32; BANDS]| -> bool {
+            if !check_vel {
+                return true;
+            }
+            if !skip_unavoidable_vel {
+                return modeled_velocity_peak(&c.vb, &c.vcar, vfirst, sg, r) <= vlim_g;
+            }
+            let n = c.vb[0].len();
+            for i in vfirst..n {
+                let base = if c.vcar.is_empty() { 0.0f32 } else { c.vcar[i] };
+                let mut y = base;
+                for k in 0..BANDS {
+                    y += (r[k] * sg) * c.vb[k][i];
+                }
+                if y.abs() > vlim_g && vel_sample_avoidable(i, &lo, &hi) {
+                    return false;
                 }
             }
-            if d == 0 || axes_ok(&lo) {
-                return if axes_ok(&lo) { BoxSearch::Feasible(lo) } else { BoxSearch::Infeasible };
+            true
+        };
+        let axes_ok =
+            |r: &[f32; BANDS]| (!check_disp || !disp_bad(r)) && vel_box_ok(r) && (!check_peak || !peak_bad(r));
+        let mut active = [0usize; BANDS];
+        let mut d = 0usize;
+        let mut upper = [0.0f64; BANDS];
+        for k in 0..BANDS {
+            if hi[k] > lo[k] {
+                active[d] = k;
+                upper[d] = hi[k] as f64 - lo[k] as f64;
+                d += 1;
             }
+        }
+        if d == 0 || axes_ok(&lo) {
+            return if axes_ok(&lo) { BoxSearch::Feasible(lo) } else { BoxSearch::Infeasible };
+        }
 
-            let round_to_box = |u: &[f64; BANDS]| -> [f32; BANDS] {
-                let mut r = lo;
-                for (i, &k) in active[..d].iter().enumerate() {
-                    r[k] = ((lo[k] as f64 + u[i]) as f32).clamp(lo[k], hi[k]);
-                }
-                r
-            };
+        let round_to_box = |u: &[f64; BANDS]| -> [f32; BANDS] {
+            let mut r = lo;
+            for (i, &k) in active[..d].iter().enumerate() {
+                r[k] = ((lo[k] as f64 + u[i]) as f32).clamp(lo[k], hi[k]);
+            }
+            r
+        };
 
-            let f32_max_viol = |r: &[f32; BANDS]| -> f32 {
-                let mut v = 0.0f32;
-                if check_disp {
-                    v = v.max(modeled_velocity_peak(&c.db, &c.rd, 0, sg, r) - c.disp_limit as f32);
-                    if v <= 0.0 && disp_bad(r) {
-                        let n = c.db[0].len();
-                        let (mut idx, mut worst) = (0usize, 0.0f32);
-                        for i in 0..n {
-                            let mut y = c.rd[i];
-                            for k in 0..BANDS {
-                                y += (r[k] * sg) * c.db[k][i];
-                            }
-                            if y.abs() > worst.abs() {
-                                worst = y;
-                                idx = i;
-                            }
+        let f32_max_viol = |r: &[f32; BANDS]| -> f32 {
+            let mut v = 0.0f32;
+            if check_disp {
+                v = v.max(modeled_velocity_peak(&c.db, &c.rd, 0, sg, r) - c.disp_limit as f32);
+                if v <= 0.0 && disp_bad(r) {
+                    let n = c.db[0].len();
+                    let (mut idx, mut worst) = (0usize, 0.0f32);
+                    for i in 0..n {
+                        let mut y = c.rd[i];
+                        for k in 0..BANDS {
+                            y += (r[k] * sg) * c.db[k][i];
                         }
-                        v = v.max(worst.abs() - (disp_window_limit(idx, n) + disp_room));
+                        if y.abs() > worst.abs() {
+                            worst = y;
+                            idx = i;
+                        }
                     }
+                    v = v.max(worst.abs() - (disp_window_limit(idx, n) + disp_room));
                 }
-                if check_vel {
+            }
+            if check_vel {
+                if !skip_unavoidable_vel {
                     v = v.max(modeled_velocity_peak(&c.vb, &c.vcar, vfirst, sg, r) - vlim_g);
-                }
-                if check_peak {
-                    v = v.max(modeled_velocity_peak(&c.peak_ab, &[], 0, sg, r) - c.amp_limit as f32);
-                }
-                v
-            };
-
-            let nudge_f32_feasible = |start: [f32; BANDS]| -> Option<[f32; BANDS]> {
-                let mut cur = start;
-                let mut cur_v = f32_max_viol(&cur);
-                for _ in 0..8 {
-                    let mut best = cur;
-                    let mut best_v = cur_v;
-                    for &k in &active[..d] {
-                        for delta in [-1, 1] {
-                            let mut cand = cur;
-                            cand[k] = step_f32_ulp(cur[k], delta, lo[k], hi[k]);
-                            if cand[k] == cur[k] {
-                                continue;
-                            }
-                            if axes_ok(&cand) {
-                                return Some(cand);
-                            }
-                            let v = f32_max_viol(&cand);
-                            if v < best_v {
-                                best = cand;
-                                best_v = v;
-                            }
+                } else {
+                    let n = c.vb[0].len();
+                    for i in vfirst..n {
+                        if !vel_sample_avoidable(i, &lo, &hi) {
+                            continue;
                         }
-                    }
-                    if best_v < cur_v {
-                        cur = best;
-                        cur_v = best_v;
-                    } else {
-                        break;
+                        let mut y = if c.vcar.is_empty() { 0.0f32 } else { c.vcar[i] };
+                        for k in 0..BANDS {
+                            y += (r[k] * sg) * c.vb[k][i];
+                        }
+                        v = v.max(y.abs() - vlim_g);
                     }
                 }
-                for (ii, &ki) in active[..d].iter().enumerate() {
-                    for delta_i in [-2, -1, 1, 2] {
+            }
+            if check_peak {
+                v = v.max(modeled_velocity_peak(&c.peak_ab, &[], 0, sg, r) - c.amp_limit as f32);
+            }
+            v
+        };
+
+        let nudge_f32_feasible = |start: [f32; BANDS]| -> Option<[f32; BANDS]> {
+            let mut cur = start;
+            let mut cur_v = f32_max_viol(&cur);
+            for _ in 0..8 {
+                let mut best = cur;
+                let mut best_v = cur_v;
+                for &k in &active[..d] {
+                    for delta in [-1, 1] {
                         let mut cand = cur;
-                        cand[ki] = step_f32_ulp(cur[ki], delta_i, lo[ki], hi[ki]);
+                        cand[k] = step_f32_ulp(cur[k], delta, lo[k], hi[k]);
+                        if cand[k] == cur[k] {
+                            continue;
+                        }
                         if axes_ok(&cand) {
                             return Some(cand);
                         }
-                    }
-                    for &kj in &active[ii + 1..d] {
-                        for di in [-1, 1] {
-                            for dj in [-1, 1] {
-                                let mut cand = cur;
-                                cand[ki] = step_f32_ulp(cur[ki], di, lo[ki], hi[ki]);
-                                cand[kj] = step_f32_ulp(cur[kj], dj, lo[kj], hi[kj]);
-                                if axes_ok(&cand) {
-                                    return Some(cand);
-                                }
-                            }
+                        let v = f32_max_viol(&cand);
+                        if v < best_v {
+                            best = cand;
+                            best_v = v;
                         }
                     }
                 }
-                None
-            };
-
-            let f32_dot_round_bound = |vb: &[Vec<f32>; BANDS], resid: &[f32], i: usize| -> f64 {
-                let u = f64::from(f32::EPSILON) * 0.5;
-                let sub_eps = f64::from(f32::MIN_POSITIVE);
-                let sg64 = sg as f64;
-                let mut y_lo = if resid.is_empty() { 0.0f64 } else { resid[i] as f64 };
-                let mut y_hi = y_lo;
-                let mut err = 0.0f64;
-                for k in 0..BANDS {
-                    let v = vb[k][i] as f64;
-                    if v == 0.0 || (lo[k] == 0.0 && hi[k] == 0.0) {
-                        continue;
-                    }
-                    let lo_k = lo[k] as f64;
-                    let hi_k = hi[k] as f64;
-                    let max_k = lo_k.abs().max(hi_k.abs());
-                    let e_p = if sg == 1.0 { 0.0 } else { u * (max_k * sg64.abs()) + sub_eps };
-                    let w = sg64 * v;
-                    let prod_lo = (lo_k * w).min(hi_k * w);
-                    let prod_hi = (lo_k * w).max(hi_k * w);
-                    let t_max = (max_k * sg64.abs() + e_p) * v.abs();
-                    let e_t = e_p * v.abs() + (u * t_max + sub_eps);
-                    let t_lo = prod_lo - e_t;
-                    let t_hi = prod_hi + e_t;
-                    let e_add = if y_lo == 0.0 && y_hi == 0.0 {
-                        0.0
-                    } else {
-                        let sum_max = (y_lo + t_lo).abs().max((y_hi + t_hi).abs());
-                        u * sum_max + sub_eps
-                    };
-                    err += e_t + e_add;
-                    y_lo = y_lo + t_lo - e_add;
-                    y_hi = y_hi + t_hi + e_add;
-                }
-                err
-            };
-
-            let scan_worst_f64 = |vb: &[Vec<f32>; BANDS],
-                                  resid: &[f32],
-                                  first: usize,
-                                  x_f64: &[f64; BANDS],
-                                  relax_f32: bool,
-                                  lim_at: &dyn Fn(usize) -> f64|
-             -> Option<([f64; BANDS], f64, f64)> {
-                let n = vb[0].len();
-                let mut best_viol = 1e-13;
-                let mut best_idx = 0usize;
-                let mut best_sign = 1.0f64;
-                let mut best_lim = 0.0f64;
-                let mut best_eps = 0.0f64;
-                for i in first..n {
-                    let mut y = if resid.is_empty() { 0.0f64 } else { resid[i] as f64 };
-                    for k in 0..BANDS {
-                        y += x_f64[k] * (sg as f64) * (vb[k][i] as f64);
-                    }
-                    let lim = lim_at(i);
-                    let eps = if relax_f32 { f32_dot_round_bound(vb, resid, i) } else { 0.0 };
-                    let exc = y.abs() - (lim + eps);
-                    if exc > best_viol {
-                        best_viol = exc;
-                        best_idx = i;
-                        best_sign = if y >= 0.0 { 1.0 } else { -1.0 };
-                        best_lim = lim;
-                        best_eps = eps;
-                    }
-                }
-                if best_viol > 1e-13 {
-                    let mut a = [0.0f64; BANDS];
-                    for (j, &k) in active[..d].iter().enumerate() {
-                        a[j] = best_sign * (sg as f64) * (vb[k][best_idx] as f64);
-                    }
-                    let mut fixed = if resid.is_empty() { 0.0f64 } else { best_sign * (resid[best_idx] as f64) };
-                    for k in 0..BANDS {
-                        fixed += best_sign * (lo[k] as f64) * (sg as f64) * (vb[k][best_idx] as f64);
-                    }
-                    let b = best_lim - fixed;
-                    let eps = if relax_f32 { best_eps } else { f32_dot_round_bound(vb, resid, best_idx) };
-                    Some((a, b, eps))
+                if best_v < cur_v {
+                    cur = best;
+                    cur_v = best_v;
                 } else {
-                    None
-                }
-            };
-
-            let mut cuts_a = [[0.0f64; BANDS]; LP_MAX_CUTS];
-            let mut cuts_b = [0.0f64; LP_MAX_CUTS];
-            let mut cuts_eps = [0.0f64; LP_MAX_CUTS];
-            let mut cuts_b_rel = [0.0f64; LP_MAX_CUTS];
-            let mut num_cuts = 0usize;
-
-            let push_cut = |cuts_a: &mut [[f64; BANDS]; LP_MAX_CUTS],
-                            cuts_b: &mut [f64; LP_MAX_CUTS],
-                            cuts_eps: &mut [f64; LP_MAX_CUTS],
-                            cuts_b_rel: &mut [f64; LP_MAX_CUTS],
-                            num_cuts: &mut usize,
-                            a: [f64; BANDS],
-                            b: f64,
-                            eps: f64| {
-                let mut norm = b.abs();
-                for j in 0..d {
-                    norm = norm.max(a[j].abs());
-                }
-                if norm <= 0.0 || !norm.is_finite() {
-                    return;
-                }
-                let inv = 1.0 / norm;
-                let idx = *num_cuts;
-                for j in 0..d {
-                    cuts_a[idx][j] = a[j] * inv;
-                }
-                cuts_b[idx] = b * inv;
-                cuts_eps[idx] = eps * inv;
-                cuts_b_rel[idx] = (b + eps) * inv;
-                *num_cuts += 1;
-            };
-
-            // Solve the exact `f64` LP first; if it reports infeasibility (or
-            // stalls without an `f32`-verified point), re-solve with each row
-            // RHS relaxed by its worst-case `f32` dot-product rounding bound so
-            // `BoxSearch::Infeasible` is only returned when proved beyond `f32`
-            // rounding, and otherwise return `BoxSearch::Undecided`.
-            for relaxed in [false, true] {
-                let mut exhausted = true;
-                for _ in 0..256 {
-                    let rhs_b = if relaxed { &cuts_b_rel } else { &cuts_b };
-                    let Some(res) = solve_phase1_simplex(d, &upper, &cuts_a, rhs_b, num_cuts) else {
-                        return BoxSearch::Undecided;
-                    };
-                    let cand = round_to_box(&res.u);
-                    if axes_ok(&cand) {
-                        return BoxSearch::Feasible(cand);
-                    }
-                    if res.t_lp > 1e-11 && res.t_exact > 1e-11 {
-                        if let Some(nudged) = nudge_f32_feasible(cand) {
-                            return BoxSearch::Feasible(nudged);
-                        }
-                        if relaxed {
-                            return BoxSearch::Infeasible;
-                        }
-                        exhausted = false;
-                        break;
-                    }
-
-                    let mut x_f64 = [0.0f64; BANDS];
-                    for k in 0..BANDS {
-                        x_f64[k] = lo[k] as f64;
-                    }
-                    for (i, &k) in active[..d].iter().enumerate() {
-                        x_f64[k] += res.u[i];
-                    }
-
-                    let mut pending_a = [[0.0f64; BANDS]; 3];
-                    let mut pending_b = [0.0f64; 3];
-                    let mut pending_eps = [0.0f64; 3];
-                    let mut pending_n = 0usize;
-
-                    if check_disp {
-                        if let Some((a, b, eps)) =
-                            scan_worst_f64(&c.db, &c.rd, 0, &x_f64, relaxed, &|_| (c.disp_limit as f32) as f64)
-                        {
-                            pending_a[pending_n] = a;
-                            pending_b[pending_n] = b;
-                            pending_eps[pending_n] = eps;
-                            pending_n += 1;
-                        } else if disp_bad(&cand) {
-                            let n = c.db[0].len();
-                            if let Some((a, b, eps)) = scan_worst_f64(&c.db, &c.rd, 0, &x_f64, relaxed, &|i| {
-                                (disp_window_limit(i, n) + disp_room) as f64
-                            }) {
-                                pending_a[pending_n] = a;
-                                pending_b[pending_n] = b;
-                                pending_eps[pending_n] = eps;
-                                pending_n += 1;
-                            }
-                        }
-                    }
-                    if check_vel {
-                        if let Some((a, b, eps)) =
-                            scan_worst_f64(&c.vb, &c.vcar, vfirst, &x_f64, relaxed, &|_| vlim_g as f64)
-                        {
-                            pending_a[pending_n] = a;
-                            pending_b[pending_n] = b;
-                            pending_eps[pending_n] = eps;
-                            pending_n += 1;
-                        }
-                    }
-                    if check_peak {
-                        if let Some((a, b, eps)) =
-                            scan_worst_f64(&c.peak_ab, &[], 0, &x_f64, relaxed, &|_| (c.amp_limit as f32) as f64)
-                        {
-                            pending_a[pending_n] = a;
-                            pending_b[pending_n] = b;
-                            pending_eps[pending_n] = eps;
-                            pending_n += 1;
-                        }
-                    }
-
-                    if pending_n == 0 {
-                        if let Some(nudged) = nudge_f32_feasible(cand) {
-                            return BoxSearch::Feasible(nudged);
-                        }
-                        if relaxed {
-                            return BoxSearch::Undecided;
-                        }
-                        exhausted = false;
-                        break;
-                    }
-
-                    if num_cuts + pending_n > LP_MAX_CUTS {
-                        // Preserve active basis cuts plus the most recent inactive cuts.
-                        let recent_floor = num_cuts.saturating_sub(LP_MAX_CUTS / 2);
-                        let mut keep = 0usize;
-                        for m in 0..num_cuts {
-                            if res.active_cuts[m] || m >= recent_floor {
-                                cuts_a[keep] = cuts_a[m];
-                                cuts_b[keep] = cuts_b[m];
-                                cuts_eps[keep] = cuts_eps[m];
-                                cuts_b_rel[keep] = cuts_b_rel[m];
-                                keep += 1;
-                            }
-                        }
-                        num_cuts = keep;
-                    }
-                    for p in 0..pending_n {
-                        push_cut(
-                            &mut cuts_a,
-                            &mut cuts_b,
-                            &mut cuts_eps,
-                            &mut cuts_b_rel,
-                            &mut num_cuts,
-                            pending_a[p],
-                            pending_b[p],
-                            pending_eps[p],
-                        );
-                    }
-                }
-                if exhausted {
-                    return BoxSearch::Undecided;
+                    break;
                 }
             }
-
-            BoxSearch::Undecided
+            for (ii, &ki) in active[..d].iter().enumerate() {
+                for delta_i in [-2, -1, 1, 2] {
+                    let mut cand = cur;
+                    cand[ki] = step_f32_ulp(cur[ki], delta_i, lo[ki], hi[ki]);
+                    if axes_ok(&cand) {
+                        return Some(cand);
+                    }
+                }
+                for &kj in &active[ii + 1..d] {
+                    for di in [-1, 1] {
+                        for dj in [-1, 1] {
+                            let mut cand = cur;
+                            cand[ki] = step_f32_ulp(cur[ki], di, lo[ki], hi[ki]);
+                            cand[kj] = step_f32_ulp(cur[kj], dj, lo[kj], hi[kj]);
+                            if axes_ok(&cand) {
+                                return Some(cand);
+                            }
+                        }
+                    }
+                }
+            }
+            None
         };
+
+        let f32_dot_round_bound = |vb: &[Vec<f32>; BANDS], resid: &[f32], i: usize| -> f64 {
+            let u = f64::from(f32::EPSILON) * 0.5;
+            let sub_eps = f64::from(f32::MIN_POSITIVE);
+            let sg64 = sg as f64;
+            let mut y_lo = if resid.is_empty() { 0.0f64 } else { resid[i] as f64 };
+            let mut y_hi = y_lo;
+            let mut err = 0.0f64;
+            for k in 0..BANDS {
+                let v = vb[k][i] as f64;
+                if v == 0.0 || (lo[k] == 0.0 && hi[k] == 0.0) {
+                    continue;
+                }
+                let lo_k = lo[k] as f64;
+                let hi_k = hi[k] as f64;
+                let max_k = lo_k.abs().max(hi_k.abs());
+                let e_p = if sg == 1.0 { 0.0 } else { u * (max_k * sg64.abs()) + sub_eps };
+                let w = sg64 * v;
+                let prod_lo = (lo_k * w).min(hi_k * w);
+                let prod_hi = (lo_k * w).max(hi_k * w);
+                let t_max = (max_k * sg64.abs() + e_p) * v.abs();
+                let e_t = e_p * v.abs() + (u * t_max + sub_eps);
+                let t_lo = prod_lo - e_t;
+                let t_hi = prod_hi + e_t;
+                let e_add = if y_lo == 0.0 && y_hi == 0.0 {
+                    0.0
+                } else {
+                    let sum_max = (y_lo + t_lo).abs().max((y_hi + t_hi).abs());
+                    u * sum_max + sub_eps
+                };
+                err += e_t + e_add;
+                y_lo = y_lo + t_lo - e_add;
+                y_hi = y_hi + t_hi + e_add;
+            }
+            err
+        };
+
+        let scan_worst_f64 = |vb: &[Vec<f32>; BANDS],
+                              resid: &[f32],
+                              first: usize,
+                              x_f64: &[f64; BANDS],
+                              relax_f32: bool,
+                              skip_unavoidable: bool,
+                              lim_at: &dyn Fn(usize) -> f64|
+         -> Option<([f64; BANDS], f64, f64)> {
+            let n = vb[0].len();
+            let mut best_viol = 1e-13;
+            let mut best_idx = 0usize;
+            let mut best_sign = 1.0f64;
+            let mut best_lim = 0.0f64;
+            let mut best_eps = 0.0f64;
+            for i in first..n {
+                if skip_unavoidable && !vel_sample_avoidable(i, &lo, &hi) {
+                    continue;
+                }
+                let mut y = if resid.is_empty() { 0.0f64 } else { resid[i] as f64 };
+                for k in 0..BANDS {
+                    y += x_f64[k] * (sg as f64) * (vb[k][i] as f64);
+                }
+                let lim = lim_at(i);
+                let eps = if relax_f32 { f32_dot_round_bound(vb, resid, i) } else { 0.0 };
+                let exc = y.abs() - (lim + eps);
+                if exc > best_viol {
+                    best_viol = exc;
+                    best_idx = i;
+                    best_sign = if y >= 0.0 { 1.0 } else { -1.0 };
+                    best_lim = lim;
+                    best_eps = eps;
+                }
+            }
+            if best_viol > 1e-13 {
+                let mut a = [0.0f64; BANDS];
+                for (j, &k) in active[..d].iter().enumerate() {
+                    a[j] = best_sign * (sg as f64) * (vb[k][best_idx] as f64);
+                }
+                let mut fixed = if resid.is_empty() { 0.0f64 } else { best_sign * (resid[best_idx] as f64) };
+                for k in 0..BANDS {
+                    fixed += best_sign * (lo[k] as f64) * (sg as f64) * (vb[k][best_idx] as f64);
+                }
+                let b = best_lim - fixed;
+                let eps = if relax_f32 { best_eps } else { f32_dot_round_bound(vb, resid, best_idx) };
+                Some((a, b, eps))
+            } else {
+                None
+            }
+        };
+
+        let mut cuts_a = [[0.0f64; BANDS]; LP_MAX_CUTS];
+        let mut cuts_b = [0.0f64; LP_MAX_CUTS];
+        let mut cuts_eps = [0.0f64; LP_MAX_CUTS];
+        let mut cuts_b_rel = [0.0f64; LP_MAX_CUTS];
+        let mut num_cuts = 0usize;
+
+        let push_cut = |cuts_a: &mut [[f64; BANDS]; LP_MAX_CUTS],
+                        cuts_b: &mut [f64; LP_MAX_CUTS],
+                        cuts_eps: &mut [f64; LP_MAX_CUTS],
+                        cuts_b_rel: &mut [f64; LP_MAX_CUTS],
+                        num_cuts: &mut usize,
+                        a: [f64; BANDS],
+                        b: f64,
+                        eps: f64| {
+            let mut norm = b.abs();
+            for j in 0..d {
+                norm = norm.max(a[j].abs());
+            }
+            if norm <= 0.0 || !norm.is_finite() {
+                return;
+            }
+            let inv = 1.0 / norm;
+            let idx = *num_cuts;
+            for j in 0..d {
+                cuts_a[idx][j] = a[j] * inv;
+            }
+            cuts_b[idx] = b * inv;
+            cuts_eps[idx] = eps * inv;
+            cuts_b_rel[idx] = (b + eps) * inv;
+            *num_cuts += 1;
+        };
+
+        // Solve the exact `f64` LP first; if it reports infeasibility (or
+        // stalls without an `f32`-verified point), re-solve with each row
+        // RHS relaxed by its worst-case `f32` dot-product rounding bound so
+        // `BoxSearch::Infeasible` is only returned when proved beyond `f32`
+        // rounding, and otherwise return `BoxSearch::Undecided`.
+        for relaxed in [false, true] {
+            let mut exhausted = true;
+            for _ in 0..256 {
+                let rhs_b = if relaxed { &cuts_b_rel } else { &cuts_b };
+                let Some(res) = solve_phase1_simplex(d, &upper, &cuts_a, rhs_b, num_cuts) else {
+                    return BoxSearch::Undecided;
+                };
+                let cand = round_to_box(&res.u);
+                if axes_ok(&cand) {
+                    return BoxSearch::Feasible(cand);
+                }
+                if res.t_lp > 1e-11 && res.t_exact > 1e-11 {
+                    if let Some(nudged) = nudge_f32_feasible(cand) {
+                        return BoxSearch::Feasible(nudged);
+                    }
+                    if relaxed {
+                        return BoxSearch::Infeasible;
+                    }
+                    exhausted = false;
+                    break;
+                }
+
+                let mut x_f64 = [0.0f64; BANDS];
+                for k in 0..BANDS {
+                    x_f64[k] = lo[k] as f64;
+                }
+                for (i, &k) in active[..d].iter().enumerate() {
+                    x_f64[k] += res.u[i];
+                }
+
+                let mut pending_a = [[0.0f64; BANDS]; 3];
+                let mut pending_b = [0.0f64; 3];
+                let mut pending_eps = [0.0f64; 3];
+                let mut pending_n = 0usize;
+
+                if check_disp {
+                    if let Some((a, b, eps)) =
+                        scan_worst_f64(&c.db, &c.rd, 0, &x_f64, relaxed, false, &|_| (c.disp_limit as f32) as f64)
+                    {
+                        pending_a[pending_n] = a;
+                        pending_b[pending_n] = b;
+                        pending_eps[pending_n] = eps;
+                        pending_n += 1;
+                    } else if disp_bad(&cand) {
+                        let n = c.db[0].len();
+                        if let Some((a, b, eps)) = scan_worst_f64(&c.db, &c.rd, 0, &x_f64, relaxed, false, &|i| {
+                            (disp_window_limit(i, n) + disp_room) as f64
+                        }) {
+                            pending_a[pending_n] = a;
+                            pending_b[pending_n] = b;
+                            pending_eps[pending_n] = eps;
+                            pending_n += 1;
+                        }
+                    }
+                }
+                if check_vel {
+                    if let Some((a, b, eps)) =
+                        scan_worst_f64(&c.vb, &c.vcar, vfirst, &x_f64, relaxed, skip_unavoidable_vel, &|_| {
+                            vlim_g as f64
+                        })
+                    {
+                        pending_a[pending_n] = a;
+                        pending_b[pending_n] = b;
+                        pending_eps[pending_n] = eps;
+                        pending_n += 1;
+                    }
+                }
+                if check_peak {
+                    if let Some((a, b, eps)) =
+                        scan_worst_f64(&c.peak_ab, &[], 0, &x_f64, relaxed, false, &|_| (c.amp_limit as f32) as f64)
+                    {
+                        pending_a[pending_n] = a;
+                        pending_b[pending_n] = b;
+                        pending_eps[pending_n] = eps;
+                        pending_n += 1;
+                    }
+                }
+
+                if pending_n == 0 {
+                    if let Some(nudged) = nudge_f32_feasible(cand) {
+                        return BoxSearch::Feasible(nudged);
+                    }
+                    if relaxed {
+                        return BoxSearch::Undecided;
+                    }
+                    exhausted = false;
+                    break;
+                }
+
+                if num_cuts + pending_n > LP_MAX_CUTS {
+                    // Preserve active basis cuts plus the most recent inactive cuts.
+                    let recent_floor = num_cuts.saturating_sub(LP_MAX_CUTS / 2);
+                    let mut keep = 0usize;
+                    for m in 0..num_cuts {
+                        if res.active_cuts[m] || m >= recent_floor {
+                            cuts_a[keep] = cuts_a[m];
+                            cuts_b[keep] = cuts_b[m];
+                            cuts_eps[keep] = cuts_eps[m];
+                            cuts_b_rel[keep] = cuts_b_rel[m];
+                            keep += 1;
+                        }
+                    }
+                    num_cuts = keep;
+                }
+                for p in 0..pending_n {
+                    push_cut(
+                        &mut cuts_a,
+                        &mut cuts_b,
+                        &mut cuts_eps,
+                        &mut cuts_b_rel,
+                        &mut num_cuts,
+                        pending_a[p],
+                        pending_b[p],
+                        pending_eps[p],
+                    );
+                }
+            }
+            if exhausted {
+                return BoxSearch::Undecided;
+            }
+        }
+
+        BoxSearch::Undecided
+    };
 
     // Floor-pinned velocity fallback: when `vb <= vlim_g` is infeasible inside
     // `[lo, req]`, check whether `disp_on`/`peak_on` can be satisfied while
     // `solve_vel` leaves the solution unchanged (e.g. pinning active velocity
     // bands at `lo`).
-    let find_feasible_in_box_vel_pin = |lo: [f32; BANDS], hi: [f32; BANDS], apply_floor: bool| -> BoxSearch {
-        let hi_all_pinned: [f32; BANDS] = core::array::from_fn(|k| if is_vel_active(k) { lo[k] } else { hi[k] });
-        match find_feasible_linear_box(lo, hi_all_pinned, disp_on, false, peak_on) {
-            BoxSearch::Feasible(f) if all_ok(&f) => return BoxSearch::Feasible(f),
-            BoxSearch::Undecided => return BoxSearch::Undecided,
-            BoxSearch::Feasible(_) | BoxSearch::Infeasible => {}
-        }
+    let find_feasible_in_box_vel_pin =
+        |lo: [f32; BANDS], hi: [f32; BANDS], apply_floor: bool, pin_ok: &dyn Fn(&[f32; BANDS]) -> bool| -> BoxSearch {
+            let hi_all_pinned: [f32; BANDS] = core::array::from_fn(|k| if is_vel_active(k) { lo[k] } else { hi[k] });
+            match find_feasible_linear_box(lo, hi_all_pinned, disp_on, false, peak_on, false) {
+                BoxSearch::Feasible(f) if pin_ok(&f) => return BoxSearch::Feasible(f),
+                BoxSearch::Undecided => return BoxSearch::Undecided,
+                BoxSearch::Feasible(_) | BoxSearch::Infeasible => {}
+            }
 
-        fn dfs(
-            mask: u8,
-            visited: &mut u32,
-            lo: [f32; BANDS],
-            hi: [f32; BANDS],
-            vel_active: (usize, usize),
-            all_ok: &dyn Fn(&[f32; BANDS]) -> bool,
-            solve_vel: &dyn Fn([f32; BANDS], bool) -> [f32; BANDS],
-            find_box: &dyn Fn([f32; BANDS], [f32; BANDS]) -> BoxSearch,
-        ) -> BoxSearch {
-            *visited |= 1u32 << mask;
-            let pin_hi: [f32; BANDS] = core::array::from_fn(|k| if (mask & (1 << k)) != 0 { lo[k] } else { hi[k] });
-            match find_box(lo, pin_hi) {
-                BoxSearch::Infeasible => BoxSearch::Infeasible,
-                BoxSearch::Undecided => BoxSearch::Undecided,
-                BoxSearch::Feasible(cand) => {
-                    if all_ok(&cand) {
-                        return BoxSearch::Feasible(cand);
-                    }
-                    let r_v = solve_vel(cand, false);
-                    if all_ok(&r_v) {
-                        return BoxSearch::Feasible(r_v);
-                    }
-                    let mut any_pinned = false;
-                    let mut saw_undecided = false;
-                    for k in vel_active.0..vel_active.1 {
-                        if (mask & (1 << k)) == 0 && cand[k] > lo[k] && r_v[k] <= lo[k] + 1e-6 {
-                            any_pinned = true;
-                            let next = mask | (1 << k);
-                            if (*visited & (1u32 << next)) == 0 {
-                                match dfs(next, visited, lo, hi, vel_active, all_ok, solve_vel, find_box) {
-                                    BoxSearch::Feasible(f) => return BoxSearch::Feasible(f),
-                                    BoxSearch::Undecided => saw_undecided = true,
-                                    BoxSearch::Infeasible => {}
+            fn dfs(
+                mask: u8,
+                visited: &mut u32,
+                lo: [f32; BANDS],
+                hi: [f32; BANDS],
+                vel_active: (usize, usize),
+                pin_ok: &dyn Fn(&[f32; BANDS]) -> bool,
+                solve_vel: &dyn Fn([f32; BANDS], bool) -> [f32; BANDS],
+                find_box: &dyn Fn([f32; BANDS], [f32; BANDS]) -> BoxSearch,
+            ) -> BoxSearch {
+                *visited |= 1u32 << mask;
+                let pin_hi: [f32; BANDS] = core::array::from_fn(|k| if (mask & (1 << k)) != 0 { lo[k] } else { hi[k] });
+                match find_box(lo, pin_hi) {
+                    BoxSearch::Infeasible => BoxSearch::Infeasible,
+                    BoxSearch::Undecided => BoxSearch::Undecided,
+                    BoxSearch::Feasible(cand) => {
+                        if pin_ok(&cand) {
+                            return BoxSearch::Feasible(cand);
+                        }
+                        let r_v = solve_vel(cand, false);
+                        if pin_ok(&r_v) {
+                            return BoxSearch::Feasible(r_v);
+                        }
+                        let mut any_pinned = false;
+                        let mut saw_undecided = false;
+                        for k in vel_active.0..vel_active.1 {
+                            if (mask & (1 << k)) == 0 && cand[k] > lo[k] && r_v[k] <= lo[k] + 1e-6 {
+                                any_pinned = true;
+                                let next = mask | (1 << k);
+                                if (*visited & (1u32 << next)) == 0 {
+                                    match dfs(next, visited, lo, hi, vel_active, pin_ok, solve_vel, find_box) {
+                                        BoxSearch::Feasible(f) => return BoxSearch::Feasible(f),
+                                        BoxSearch::Undecided => saw_undecided = true,
+                                        BoxSearch::Infeasible => {}
+                                    }
                                 }
                             }
                         }
-                    }
-                    if any_pinned {
-                        if saw_undecided {
-                            BoxSearch::Undecided
+                        if any_pinned {
+                            if saw_undecided {
+                                BoxSearch::Undecided
+                            } else {
+                                BoxSearch::Infeasible
+                            }
                         } else {
-                            BoxSearch::Infeasible
+                            BoxSearch::Undecided
                         }
-                    } else {
-                        BoxSearch::Undecided
                     }
                 }
             }
-        }
 
-        let mut visited = 0u32;
-        dfs(0, &mut visited, lo, hi, c.vel_active, &all_ok, &|r, rc| solve_vel(r, rc, apply_floor), &|b_lo, b_hi| {
-            find_feasible_linear_box(b_lo, b_hi, disp_on, false, peak_on)
-        })
-    };
+            let mut visited = 0u32;
+            dfs(0, &mut visited, lo, hi, c.vel_active, pin_ok, &|r, rc| solve_vel(r, rc, apply_floor), &|b_lo, b_hi| {
+                find_feasible_linear_box(b_lo, b_hi, disp_on, false, peak_on, false)
+            })
+        };
 
     if vel_on && vfloor > 0.0 {
         // Constrain active velocity gains to `[floor_lo, req]` first; only
         // permit below-floor cuts if `[floor_lo, req]` yields no verified
         // feasible point (infeasible or undecided), and never return an
         // unverified `floor_req` that violates `disp_on` or `peak_on`.
-        match find_feasible_linear_box(floor_lo, req, disp_on, true, peak_on) {
+        match find_feasible_linear_box(floor_lo, req, disp_on, true, peak_on, false) {
             BoxSearch::Feasible(feasible) => return (bisect(feasible, req), true),
             BoxSearch::Infeasible | BoxSearch::Undecided => {}
         }
-        match find_feasible_in_box_vel_pin(floor_lo, req, true) {
+        match find_feasible_in_box_vel_pin(floor_lo, req, true, &axes_point_ok) {
             BoxSearch::Feasible(feasible) => return (bisect(feasible, req), true),
             BoxSearch::Infeasible | BoxSearch::Undecided => {}
         }
@@ -2939,14 +3034,17 @@ fn enforce_fast_axes(
     // No verified feasible point was found in `[floor_lo, req]` (or velocity
     // floor is inactive). First try the alternating water-fill passes without
     // `vel_floor` so floor-limited velocity violations cut only `c.vel_active`
-    // without touching ignored bands; if that still leaves a limit violated,
-    // allow `keep_floor` and the box search to satisfy all enabled limits.
-    if vel_on && vfloor > 0.0 {
-        let unfloored = run_passes(req, 64, false, true);
-        if all_ok(&unfloored) {
-            return (unfloored, true);
+    // without touching ignored bands, accepting the retry only when the full
+    // modeled waveform is within `vlim_g` (plus `disp_on`/`peak_on`).
+    let unfloored = if vel_on && vfloor > 0.0 {
+        let u = run_passes(req, 64, false, true);
+        if !disp_bad(&u) && !peak_bad(&u) && vel_full_ok(&u) {
+            return (u, true);
         }
-    }
+        Some(u)
+    } else {
+        None
+    };
     let mut keep_floor = floor_req;
     for _ in 0..16 {
         let prev = keep_floor;
@@ -2960,34 +3058,76 @@ fn enforce_fast_axes(
             break;
         }
     }
-    if all_ok(&keep_floor) {
+    if !disp_bad(&keep_floor) && !peak_bad(&keep_floor) && vel_full_ok(&keep_floor) {
         return (bisect(keep_floor, req), true);
     }
     let vel_active_lo: [f32; BANDS] = core::array::from_fn(|k| if is_vel_active(k) { 0.0 } else { req[k] });
+    let vel_hi_in: [f32; BANDS] = core::array::from_fn(|k| if is_vel_active(k) { req_in[k] } else { req[k] });
     let below_lo: [f32; BANDS] =
         core::array::from_fn(|k| if is_vel_active(k) || need_non_vel_cuts { 0.0 } else { req[k] });
-    let try_box = |lo_box: [f32; BANDS]| -> Option<[f32; BANDS]> {
-        if let BoxSearch::Feasible(feasible) = find_feasible_linear_box(lo_box, req, disp_on, vel_on, peak_on) {
-            return Some(bisect(feasible, req));
+    let below_lo_in: [f32; BANDS] =
+        core::array::from_fn(|k| if is_vel_active(k) || need_non_vel_cuts { 0.0 } else { req_in[k] });
+    let try_linear_boxes = |skip_unavoidable: bool| -> Option<[f32; BANDS]> {
+        let mut boxes = [([0.0; BANDS], [0.0; BANDS]); 6];
+        let mut n_boxes = 0usize;
+        if vel_on && vel_active_lo != below_lo {
+            boxes[n_boxes] = (vel_active_lo, req);
+            n_boxes += 1;
         }
+        boxes[n_boxes] = (below_lo, req);
+        n_boxes += 1;
+        if vel_on && vel_hi_in != req && vel_hi_in != req_in {
+            if vel_active_lo != below_lo {
+                boxes[n_boxes] = (vel_active_lo, vel_hi_in);
+                n_boxes += 1;
+            }
+            boxes[n_boxes] = (below_lo, vel_hi_in);
+            n_boxes += 1;
+        }
+        if req != req_in {
+            if vel_on && vel_active_lo_in != below_lo_in {
+                boxes[n_boxes] = (vel_active_lo_in, req_in);
+                n_boxes += 1;
+            }
+            boxes[n_boxes] = (below_lo_in, req_in);
+            n_boxes += 1;
+        }
+        for &(lo_box, hi_box) in &boxes[..n_boxes] {
+            if let BoxSearch::Feasible(feasible) =
+                find_feasible_linear_box(lo_box, hi_box, disp_on, vel_on, peak_on, skip_unavoidable)
+            {
+                return Some(bisect(feasible, hi_box));
+            }
+        }
+        None
+    };
+    let try_vel_pin = |lo_box: [f32; BANDS]| -> Option<[f32; BANDS]> {
         if vel_on {
-            if let BoxSearch::Feasible(feasible) = find_feasible_in_box_vel_pin(lo_box, req, false) {
+            if let BoxSearch::Feasible(feasible) = find_feasible_in_box_vel_pin(lo_box, req, false, &all_ok) {
                 return Some(bisect(feasible, req));
             }
         }
         None
     };
-    let out = if vel_on && vel_active_lo != below_lo {
-        if let Some(found) = try_box(vel_active_lo) {
+    let out = if let Some(found) = try_linear_boxes(false) {
+        found
+    } else if let Some(u) = unfloored.filter(|u| axes_point_ok(u)) {
+        u
+    } else if let Some(found) = try_linear_boxes(true) {
+        found
+    } else if let Some(u) = unfloored.filter(|u| all_ok(u)) {
+        u
+    } else if vel_on && vel_active_lo != below_lo {
+        if let Some(found) = try_vel_pin(vel_active_lo) {
             found
-        } else if let Some(found) = try_box(below_lo) {
+        } else if let Some(found) = try_vel_pin(below_lo) {
             found
         } else if all_ok(&[0.0; BANDS]) {
             bisect([0.0; BANDS], req)
         } else {
             [0.0; BANDS]
         }
-    } else if let Some(found) = try_box(below_lo) {
+    } else if let Some(found) = try_vel_pin(below_lo) {
         found
     } else if all_ok(&[0.0; BANDS]) {
         bisect([0.0; BANDS], req)
@@ -5118,5 +5258,344 @@ mod fault_tests {
         assert!(used_carry, "expected unfloored fallback when floor 0.5 leaves sample 1 at 2.0 > 1.0");
         assert_eq!(got_carry[1], 0.25, "{got_carry:?}");
         assert_eq!(got_carry[2], 1.0, "{got_carry:?}");
+    }
+
+    #[test]
+    fn fast_axis_fallback_rejects_avoidable_cancellation_overshoot() {
+        let mut p = params();
+        p.control_sample_peak = 0;
+        p.control_displacement = 0;
+        p.control_velocity = 1;
+        let mut u = Unit::new(p);
+        let r = u.run.as_mut().unwrap();
+        let od = r.od;
+        let c = &mut r.ch[0];
+        let sg = 1.0f32;
+        let vlim_g = 1.0f32;
+
+        // Samples `2a + 2b` (sample 0) and `-2 + 2a` (sample 1), limit 1.0:
+        // unfloored water-fill returns `[0.25, 0.25]` giving `-1.5` on sample 1,
+        // whereas `[0.5, 0.0]` satisfies both samples (`1.0` and `-1.0`).
+        for vel_floor in [0.5f64, 0.1f64, 0.0f64] {
+            c.vel_active = (1, 3);
+            c.vcar.fill(0.0);
+            c.vcar[1] = -2.0;
+            for b in &mut c.vb {
+                b.fill(0.0);
+            }
+            c.vb[1][0] = 2.0;
+            c.vb[2][0] = 2.0;
+            c.vb[1][1] = 2.0;
+            c.vel_floor = vel_floor;
+            let vfloor = vel_floor as f32 / sg;
+            let (got, used_fallback) = enforce_fast_axes(
+                c,
+                false,
+                true,
+                false,
+                od,
+                0,
+                sg,
+                vlim_g,
+                &|req, _, apply_floor| {
+                    velocity_band_gains(
+                        &c.vb,
+                        &c.vcar,
+                        0,
+                        vlim_g,
+                        sg,
+                        c.vel_active,
+                        req,
+                        if apply_floor { vfloor } else { 0.0 },
+                    )
+                },
+                [1.0; BANDS],
+            );
+            assert!(used_fallback, "vel_floor={vel_floor}: expected fallback entry");
+            assert!(
+                modeled_velocity_peak(&c.vb, &c.vcar, 0, sg, &got) <= vlim_g,
+                "vel_floor={vel_floor}: avoidable overshoot in {got:?}"
+            );
+            assert_eq!(got[1], 0.5, "vel_floor={vel_floor}: {got:?}");
+            assert!(got[2] <= 1e-7, "vel_floor={vel_floor}: {got:?}");
+        }
+
+        // Same cancellation combined with an unavoidable carry-only peak (`3.0`
+        // at sample 0): sample 1 (`2a + 2b`) and sample 2 (`-2 + 2a`) must still
+        // resolve to `[0.5, 0.0]` rather than leaving `-1.5` at sample 2 across
+        // all velocity floors (`0.5`, `0.1`, `0.0`).
+        for vel_floor in [0.5f64, 0.1f64, 0.0f64] {
+            c.vel_active = (1, 3);
+            c.vcar.fill(0.0);
+            c.vcar[0] = 3.0;
+            c.vcar[2] = -2.0;
+            for b in &mut c.vb {
+                b.fill(0.0);
+            }
+            c.vb[1][1] = 2.0;
+            c.vb[2][1] = 2.0;
+            c.vb[1][2] = 2.0;
+            c.vel_floor = vel_floor;
+            let vfloor = vel_floor as f32 / sg;
+            let (got_comb, used_comb) = enforce_fast_axes(
+                c,
+                false,
+                true,
+                false,
+                od,
+                0,
+                sg,
+                vlim_g,
+                &|req, _, apply_floor| {
+                    velocity_band_gains(
+                        &c.vb,
+                        &c.vcar,
+                        0,
+                        vlim_g,
+                        sg,
+                        c.vel_active,
+                        req,
+                        if apply_floor { vfloor } else { 0.0 },
+                    )
+                },
+                [1.0; BANDS],
+            );
+            assert!(used_comb, "vel_floor={vel_floor}: expected fallback entry");
+            assert!((2.0 * got_comb[1] + 2.0 * got_comb[2]).abs() <= vlim_g, "vel_floor={vel_floor}: {got_comb:?}");
+            assert!((-2.0 + 2.0 * got_comb[1]).abs() <= vlim_g, "vel_floor={vel_floor}: {got_comb:?}");
+            assert_eq!(got_comb[1], 0.5, "vel_floor={vel_floor}: {got_comb:?}");
+            assert!(got_comb[2] <= 1e-7, "vel_floor={vel_floor}: {got_comb:?}");
+        }
+
+        // Peak limiting cutting velocity-ignored band `i = band 3` (`4i <= 1`
+        // -> `i = 0.25`) turns `-1.5 - 2i + 2a` into `-2.0 + 2a`, so
+        // `vel_sample_avoidable` must evaluate ignored bands at the candidate
+        // point rather than freezing `req_in[3] = 1.0`.
+        for vel_floor in [0.5f64, 0.1f64, 0.0f64] {
+            c.vel_active = (1, 3);
+            c.amp_limit = 1.0;
+            c.vcar.fill(0.0);
+            c.vcar[1] = -1.5;
+            for b in &mut c.vb {
+                b.fill(0.0);
+            }
+            for b in &mut c.peak_ab {
+                b.fill(0.0);
+            }
+            c.vb[1][0] = 2.0;
+            c.vb[2][0] = 2.0;
+            c.vb[1][1] = 2.0;
+            c.vb[3][1] = -2.0;
+            c.peak_ab[3][0] = 4.0;
+            c.vel_floor = vel_floor;
+            let vfloor = vel_floor as f32 / sg;
+            let (got_peak, used_peak) = enforce_fast_axes(
+                c,
+                false,
+                true,
+                true,
+                od,
+                0,
+                sg,
+                vlim_g,
+                &|req, _, apply_floor| {
+                    velocity_band_gains(
+                        &c.vb,
+                        &c.vcar,
+                        0,
+                        vlim_g,
+                        sg,
+                        c.vel_active,
+                        req,
+                        if apply_floor { vfloor } else { 0.0 },
+                    )
+                },
+                [1.0; BANDS],
+            );
+            assert!(used_peak, "vel_floor={vel_floor}: expected fallback entry");
+            assert!(
+                modeled_velocity_peak(&c.vb, &c.vcar, 0, sg, &got_peak) <= vlim_g,
+                "vel_floor={vel_floor}: avoidable overshoot in {got_peak:?}"
+            );
+            assert!(
+                modeled_velocity_peak(&c.peak_ab, &[], 0, sg, &got_peak) <= c.amp_limit as f32,
+                "vel_floor={vel_floor}: peak overshoot in {got_peak:?}"
+            );
+            assert_eq!(got_peak[1], 0.5, "vel_floor={vel_floor}: {got_peak:?}");
+            assert!(got_peak[2] <= 1e-7, "vel_floor={vel_floor}: {got_peak:?}");
+            assert_eq!(got_peak[3], 0.25, "vel_floor={vel_floor}: {got_peak:?}");
+        }
+    }
+
+    #[test]
+    fn fast_axis_probe_covers_coupled_rounding_and_stall_fixtures() {
+        let probe_params = |axes: [bool; 5]| -> Params {
+            let mut p = params();
+            let [a, b, c, d, e] = axes.map(u32::from);
+            (
+                p.control_sample_peak,
+                p.control_displacement,
+                p.control_velocity,
+                p.control_power,
+                p.control_temperature,
+            ) = (a, b, c, d, e);
+            for ch in &mut p.ch[..2] {
+                ch.velocity_ignore_low_band = 1;
+                ch.velocity_ignore_high_band = 1;
+            }
+            p
+        };
+
+        // 1) Coupled displacement (2a - 1.9b) and sample peak (-1.996a + 1.9b) on
+        // active velocity bands 1 and 2 with floor 0.5 and limits 0.0012:
+        // (0.5, 0.52579) is feasible, so fallback must preserve >= 0.5.
+        let mut probe = Unit::new(probe_params([true, true, true, false, true]));
+        let (got_coupled, used_coupled) = probe.fast_axis_probe(
+            0,
+            [0.0, 2.0, -1.9, 0.0, 0.0],
+            [0.0; BANDS],
+            [0.0, -1.996, 1.9, 0.0, 0.0],
+            0.0012,
+            0.5,
+            0.0012,
+            0.5,
+        );
+        assert!(used_coupled, "expected fallback entry on coupled disp/peak fixture");
+        assert_eq!(probe.fast_axis_fallback_count(0), 1);
+        assert!((2.0 * got_coupled[1] - 1.9 * got_coupled[2]).abs() <= 0.0012, "{got_coupled:?}");
+        assert!((-1.996 * got_coupled[1] + 1.9 * got_coupled[2]).abs() <= 0.0012, "{got_coupled:?}");
+        assert!(
+            got_coupled[1] >= 0.5 && got_coupled[2] >= 0.5,
+            "expected floor-preserving active gains >= 0.5, got {got_coupled:?}"
+        );
+
+        // 1b) Thin-sliver feasible region on the same coupled fixture with
+        // floor = 0.5999999: (0.5999999, 0.6309473) preserves the floor and stays
+        // within the 0.0012 limits.
+        let sliver_floor = 0.5999999;
+        let (got_sliver, used_sliver) = probe.fast_axis_probe(
+            0,
+            [0.0, 2.0, -1.9, 0.0, 0.0],
+            [0.0; BANDS],
+            [0.0, -1.996, 1.9, 0.0, 0.0],
+            0.0012,
+            0.5,
+            0.0012,
+            sliver_floor,
+        );
+        assert!(used_sliver, "expected fallback entry on thin-sliver coupled disp/peak fixture");
+        assert_eq!(probe.fast_axis_fallback_count(0), 2);
+        assert!((2.0 * got_sliver[1] - 1.9 * got_sliver[2]).abs() <= 0.0012, "{got_sliver:?}");
+        assert!((-1.996 * got_sliver[1] + 1.9 * got_sliver[2]).abs() <= 0.0012, "{got_sliver:?}");
+        assert!(
+            got_sliver[1] >= sliver_floor as f32 && got_sliver[2] >= sliver_floor as f32,
+            "expected floor-preserving active gains >= {sliver_floor}, got {got_sliver:?}"
+        );
+
+        // 1c) Exact-f64 infeasible / f32-feasible rounding boundary on the same
+        // coupled fixture: floor = 0.6 with limits (0.0012013912, 0.0011985302).
+        let (got_round, used_round) = probe.fast_axis_probe(
+            0,
+            [0.0, 2.0, -1.9, 0.0, 0.0],
+            [0.0; BANDS],
+            [0.0, -1.996, 1.9, 0.0, 0.0],
+            0.0012013912,
+            0.5,
+            0.0011985302,
+            0.6,
+        );
+        assert!(used_round, "expected fallback entry on f32-rounding coupled disp/peak fixture");
+        assert_eq!(probe.fast_axis_fallback_count(0), 3);
+        assert!((2.0 * got_round[1] - 1.9 * got_round[2]).abs() <= 0.0012013912, "{got_round:?}");
+        assert!((-1.996 * got_round[1] + 1.9 * got_round[2]).abs() <= 0.0011985302, "{got_round:?}");
+        assert!(
+            got_round[1] >= 0.6 && got_round[2] >= 0.6,
+            "expected floor-preserving active gains >= 0.6, got {got_round:?}"
+        );
+
+        // 1d) Lowering only the peak limit to 0.00119849 at floor = 0.6 makes the
+        // relaxed LP feasible in f64 (BoxSearch::Undecided) while [0.6, 1.0]^2 is
+        // f32-infeasible; fallback must cut below floor rather than returning an
+        // unverified floor_req that violates displacement and sample peak.
+        let (got_undecided, used_undecided) = probe.fast_axis_probe(
+            0,
+            [0.0, 2.0, -1.9, 0.0, 0.0],
+            [0.0; BANDS],
+            [0.0, -1.996, 1.9, 0.0, 0.0],
+            0.0012013912,
+            0.5,
+            0.00119849,
+            0.6,
+        );
+        assert!(used_undecided, "expected fallback entry when BoxSearch::Undecided");
+        assert_eq!(probe.fast_axis_fallback_count(0), 4);
+        assert!((2.0 * got_undecided[1] - 1.9 * got_undecided[2]).abs() <= 0.0012013912, "{got_undecided:?}");
+        assert!((-1.996 * got_undecided[1] + 1.9 * got_undecided[2]).abs() <= 0.00119849, "{got_undecided:?}");
+        assert!(got_undecided[1] > 0.0 && got_undecided[2] > 0.0 && got_undecided[1] < 0.6, "{got_undecided:?}");
+
+        // 2) Coupled displacement (2a - 1.996b) and velocity (-1.996a + 2b) with
+        // floor 0.25 on active band 1 and limits 0.002.
+        let (got_vel, used_vel) = probe.fast_axis_probe(
+            0,
+            [2.0, -1.996, 0.0, 0.0, 0.0],
+            [-1.996, 2.0, 0.0, 0.0, 0.0],
+            [0.0; BANDS],
+            0.002,
+            0.002,
+            1.0,
+            0.25,
+        );
+        assert!(used_vel, "expected fallback entry on coupled disp/vel fixture");
+        assert_eq!(probe.fast_axis_fallback_count(0), 5);
+        assert!((2.0 * got_vel[0] - 1.996 * got_vel[1]).abs() <= 0.002, "{got_vel:?}");
+        assert!((-1.996 * got_vel[0] + 2.0 * got_vel[1]).abs() <= 0.002, "{got_vel:?}");
+        assert!(got_vel[1] >= 0.25, "expected active gain >= 0.25, got {got_vel:?}");
+
+        // 3) Truly floor-infeasible coupled fixture (floor 0.7 > 0.6 max feasible `a`
+        // for 2a - 1.9b <= 0.0012 and -1.996a + 1.9b <= 0.0012): below-floor cut
+        // is permitted and still satisfies both limits.
+        let (got_below, used_below) = probe.fast_axis_probe(
+            0,
+            [0.0, 2.0, -1.9, 0.0, 0.0],
+            [0.0; BANDS],
+            [0.0, -1.996, 1.9, 0.0, 0.0],
+            0.0012,
+            0.7,
+            0.0012,
+            0.7,
+        );
+        assert!(used_below, "expected fallback entry on below-floor coupled fixture");
+        assert!((2.0 * got_below[1] - 1.9 * got_below[2]).abs() <= 0.0012, "{got_below:?}");
+        assert!((-1.996 * got_below[1] + 1.9 * got_below[2]).abs() <= 0.0012, "{got_below:?}");
+        assert!(got_below[1] < 0.7 && got_below[1] > 0.0, "{got_below:?}");
+
+        // 4) Unfloored velocity solver 1-ULP stall: `2.0 - 1.5 = 0.5` against
+        // `vlim = 0.49999997` stalls `velocity_band_gains` at `[1.0; 5]`; fallback
+        // must still trigger based on modeled peak and cut to `<= vlim`.
+        let vlim_stall = f32::from_bits(0.5f32.to_bits() - 1);
+        let mut probe_vel = Unit::new(probe_params([false, false, true, false, true]));
+        assert!(!probe_vel.is_failsafe());
+        for (i, vel_floor) in [0.5f64, 1.0f64].into_iter().enumerate() {
+            let (got_stall, used_stall) = probe_vel.fast_axis_probe(
+                0,
+                [0.0; BANDS],
+                [0.0, 2.0, -1.5, 0.0, 0.0],
+                [0.0; BANDS],
+                1.0,
+                vlim_stall,
+                1.0,
+                vel_floor,
+            );
+            assert!(used_stall, "expected fallback entry on unfloored velocity stall (vel_floor={vel_floor})");
+            assert_eq!(probe_vel.fast_axis_fallback_count(0), (i + 1) as u64);
+            let peak_stall = (2.0f32 * got_stall[1]) - (1.5f32 * got_stall[2]);
+            assert!(peak_stall.abs() <= vlim_stall, "vel_floor={vel_floor}: peak {peak_stall:.9} > {vlim_stall:.9}");
+        }
+
+        // Invalid channel index must return safely without panicking.
+        assert_eq!(
+            probe.fast_axis_probe(99, [0.0; BANDS], [0.0; BANDS], [0.0; BANDS], 1.0, 1.0, 1.0, 0.5),
+            ([0.0; BANDS], false)
+        );
     }
 }
