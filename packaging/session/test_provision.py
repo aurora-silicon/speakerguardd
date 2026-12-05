@@ -1415,14 +1415,32 @@ class SessionStopStart(unittest.TestCase):
         v2_unit = os.path.join(udir, "speakerguardd-v2-graph.service")
         with open(v2_unit, "w") as f:
             f.write("[Unit]\nDescription=test\n")
+        stub = os.path.join(self.p.root, "fake-provision")
+        with open(stub, "w") as f:
+            f.write("#!/bin/sh\nexit 1\n")
+        os.chmod(stub, 0o755)
         self.assertEqual(
-            prov.ensure_pipewire_graph_requirement(self.p, preferred="speakerguardd-graph.service"),
+            prov.ensure_pipewire_graph_requirement(
+                self.p, preferred="speakerguardd-graph.service", provision_bin=stub
+            ),
             "speakerguardd-v2-graph.service",
         )
         with open(self.p.pipewire_graph_dropin) as f:
             text = f.read()
-        self.assertIn("Requires=speakerguardd-v2-graph.service", text)
+        self.assertNotIn("Requires=", text)
         self.assertIn("After=speakerguardd-v2-graph.service", text)
+        self.assertIn(f'''ExecStartPre=/bin/sh -c 'test ! -x "$1" || exec "$1" graph-user' _ {stub}''', text)
+
+        # While installed, a failing graph-user blocks PipeWire (ExecStartPre exits 1).
+        import subprocess
+        cmd = ["/bin/sh", "-c", 'test ! -x "$1" || exec "$1" graph-user', "_", stub]
+        self.assertEqual(subprocess.run(cmd).returncode, 1)
+
+        # If the package is erased without running any uninstall hook (both
+        # unit and provision executable vanish while the runtime drop-in stays),
+        # ExecStartPre self-disarms (exits 0) and has no dangling Requires=.
+        os.unlink(stub)
+        self.assertEqual(subprocess.run(cmd).returncode, 0)
 
         # When the unsuffixed upstream unit is installed and preferred, prefer it.
         os.unlink(v2_unit)
@@ -1434,11 +1452,10 @@ class SessionStopStart(unittest.TestCase):
         )
         with open(self.p.pipewire_graph_dropin) as f:
             text = f.read()
-        self.assertIn("Requires=speakerguardd-graph.service", text)
+        self.assertNotIn("Requires=", text)
         self.assertIn("After=speakerguardd-graph.service", text)
 
-        # Removing the installed unit removes the previously generated runtime
-        # drop-in so PipeWire does not fail on a missing Required unit.
+        # Explicit cleanup still removes the drop-in when invoked without a unit.
         os.unlink(os.path.join(udir, "speakerguardd-graph.service"))
         self.assertIsNone(prov.ensure_pipewire_graph_requirement(self.p, preferred="speakerguardd-graph.service"))
         self.assertFalse(os.path.exists(self.p.pipewire_graph_dropin))

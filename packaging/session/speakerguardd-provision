@@ -221,11 +221,14 @@ def resolve_installed_graph_unit(p, preferred=None):
     return None
 
 
-def ensure_pipewire_graph_requirement(p, preferred=None, user=None, reload_live=None):
-    """Install the runtime user drop-in that makes pipewire.service require
-    the installed graph unit on both fresh and upgraded systems, remove any
-    stale drop-in if the graph unit is no longer installed, and reload the
-    active user manager (retrying on future passes if reload fails)."""
+def ensure_pipewire_graph_requirement(p, preferred=None, user=None, reload_live=None, provision_bin=None):
+    """Install the runtime user drop-in that enforces fail-closed graph-user
+    gating before PipeWire starts even on upgraded systems holding only a
+    legacy .wants/ symlink. Uses After= plus a self-disarming ExecStartPre=
+    check on the installed speakerguardd-provision binary instead of Requires=
+    so erasing the package without an uninstall hook never breaks PipeWire
+    startup with a missing-unit error. Reloads an active user manager and
+    retries on future passes if reload fails."""
     do_reload = (not p.root) if reload_live is None else bool(reload_live)
     unit = resolve_installed_graph_unit(p, preferred)
     if not unit:
@@ -235,12 +238,16 @@ def ensure_pipewire_graph_requirement(p, preferred=None, user=None, reload_live=
         if had_dropin and user and do_reload:
             user_systemctl(user, "daemon-reload", timeout=20)
         return None
+    prov_bin = provision_bin or os.path.abspath(__file__)
     content = (
-        "# Written by speakerguardd-provision so PipeWire requires the installed\n"
-        "# graph unit even on upgraded systems that hold only a .wants/ symlink.\n"
+        "# Written by speakerguardd-provision so PipeWire fails closed if\n"
+        "# graph-user cannot verify raw-PCM protection (even with a legacy\n"
+        "# .wants/ symlink), while staying harmless if the package is removed.\n"
         "[Unit]\n"
-        f"Requires={unit}\n"
         f"After={unit}\n"
+        "[Service]\n"
+        f'''ExecStartPre=/bin/sh -c 'test ! -x "$1" || exec "$1" graph-user' _ {prov_bin}
+'''
     )
     prev = None
     try:
@@ -255,7 +262,7 @@ def ensure_pipewire_graph_requirement(p, preferred=None, user=None, reload_live=
         write_atomic(p.pipewire_graph_dropin, content, 0o644)
         unlink(p.pipewire_graph_reloaded)
     if user and do_reload:
-        want_marker = f"{user}:{unit}\n"
+        want_marker = f"{user}:{unit}:{prov_bin}\n"
         have_marker = None
         try:
             with open(p.pipewire_graph_reloaded) as f:
