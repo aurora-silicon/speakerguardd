@@ -1403,9 +1403,35 @@ class SessionStopStart(unittest.TestCase):
         self.assertFalse(os.path.exists(self.p.session_stopped))
         self.assertTrue(all(m.state[u] == "active" for u in self.ALL))
 
-    def test_pipewire_requires_dropin_written_even_on_fail_closed_run(self):
-        prov.ensure_pipewire_graph_requirement(self.p)
-        self.assertTrue(os.path.exists(self.p.pipewire_graph_dropin))
+    def test_pipewire_requires_dropin_uses_installed_v2_unit_name(self):
+        # Without any installed graph unit file, no broken Requires= drop-in is written.
+        self.assertIsNone(prov.ensure_pipewire_graph_requirement(self.p))
+        self.assertFalse(os.path.exists(self.p.pipewire_graph_dropin))
+
+        # Fedora/ALARM install speakerguardd-v2-graph.service while keeping
+        # speakerguardd-provision unchanged: auto-detect and name that unit.
+        udir = os.path.join(self.p.root, "usr/lib/systemd/user")
+        os.makedirs(udir, exist_ok=True)
+        v2_unit = os.path.join(udir, "speakerguardd-v2-graph.service")
+        with open(v2_unit, "w") as f:
+            f.write("[Unit]\nDescription=test\n")
+        self.assertEqual(
+            prov.ensure_pipewire_graph_requirement(self.p, preferred="speakerguardd-graph.service"),
+            "speakerguardd-v2-graph.service",
+        )
+        with open(self.p.pipewire_graph_dropin) as f:
+            text = f.read()
+        self.assertIn("Requires=speakerguardd-v2-graph.service", text)
+        self.assertIn("After=speakerguardd-v2-graph.service", text)
+
+        # When the unsuffixed upstream unit is installed and preferred, prefer it.
+        os.unlink(v2_unit)
+        with open(os.path.join(udir, "speakerguardd-graph.service"), "w") as f:
+            f.write("[Unit]\nDescription=test\n")
+        self.assertEqual(
+            prov.ensure_pipewire_graph_requirement(self.p, preferred="speakerguardd-graph.service"),
+            "speakerguardd-graph.service",
+        )
         with open(self.p.pipewire_graph_dropin) as f:
             text = f.read()
         self.assertIn("Requires=speakerguardd-graph.service", text)
