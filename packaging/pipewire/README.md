@@ -65,7 +65,14 @@ lists is a snapshot PipeWire does not refresh on every volume change; the
 plugin's control itself follows each change (filter-graph's info log shows
 each write).
 Zero/non-finite scalar mutes residual history as well as the input. Balance
-controls are not exposed; the chain uses its centred defaults.
+controls are not exposed; the chain uses its centred defaults. The sink's
+`capture.props` also pins `channelmix.min-volume = 1.0` and
+`channelmix.max-volume = 1.0` so PipeWire's `audioconvert` never applies
+`channelVolumes` a second time ahead of `voicing:volume` (PipeWire's
+`filter-graph` omits `softMute`/`softVolumes` on a redundant `mute` or
+`channelVolumes` `Props` write, which clears `audioconvert`'s
+`have_soft_volume` flag); `mute = true` still silences `channelmix` directly,
+and `voicing:volume = 0.0` silences the chain output.
 
 After an approved per-board gate change, rerun provisioning and the
 self-check/activation sequence, then restart the graph's PipeWire session so

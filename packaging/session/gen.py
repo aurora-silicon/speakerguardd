@@ -331,6 +331,16 @@ def voicing_conf(m, c, w):
                node.force-rate = {c['rate']}
                audio.channels = 2
                audio.position = [ FL FR ]
+               # PipeWire's filter-graph omits softMute/softVolumes when a Props
+               # update repeats the current mute or channelVolumes (e.g.
+               # `wpctl set-mute 0` when already unmuted), causing audioconvert
+               # to clear have_soft_volume and apply channelVolumes a second
+               # time ahead of voicing:volume. Pin channelmix gain to unity so
+               # audioconvert never attenuates or boosts the stream; mute still
+               # zeroes output in channelmix, and voicing:volume owns volume
+               # attenuation (including silencing at 0.0).
+               channelmix.min-volume = 1.0
+               channelmix.max-volume = 1.0
                priority.session = 1000
                node.loop.name = "{SPEAKER_LOOP_NAME}"
                node.loop.class = "{SPEAKER_LOOP_CLASS}"

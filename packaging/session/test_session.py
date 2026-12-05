@@ -975,6 +975,19 @@ class Generated(unittest.TestCase):
             self.assertNotIn("graph.json", wp_new)
             self.assertIn("node.disabled = true", wp_new)
 
+    def test_voicing_sink_pins_channelmix_gain_to_unity(self):
+        # PipeWire's filter-graph omits softMute/softVolumes when a Props
+        # update repeats the current mute or channelVolumes, causing
+        # audioconvert to clear have_soft_volume and apply channelVolumes a
+        # second time ahead of voicing:volume (#335). Every generated voicing
+        # sink must pin channelmix.{min,max}-volume = 1.0 in capture.props.
+        for m in gen.machines():
+            c, w = voiced(m)
+            conf = gen.pipewire_conf(m, c, w, voicing_pre=True)
+            voicing = conf.split(f'node.name = "sgv2.voicing.{m}"', 1)[1].split("}", 1)[0]
+            self.assertIn("channelmix.min-volume = 1.0", voicing, m)
+            self.assertIn("channelmix.max-volume = 1.0", voicing, m)
+
 
     def test_the_protect_input_is_internal(self):
         # A desktop that lists it, or resolves its volume keys through the
