@@ -822,6 +822,83 @@ class Graph(Base):
         finally:
             os.chmod(pwd, 0o755)
 
+    def test_seat_user_skips_graph_when_raw_rule_source_missing(self):
+        """If the generated raw-PCM WirePlumber rule source is missing or
+        unreadable, graph-user skips the speaker graph and removes any stale
+        managed speaker-graph symlinks rather than leaving the graph active
+        without the raw-PCM hide rule."""
+        home = self.provisioned()
+        pwd = os.path.join(home, "pipewire", "pipewire.conf.d")
+        wpd = os.path.join(home, "wireplumber", "wireplumber.conf.d")
+        os.makedirs(pwd)
+        os.makedirs(wpd)
+        pw_graph = os.path.join(pwd, "sgv2-j316.conf")
+        wp_graph = os.path.join(wpd, "60-sgv2-j316.conf")
+        os.symlink(os.path.join(self.p.graph, "pipewire", "sgv2-j316.conf"), pw_graph)
+        os.symlink(os.path.join(self.p.graph, "wireplumber", "60-sgv2-j316.conf"), wp_graph)
+        os.unlink(os.path.join(self.p.raw, "59-sgv2-raw.conf"))
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = prov.cmd_graph_user(self.args("graph-user"), self.p)
+        self.assertEqual(rc, 0)
+        self.assertIn("source is unavailable", err.getvalue())
+        self.assertIn("skipping speaker graph", err.getvalue())
+        self.assertFalse(os.path.lexists(os.path.join(wpd, "59-sgv2-raw.conf")))
+        self.assertFalse(os.path.lexists(pw_graph))
+        self.assertFalse(os.path.lexists(wp_graph))
+
+    def test_seat_user_fails_closed_when_unprotected_speaker_link_cannot_be_removed(self):
+        """When raw-PCM protection is unavailable and a stale managed
+        speaker-graph symlink cannot be removed, graph-user exits non-zero
+        instead of returning success with an unprotected speaker graph."""
+        if os.geteuid() == 0:
+            self.skipTest("root ignores directory permissions")
+        home = self.provisioned()
+        pwd = os.path.join(home, "pipewire", "pipewire.conf.d")
+        wpd = os.path.join(home, "wireplumber", "wireplumber.conf.d")
+        os.makedirs(pwd)
+        os.makedirs(wpd)
+        pw_graph = os.path.join(pwd, "sgv2-j316.conf")
+        os.symlink(os.path.join(self.p.graph, "pipewire", "sgv2-j316.conf"), pw_graph)
+        os.chmod(wpd, 0o555)
+        os.chmod(pwd, 0o555)
+        try:
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                rc = prov.cmd_graph_user(self.args("graph-user"), self.p)
+            self.assertEqual(rc, 1)
+            self.assertIn("skipping speaker graph", err.getvalue())
+            self.assertIn("cannot remove", err.getvalue())
+            self.assertIn("raw-PCM protection is unavailable", err.getvalue())
+            self.assertFalse(os.path.lexists(os.path.join(wpd, "59-sgv2-raw.conf")))
+            self.assertTrue(os.path.islink(pw_graph))
+        finally:
+            os.chmod(pwd, 0o755)
+            os.chmod(wpd, 0o755)
+
+    def test_seat_user_fails_closed_when_raw_source_missing_and_speaker_link_stuck(self):
+        """Missing raw rule source combined with an unremovable managed
+        speaker-graph symlink also exits non-zero."""
+        if os.geteuid() == 0:
+            self.skipTest("root ignores directory permissions")
+        home = self.provisioned()
+        pwd = os.path.join(home, "pipewire", "pipewire.conf.d")
+        os.makedirs(pwd)
+        pw_graph = os.path.join(pwd, "sgv2-j316.conf")
+        os.symlink(os.path.join(self.p.graph, "pipewire", "sgv2-j316.conf"), pw_graph)
+        os.unlink(os.path.join(self.p.raw, "59-sgv2-raw.conf"))
+        os.chmod(pwd, 0o555)
+        try:
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                rc = prov.cmd_graph_user(self.args("graph-user"), self.p)
+            self.assertEqual(rc, 1)
+            self.assertIn("source is unavailable", err.getvalue())
+            self.assertIn("cannot remove", err.getvalue())
+            self.assertTrue(os.path.islink(pw_graph))
+        finally:
+            os.chmod(pwd, 0o755)
+
     def test_activate_while_the_switch_test_is_deferred(self):
         """Before login with the switch test deferred: no graph (an earlier
         one is removed), the seat user's session gets the raw-PCM rules

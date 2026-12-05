@@ -1444,8 +1444,12 @@ def wait_switch_test(p, limit):
 
 def cmd_graph_user(args, p):
     """In the user's session, before PipeWire: link the graph for the seat
-    user, and remove the links for every other user. Never fails: a missing
-    graph only means no speakers for this session."""
+    user, and remove the links for every other user. Exits zero when the
+    session is left in a safe state (including when no speaker graph is
+    linked), and non-zero if a managed speaker-graph link could not be removed
+    while raw-PCM protection is unavailable."""
+    import gen
+
     wait_switch_test(p, args.switch_test_wait)
     conf = read_kv(p.conf)
     st = read_kv(p.graph_state)
@@ -1454,14 +1458,18 @@ def cmd_graph_user(args, p):
     # Every user, the seat user before the self-check passes included: no
     # WirePlumber node on the raw speaker or sense PCMs this boot
     for f in sorted(glob.glob(os.path.join(p.raw, "*.conf"))):
-        raw[("wireplumber", os.path.basename(f))] = f
+        if os.path.isfile(f) and os.access(f, os.R_OK):
+            raw[("wireplumber", os.path.basename(f))] = f
     prefixes = tuple({os.path.join(p.graph, ""), os.path.join(os.path.realpath(p.graph), "")})
+    raw_prefixes = tuple({os.path.join(p.raw, ""), os.path.join(os.path.realpath(p.raw), "")})
+    mic_prefixes = tuple({os.path.join(p.mic, ""), os.path.join(os.path.realpath(p.mic), "")})
     dirs = user_conf_dirs()
     # Link the WirePlumber raw-PCM rules before the speaker graph so a seat
-    # user with an unwritable wireplumber.conf.d (or a conflicting file at the
-    # raw rule's name) is left with no speakers rather than a PipeWire graph
-    # without the raw-PCM hide rule.
-    raw_ok = True
+    # user with an unwritable wireplumber.conf.d, a conflicting file at the
+    # raw rule's name, or a missing raw rule source is left with no speakers
+    # rather than a PipeWire graph without the raw-PCM hide rule.
+    raw_src_ok = ("wireplumber", gen.RAW_RULES) in raw
+    raw_ok = raw_src_ok
     wp_dir = dirs["wireplumber"]
     for (_, n), target in raw.items():
         path = os.path.join(wp_dir, n)
@@ -1496,12 +1504,15 @@ def cmd_graph_user(args, p):
                 for f in sorted(glob.glob(os.path.join(p.graph, d, "*.conf"))):
                     want[(d, os.path.basename(f))] = f
             want.update(spatial_ready(p, os.getuid()))
+        elif not raw_src_ok:
+            log("raw-PCM WirePlumber rule source is unavailable: skipping speaker graph for this session")
         else:
             log("raw-PCM WirePlumber rule could not be linked: skipping speaker graph for this session")
     # The built-in microphone's graph, whatever the speakers' state: both of
     # its files for the user it is provisioned for, or neither
     mic = mic_ready(p, os.getuid())
     keep = {**want, **mic}
+    speaker_link_left = False
     for d in ("wireplumber", "pipewire"):
         cdir = dirs[d]
         try:
@@ -1518,6 +1529,8 @@ def cmd_graph_user(args, p):
                     unlink(path)
                 except OSError as e:
                     log(f"cannot remove {path} ({e}): leaving it")
+                    if not target.startswith(raw_prefixes) and not target.startswith(mic_prefixes):
+                        speaker_link_left = True
                 else:
                     log(f"removed {path}")
         for (dd, n), target in want.items():
@@ -1542,6 +1555,9 @@ def cmd_graph_user(args, p):
         log(f"{not_seat_reason(conf, st)}: no speaker graph here")
     if not mic and os.path.exists(p.mic_state):
         log("no speakerguardd microphone graph for this session: the distribution's microphone graph is in use")
+    if not raw_ok and speaker_link_left:
+        log("managed speaker-graph link could not be removed while raw-PCM protection is unavailable")
+        return 1
     return 0
 
 
