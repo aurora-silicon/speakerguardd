@@ -53,15 +53,16 @@ INVALID_SPEAKER_ID = unit.INVALID_SPEAKER_ID
 
 def selects_by_speaker_id(database_entry):
     """Whether this AID's database entry selects anything by `spid`."""
-    def walk(n):
-        if isinstance(n, dict):
-            if n.get("Selector") == "spid":
+    stack = [plistlib.loads(database_entry)]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            if node.get("Selector") == "spid":
                 return True
-            return any(walk(v) for v in n.values())
-        if isinstance(n, list):
-            return any(walk(v) for v in n)
-        return False
-    return walk(plistlib.loads(database_entry))
+            stack.extend(node.values())
+        elif isinstance(node, list):
+            stack.extend(node)
+    return False
 
 
 # --- staging ------------------------------------------------------------------
@@ -206,41 +207,6 @@ def collect(staged, identity, speaker_id, speaker_id_known):
     if not c.bundle:
         raise CollectError("the installer's collector produced no bundle")
     return c.bundle, build
-
-
-# The BuzzKill unit (`aufx/buzk`), as the tuning's strips and graphs name an
-# Audio Unit: a dictionary whose `type` and `subtype` are FourCCs, either as
-# integers or as four-character strings.
-BUZZ_UNIT = ("aufx", "buzk")
-
-
-def _fourcc(v):
-    if isinstance(v, int) and 0 <= v <= 0xFFFFFFFF:
-        return v.to_bytes(4, "big").decode("latin-1")
-    return v if isinstance(v, str) else None
-
-
-def has_buzz_unit(bundle):
-    """Whether any property list of the bundle names a BuzzKill unit: its
-    graph then needs the BuzzKill quadrature matrix to compile."""
-    def walk(n):
-        if isinstance(n, dict):
-            if (_fourcc(n.get("type")), _fourcc(n.get("subtype"))) == BUZZ_UNIT:
-                return True
-            return any(walk(v) for v in n.values())
-        if isinstance(n, list):
-            return any(walk(v) for v in n)
-        return False
-    for rel, data in bundle.items():
-        if rel == audio_tuning.MANIFEST or not data.startswith((b"bplist", b"<?xml", b"<plist")):
-            continue
-        try:
-            doc = plistlib.loads(data)
-        except Exception:
-            continue
-        if walk(doc):
-            return True
-    return False
 
 
 # Manifest records a newer installer writes that this speakerguardd does

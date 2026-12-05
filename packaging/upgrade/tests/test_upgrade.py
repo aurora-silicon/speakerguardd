@@ -96,6 +96,19 @@ class SpeakerId(unittest.TestCase):
         self.assertTrue(collect.selects_by_speaker_id(per_vendor))
         self.assertFalse(collect.selects_by_speaker_id(neutral))
 
+    def test_selects_deeply_nested_without_recursion_error(self):
+        from unittest import mock
+        depth = sys.getrecursionlimit() + 500
+        deep_true = {"Selector": "spid", "Value": 1}
+        deep_false = {"Selector": "hwid", "Value": 1}
+        for _ in range(depth):
+            deep_true = {"next": [deep_true]}
+            deep_false = {"next": [deep_false]}
+        with mock.patch.object(collect.plistlib, "loads", return_value=deep_true):
+            self.assertTrue(collect.selects_by_speaker_id(b"ignored"))
+        with mock.patch.object(collect.plistlib, "loads", return_value=deep_false):
+            self.assertFalse(collect.selects_by_speaker_id(b"ignored"))
+
     def test_chosen(self):
         p = os.path.join(HERE, "spid.bin")
         try:
@@ -226,32 +239,6 @@ class RecordsThisReaderDoesNotRead(unittest.TestCase):
         b[at.MANIFEST] = json.dumps(m).encode()
         with mock.patch.dict(collect.UNREAD_RECORDS, self.FUTURE), self.assertRaises(collect.CollectError):
             collect.for_this_reader(b)
-
-def buzz_strip(subtype=0x62757A6B, kind=0x61756678, fmt=plistlib.FMT_BINARY):
-    """A strip naming one Audio Unit, the way the tuning's strips do."""
-    return plistlib.dumps({"Boxes": [{"unit": {"type": kind, "subtype": subtype, "manufacturer": "appl"}}]},
-                          fmt=fmt)
-
-
-class BuzzUnit(unittest.TestCase):
-    """has_buzz_unit: whether the tuning's graph names a BuzzKill unit."""
-
-    def test_integer_fourccs(self):
-        self.assertTrue(collect.has_buzz_unit({"AID1/s.austrip": buzz_strip()}))
-
-    def test_string_fourccs(self):
-        self.assertTrue(collect.has_buzz_unit({"AID1/s.austrip": buzz_strip("buzk", "aufx", plistlib.FMT_XML)}))
-
-    def test_other_units_and_files(self):
-        self.assertFalse(collect.has_buzz_unit({
-            "AID1/s.austrip": buzz_strip(subtype=0x7662656E),       # vben
-            "AID1/t.austrip": buzz_strip(kind=0x61756D78),          # aumx/buzk
-            "lsm2-mask-lattice.bin": b"buzk" * 200,                  # not a property list
-        }))
-
-    def test_the_manifest_is_not_read(self):
-        from aurora_speaker_upgrade.asahi_firmware import audio_tuning as at
-        self.assertFalse(collect.has_buzz_unit({at.MANIFEST: buzz_strip()}))
 
 
 class DualKernelRun(unittest.TestCase):
