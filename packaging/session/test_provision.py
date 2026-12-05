@@ -1374,25 +1374,42 @@ class SessionStopStart(unittest.TestCase):
         self.assertFalse(os.path.exists(self.p.session_stopped))
         self.assertEqual(m.verbs(), [])
 
-    def test_failed_graph_unit_blocks_session_start(self):
+    def test_failed_graph_unit_blocks_session_start_and_preserves_retry(self):
         m = FakeUserManager(active=self.ALL)
         real = m.__call__
+        fail_graph = [True]
 
         def mgr(user, *a, timeout=60):
-            if a[:2] == ("start", "speakerguardd-graph.service"):
+            if a[:2] == ("start", "speakerguardd-graph.service") and fail_graph[0]:
                 m.calls.append((m.now, a))
                 return types.SimpleNamespace(returncode=1, stdout="", stderr="stale speaker graph link could not be removed")
             return real(user, *a, timeout=timeout)
         mgr.monotonic, mgr.sleep = m.monotonic, m.sleep
+        args = types.SimpleNamespace(graph_unit="speakerguardd-graph.service", start_wait=1.0)
         with self.manager(mgr):
             prov.session_stop(self.p, "u")
-            down = prov.session_start(self.p, "speakerguardd-graph.service")
-        self.assertIn("speakerguardd-graph.service", down)
-        self.assertIn("pipewire.service", down)
-        self.assertIn("wireplumber.service", down)
-        starts = [c[1] for c in m.calls if c[1][0] == "start"]
-        self.assertEqual(starts, [("start", "speakerguardd-graph.service")])
-        self.assertTrue(all(m.state[u] == "inactive" for u in self.ALL))
+            # First attempt fails: PipeWire stays down, exit code is 1, record stays for retry.
+            rc1 = prov.cmd_session_start(args, self.p)
+            self.assertEqual(rc1, 1)
+            self.assertTrue(os.path.exists(self.p.session_stopped))
+            self.assertEqual(prov.read_session_record(self.p)[0], "u")
+            starts = [c[1] for c in m.calls if c[1][0] == "start"]
+            self.assertEqual(starts, [("start", "speakerguardd-graph.service")])
+            self.assertTrue(all(m.state[u] == "inactive" for u in self.ALL))
+            # Transient error clears: second attempt retries from preserved record and succeeds.
+            fail_graph[0] = False
+            rc2 = prov.cmd_session_start(args, self.p)
+        self.assertEqual(rc2, 0)
+        self.assertFalse(os.path.exists(self.p.session_stopped))
+        self.assertTrue(all(m.state[u] == "active" for u in self.ALL))
+
+    def test_pipewire_requires_dropin_written_even_on_fail_closed_run(self):
+        prov.ensure_pipewire_graph_requirement(self.p)
+        self.assertTrue(os.path.exists(self.p.pipewire_graph_dropin))
+        with open(self.p.pipewire_graph_dropin) as f:
+            text = f.read()
+        self.assertIn("Requires=speakerguardd-graph.service", text)
+        self.assertIn("After=speakerguardd-graph.service", text)
 
     def test_start_without_a_record_does_nothing(self):
         m = FakeUserManager(active=())

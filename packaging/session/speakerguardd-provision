@@ -160,6 +160,9 @@ class Paths:
         # The seat user's audio session units stopped for an interface switch
         # (session-stop), for session-start
         self.session_stopped = os.path.join(self.graph, "session.stopped")
+        # Runtime systemd --user drop-in so upgraded installs that still hold
+        # pipewire.service.wants/ enforce Requires=speakerguardd-graph.service
+        self.pipewire_graph_dropin = r("/run/systemd/user/pipewire.service.d/10-speakerguardd-graph.conf")
         # The built-in microphone (mic_step): its blob, binding and record
         # beside the speakers', never in them
         self.mic = os.path.join(self.state, "mic.bin")
@@ -190,6 +193,25 @@ def sha256_file(path):
         for b in iter(lambda: f.read(1 << 16), b""):
             h.update(b)
     return h.hexdigest()
+
+
+PIPEWIRE_GRAPH_DROPIN = (
+    "# Written by speakerguardd-provision so PipeWire requires\n"
+    "# speakerguardd-graph.service even on installed systems whose\n"
+    "# package only holds a legacy pipewire.service.wants/ symlink.\n"
+    "[Unit]\n"
+    "Requires=speakerguardd-graph.service\n"
+    "After=speakerguardd-graph.service\n"
+)
+
+
+def ensure_pipewire_graph_requirement(p):
+    """Install the runtime user drop-in that makes pipewire.service require
+    speakerguardd-graph.service on both fresh and upgraded systems."""
+    d = os.path.dirname(p.pipewire_graph_dropin)
+    os.makedirs(d, mode=0o755, exist_ok=True)
+    os.chmod(d, 0o755)
+    write_atomic(p.pipewire_graph_dropin, PIPEWIRE_GRAPH_DROPIN, 0o644)
 
 
 def write_atomic(path, text, mode=0o644):
@@ -573,6 +595,7 @@ def run_speakers(args, p):
            "speaker_id": speaker_id_raw(args.dt), "compiler": "-", "source": "-", "params_sha256": "-",
            "voicing_pre": "false", "protection_units": "-", "compile_refusals": -1, "provenance": "-", "compiled": False, "seat_user": "-", "seat_how": "-"}
     try:
+        ensure_pipewire_graph_requirement(p)
         ensure_dir(p.state, 0o755, live)
         ensure_dir(p.etc, 0o755, live)
         override = read_kv(p.override)
@@ -1253,14 +1276,15 @@ def session_start(p, graph_unit, wait=START_WAIT_S):
     user, units = read_session_record(p)
     if not user:
         return []
-    unlink(p.session_stopped)
     if not units:
+        unlink(p.session_stopped)
         return []
     r = user_systemctl(user, "start", graph_unit, timeout=200)
     order = [u for u in SESSION_SOCKETS[::-1] + SESSION_SERVICES[::-1] if u in units]
     if r.returncode != 0:
         log(f"{user}: systemctl --user start {graph_unit} failed; refusing to start audio session: {(r.stderr or '').strip()[-200:]}")
         return [graph_unit] + order
+    unlink(p.session_stopped)
     r = user_systemctl(user, "start", "--no-block", *order, timeout=20)
     if r.returncode != 0:
         log(f"{user}: systemctl --user start failed: {(r.stderr or '').strip()[-200:]}")
@@ -1328,6 +1352,7 @@ def deferral_satisfied(p):
 def cmd_activate(args, p):
     """The self-check passed: generate the graph from its record, then
     bring the seat user's session onto it."""
+    ensure_pipewire_graph_requirement(p)
     conf = read_kv(p.conf)
     if not conf.get("SGV2_USER"):
         log(f"{p.conf} names no seat user: provisioning has not passed")
@@ -1383,6 +1408,7 @@ def cmd_deactivate(args, p):
     the kernel's own limit holds the speakers."""
     import gen
 
+    ensure_pipewire_graph_requirement(p)
     conf = read_kv(p.conf)
     clear_graph(p, result="off")
     # The raw-PCM rules and the UCM marker hide the distribution's own
@@ -1817,8 +1843,8 @@ def cmd_session_stop(args, p):
 
 def cmd_session_start(args, p):
     """After the switch: the session session-stop stopped starts again."""
-    session_start(p, args.graph_unit, args.start_wait)
-    return 0
+    down = session_start(p, args.graph_unit, args.start_wait)
+    return 1 if down else 0
 
 
 def cmd_status(args, p):
