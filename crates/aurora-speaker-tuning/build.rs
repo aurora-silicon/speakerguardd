@@ -24,6 +24,7 @@ const SKIP: &[&str] = &[
     "aurora-speaker-tuning/src/lattice.rs",
     "aurora-speaker-tuning/src/machine.rs",
     "aurora-speaker-tuning/src/mic.rs",
+    "aurora-speaker-tuning/src/spatial.rs",
     "aurora-speaker-tuning/src/units.rs",
     "aurora-speaker-tuning/src/voicing/parity.rs",
     "sgv2-core/src/spp3.rs",
@@ -38,13 +39,18 @@ const SKIP: &[&str] = &[
     "sgv2-core/src/machine.rs",
     "sgv2-core/src/placeholder.rs",
     "sgv2-core/src/mic",
+    "sgv2-core/src/spatial",
 ];
 
 /// Modules in `SKIP` whose declaration line (`pub mod NAME;` in the crate
-/// root, relative to `crates/`) is left out of the hash too: the built-in
-/// microphone chain, which shares the crates but never renders the voicing.
-const SKIP_DECLARATIONS: &[(&str, &str)] =
-    &[("aurora-speaker-tuning/src/lib.rs", "pub mod mic;"), ("sgv2-core/src/lib.rs", "pub mod mic;")];
+/// root, relative to `crates/`) is left out of the hash too: companion chains
+/// (microphone, spatial audio) that share the crates without rendering voicing.
+const SKIP_DECLARATIONS: &[(&str, &str)] = &[
+    ("aurora-speaker-tuning/src/lib.rs", "pub mod mic;"),
+    ("aurora-speaker-tuning/src/lib.rs", "pub mod spatial;"),
+    ("sgv2-core/src/lib.rs", "pub mod mic;"),
+    ("sgv2-core/src/lib.rs", "pub mod spatial;"),
+];
 
 /// A hashed file's bytes, without the declarations of `SKIP_DECLARATIONS`.
 fn hashed(rel: &str, data: Vec<u8>) -> Vec<u8> {

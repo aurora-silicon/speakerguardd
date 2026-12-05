@@ -51,6 +51,7 @@ pub mod plist;
 pub mod prestage;
 pub mod reference;
 pub mod select;
+pub mod spatial;
 pub mod spp3;
 pub mod spts;
 pub mod strip;

@@ -56,6 +56,7 @@ pub mod handoff;
 pub mod mic;
 pub mod page;
 pub mod preroll;
+pub mod spatial;
 pub mod ttl;
 pub mod voicing;
 
@@ -665,8 +666,10 @@ pub extern "C" fn lv2_descriptor(index: u32) -> *const Lv2Descriptor {
     let i = i - DESCRIPTORS.len();
     if i < voicing::VARIANTS.len() {
         voicing::descriptor(i)
-    } else {
+    } else if i - voicing::VARIANTS.len() < mic::VARIANTS.len() {
         mic::descriptor(i - voicing::VARIANTS.len())
+    } else {
+        spatial::descriptor(i - voicing::VARIANTS.len() - mic::VARIANTS.len())
     }
 }
 
@@ -855,7 +858,10 @@ mod tests {
         assert!(!d.is_null());
         assert!(!lv2_descriptor(VARIANTS.len() as u32).is_null());
         assert!(!lv2_descriptor((VARIANTS.len() + voicing::VARIANTS.len()) as u32).is_null());
-        assert!(lv2_descriptor((VARIANTS.len() + voicing::VARIANTS.len() + mic::VARIANTS.len()) as u32).is_null());
+        assert!(lv2_descriptor(
+            (VARIANTS.len() + voicing::VARIANTS.len() + mic::VARIANTS.len() + spatial::VARIANTS.len()) as u32
+        )
+        .is_null());
         unsafe {
             let h = ((*d).instantiate)(d, 48_000.0, core::ptr::null(), core::ptr::null());
             // past the ramp in that follows activate (gate::RAMP_IN_MS)

@@ -24,6 +24,12 @@
 //! subset of a voicing chain Spec the microphone compiler emits: filter
 //! nodes at a fixed state (sections, gain, level-dependent slots; no
 //! volume automation) and sum nodes, with no graph links or relays.
+//!
+//! Stage tags: 1 gain, 2 DC blocker, 3 graph, 4 identity, 5 suppressor,
+//! 6 frequency-placed suppressor (the fields of 5), 7 delay (frames). Tags
+//! 6 and 7 came later within version 2: a decoder that predates them
+//! refuses a blob holding one (an unknown stage), and decodes every other
+//! blob as before, since no older stage's encoding changed.
 
 use super::blend::BlendLaw;
 use super::sens::Sens;
@@ -41,6 +47,9 @@ pub const VERSION: u32 = 2;
 pub const HEADER_LEN: usize = 76;
 pub const MAX_BYTES: usize = 4 * 1024 * 1024;
 pub const FLAG_PARTIAL: u32 = 1;
+/// The suppressor order that older blobs carried; written into the reserved
+/// word so that older decoders still accept new blobs.
+const LEGACY_SENS_ORDER: usize = 48;
 pub const UNIT_LEN: usize = 32;
 
 /// What the blob is bound to.
@@ -300,23 +309,43 @@ fn put_stages(o: &mut Vec<u8>, stages: &[Stage]) {
             }
             Stage::Sens(s) => {
                 put_u32(o, 5);
-                put_u32(o, s.mics as u32);
-                put_u32(o, s.hop as u32);
-                put_u32(o, s.bypass as u32);
-                put_u32(o, s.order as u32);
-                for v in [s.signal_ms, s.gain_ms, s.output_db, s.floor_db, s.multiplier] {
-                    put_f64(o, v);
-                }
-                put_u32(o, s.artifact as u32);
-                put_f64(o, s.threshold);
-                put_f64(o, s.scale);
-                put_u32(o, s.min_len as u32);
-                put_u32(o, s.aggressive as u32);
-                for v in &s.profile {
-                    put_f64(o, *v);
-                }
+                put_sens(o, s);
+            }
+            // Added within version 2 as new tags (older decoders refuse a
+            // blob holding one, as any unknown stage; every older stage
+            // keeps its encoding, so older blobs decode unchanged).
+            Stage::SensFreq(s) => {
+                put_u32(o, 6);
+                put_sens(o, s);
+            }
+            Stage::Delay { frames } => {
+                put_u32(o, 7);
+                put_u32(o, *frames as u32);
             }
         }
+    }
+}
+
+/// A suppressor's fields, as stage 5 has always carried them.
+fn put_sens(o: &mut Vec<u8>, s: &Sens) {
+    put_u32(o, s.mics as u32);
+    put_u32(o, s.hop as u32);
+    put_u32(o, s.bypass as u32);
+    // Reserved: held the suppressor's AR order, which the stage no
+    // longer uses. It still carries a value that older decoders
+    // accept (1 to 128 and below twice the hop), so blobs load in
+    // both directions across an upgrade or a downgrade.
+    put_u32(o, LEGACY_SENS_ORDER.min((2 * s.hop).saturating_sub(1)).max(1) as u32);
+    for v in [s.signal_ms, s.gain_ms, s.output_db, s.floor_db, s.multiplier] {
+        put_f64(o, v);
+    }
+    put_u32(o, s.artifact as u32);
+    put_f64(o, s.threshold);
+    put_f64(o, s.scale);
+    put_u32(o, s.min_len as u32);
+    put_u32(o, s.aggressive as u32);
+    for v in &s.profile {
+        put_f64(o, *v);
     }
 }
 
@@ -332,43 +361,46 @@ fn get_stages(r: &mut Reader<'_>, fs: f64) -> Result<Vec<Stage>> {
                 let b = r.bytes(4)?;
                 Stage::Identity([b[0], b[1], b[2], b[3]])
             }
-            5 => {
-                let mics = r.count(MAX_MICS)?;
-                let hop = r.count(super::MAX_HOP)?;
-                let bypass = r.bool()?;
-                let order = r.count(super::sens::MAX_ORDER)?;
-                let (signal_ms, gain_ms, output_db, floor_db, multiplier) =
-                    (r.f64()?, r.f64()?, r.f64()?, r.f64()?, r.f64()?);
-                let artifact = r.bool()?;
-                let (threshold, scale) = (r.f64()?, r.f64()?);
-                let min_len = r.count(super::MAX_HOP)?;
-                let aggressive = r.bool()?;
-                let mut profile = Vec::with_capacity(mics * (hop + 1));
-                for _ in 0..mics * (hop + 1) {
-                    profile.push(r.f64()?);
-                }
-                Stage::Sens(Sens {
-                    mics,
-                    hop,
-                    bypass,
-                    order,
-                    signal_ms,
-                    gain_ms,
-                    output_db,
-                    floor_db,
-                    multiplier,
-                    artifact,
-                    threshold,
-                    scale,
-                    min_len,
-                    aggressive,
-                    profile,
-                })
-            }
+            5 => Stage::Sens(get_sens(r)?),
+            6 => Stage::SensFreq(get_sens(r)?),
+            7 => Stage::Delay { frames: r.count(super::MAX_DELAY)? },
             _ => return Err(BlobError::Length),
         });
     }
     Ok(out)
+}
+
+fn get_sens(r: &mut Reader<'_>) -> Result<Sens> {
+    let mics = r.count(MAX_MICS)?;
+    let hop = r.count(super::MAX_HOP)?;
+    let bypass = r.bool()?;
+    // Reserved (was the AR order; any value is ignored).
+    r.u32()?;
+    let (signal_ms, gain_ms, output_db, floor_db, multiplier) = (r.f64()?, r.f64()?, r.f64()?, r.f64()?, r.f64()?);
+    let artifact = r.bool()?;
+    let (threshold, scale) = (r.f64()?, r.f64()?);
+    let min_len = r.count(super::MAX_HOP)?;
+    let aggressive = r.bool()?;
+    let mut profile = Vec::with_capacity(mics * (hop + 1));
+    for _ in 0..mics * (hop + 1) {
+        profile.push(r.f64()?);
+    }
+    Ok(Sens {
+        mics,
+        hop,
+        bypass,
+        signal_ms,
+        gain_ms,
+        output_db,
+        floor_db,
+        multiplier,
+        artifact,
+        threshold,
+        scale,
+        min_len,
+        aggressive,
+        profile,
+    })
 }
 
 const LAW_REALS: usize = 16;
@@ -716,6 +748,37 @@ mod tests {
         assert_eq!(h.flags, FLAG_PARTIAL);
         assert_eq!(h.latency, 959 + 480);
         assert!(super::super::Engine::new(q).is_some());
+    }
+
+    #[test]
+    fn the_frequency_placed_suppressor_and_the_delay_round_trip_as_their_own_tags() {
+        let mut p = params();
+        let sp = super::super::sens::tests::params(3, 480);
+        p.pre.push(Stage::SensFreq(sp.clone()));
+        p.pre.push(Stage::Gain { db: -2.0 });
+        p.post.insert(0, Stage::Delay { frames: 480 });
+        let b = encode(&p, &binding()).unwrap();
+        let (h, q) = decode(&b).unwrap();
+        assert_eq!(q, p);
+        assert_eq!(h.latency, 959 + 480 + 480);
+        assert!(super::super::Engine::new(q).is_some());
+        // tag 6 carries exactly stage 5's fields
+        let mut a = Vec::new();
+        put_stages(&mut a, &[Stage::Sens(sp.clone())]);
+        let mut f = Vec::new();
+        put_stages(&mut f, &[Stage::SensFreq(sp)]);
+        assert_eq!((a[4..8].to_vec(), f[4..8].to_vec()), (5u32.to_le_bytes().to_vec(), 6u32.to_le_bytes().to_vec()));
+        assert_eq!(a[8..], f[8..]);
+        // tag 7: the frame count
+        let mut d = Vec::new();
+        put_stages(&mut d, &[Stage::Delay { frames: 480 }]);
+        assert_eq!(d, [1u32, 7, 480].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+        // an unknown tag, or a delay over the bound, is refused
+        let mut r = Reader(&[1u32, 8].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+        assert_eq!(get_stages(&mut r, 48_000.0), Err(BlobError::Length));
+        let big = (super::super::MAX_DELAY + 1) as u32;
+        let bytes: Vec<u8> = [1u32, 7, big].iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert_eq!(get_stages(&mut Reader(&bytes), 48_000.0), Err(BlobError::Length));
     }
 
     #[test]

@@ -74,6 +74,7 @@ struct Args {
     buzzkill_matrix: Option<PathBuf>,
     allow_partial: bool,
     report: Option<PathBuf>,
+    rate: u32,
 }
 
 fn usage() -> ! {
@@ -81,6 +82,7 @@ fn usage() -> ! {
         "usage: aurora-speaker-tuning {{dump|validate}} [--json] [--speaker-id N] [PATH | --tunings-root DIR --aid N]\n       \
          aurora-speaker-tuning compile [--speaker-id N] [--board B [--unit-id U | --unit-id-file F]] [--development] [--voicing-pre] [--prestage identity|tuning] [--bundle PATH | --tunings-root DIR --aid N] -o BLOB\n       \
          aurora-speaker-tuning mic-compile [--board B [--unit-id U | --unit-id-file F]] [--development] [--allow-partial] [--report JSON] [--bundle PATH | --tunings-root DIR --aid N] -o BLOB\n       \
+         aurora-speaker-tuning spatial-compile [--board B [--unit-id U | --unit-id-file F]] [--development] [--rate HZ] [--report JSON] [--bundle PATH | --tunings-root DIR --aid N] -o BLOB\n       \
          aurora-speaker-tuning plan [--speaker-id N] [PATH | --tunings-root DIR --aid N]\n       \
          aurora-speaker-tuning identify [--json] [PATH | --tunings-root DIR --aid N]\n       \
          aurora-speaker-tuning blob BLOB [BLOB]\n       \
@@ -100,6 +102,7 @@ fn parse_args() -> Args {
         Some("plist") => "plist",
         Some("compile") => "compile",
         Some("mic-compile") => "mic-compile",
+        Some("spatial-compile") => "spatial-compile",
         Some("blob") => "blob",
         Some("identify") => "identify",
         Some("plan") => "plan",
@@ -126,6 +129,7 @@ fn parse_args() -> Args {
         buzzkill_matrix: None,
         allow_partial: false,
         report: None,
+        rate: 48_000,
     };
     while let Some(x) = it.next() {
         match x.as_str() {
@@ -156,6 +160,7 @@ fn parse_args() -> Args {
             "--development" => a.development = true,
             "--allow-partial" => a.allow_partial = true,
             "--report" => a.report = Some(it.next().map(PathBuf::from).unwrap_or_else(|| usage())),
+            "--rate" => a.rate = it.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| usage()),
             "--attestations" => a.attestations = Some(it.next().map(PathBuf::from).unwrap_or_else(|| usage())),
             "--key-only" => a.key_only = true,
             "--voicing-pre" => a.voicing_pre = true,
@@ -177,10 +182,15 @@ fn parse_args() -> Args {
     if (a.voicing_pre || a.prestage != compile::PreStageMode::default()) && a.cmd != "compile" {
         usage();
     }
-    if (a.allow_partial || a.report.is_some()) && a.cmd != "mic-compile" {
+    if a.allow_partial && a.cmd != "mic-compile" {
         usage();
     }
-    if a.unit_id.is_some() && (a.board.is_none() || !matches!(a.cmd.as_str(), "compile" | "mic-compile")) {
+    if a.report.is_some() && !matches!(a.cmd.as_str(), "mic-compile" | "spatial-compile") {
+        usage();
+    }
+    if a.unit_id.is_some()
+        && (a.board.is_none() || !matches!(a.cmd.as_str(), "compile" | "mic-compile" | "spatial-compile"))
+    {
         usage();
     }
     a
@@ -538,7 +548,7 @@ fn main() {
     let bundle = match (&a.tunings_root, a.aid, &a.path) {
         (Some(root), Some(aid), None) => Bundle::from_tunings_root(root, aid),
         (None, None, Some(p)) => Bundle::open(p),
-        (None, None, None) => Bundle::discover(),
+        (None, None, None) => default_bundle(),
         _ => usage(),
     };
     if a.cmd == "identify" {
@@ -550,6 +560,9 @@ fn main() {
     }
     if a.cmd == "mic-compile" {
         mic_compile(bundle, &a);
+    }
+    if a.cmd == "spatial-compile" {
+        spatial_compile(bundle, &a);
     }
     let mut diags = Diagnostics::default();
     let dt = std::path::Path::new(machine::DEVICE_TREE);
@@ -785,4 +798,74 @@ fn mic_compile(bundle: aurora_speaker_tuning::Result<Bundle>, a: &Args) -> ! {
             exit(1)
         }
     }
+}
+
+/// `spatial-compile`: built-in speaker spatial playback configuration
+/// ([`aurora_speaker_tuning::spatial`]). Exits 0 when written, 4 when the
+/// bundle does not advertise spatial playback (e.g. mono desktops), 1 on error.
+fn spatial_compile(bundle: aurora_speaker_tuning::Result<Bundle>, a: &Args) -> ! {
+    use aurora_speaker_tuning::spatial;
+    let out = a.out.clone().unwrap_or_else(|| usage());
+    let mut diags = Diagnostics::default();
+    let dt = std::path::Path::new(machine::DEVICE_TREE);
+    let m = match (&a.board, &a.unit_id) {
+        (Some(b), Some(u)) => Machine::with_unit(b, u),
+        (Some(b), None) => Machine::new(b),
+        (None, _) => Machine::from_device_tree(dt),
+    };
+    let res = bundle.and_then(|b| m.and_then(|m| spatial::compile_blob(&b, &m, a.rate, a.development, &mut diags)));
+    let (blob, report) = match res {
+        Ok(x) => x,
+        Err(e) => {
+            diags.from_error("spatial-compile", &e);
+            print_diags(&diags);
+            exit(1)
+        }
+    };
+    if let Some(p) = &a.report {
+        if let Err(e) = write_atomic(p, serde_json::to_string_pretty(&report).unwrap().as_bytes()) {
+            eprintln!("{}: {e}", p.display());
+            exit(1);
+        }
+    }
+    print_diags(&diags);
+    match blob {
+        Some(b) => {
+            if let Err(e) = write_atomic(&out, &b) {
+                eprintln!("{}: {e}", out.display());
+                exit(1);
+            }
+            eprintln!(
+                "wrote {} ({} bytes): {}, {} Hz, {} channel override(s)",
+                out.display(),
+                b.len(),
+                report.aid,
+                report.sample_rate,
+                report.overridden_channels
+            );
+            exit(0)
+        }
+        None => {
+            eprintln!("spatial-compile: {}: {}", report.aid, report.detail);
+            exit(4)
+        }
+    }
+}
+
+/// The runtime tree the vendor-firmware unit unpacks from the ESP at boot.
+/// Arch (and any distro that does not copy vendor firmware into
+/// /lib/firmware) has the installer's bundle only here; the upgrader
+/// already searches it (aurora_speaker_upgrade/unit.py INSTALLER_BUNDLES).
+const RUNTIME_VENDOR_DIR: &str = "/run/aurora-firmware/vendorfw/apple/audio-tuning";
+
+/// The default search, in the upgrader's order: /lib/firmware, then the
+/// runtime vendor firmware tree, then the ESP archive (Bundle::discover).
+fn default_bundle() -> aurora_speaker_tuning::Result<Bundle> {
+    let lib = std::path::Path::new(aurora_speaker_tuning::VENDOR_DIR);
+    let run = std::path::Path::new(RUNTIME_VENDOR_DIR);
+    let name = aurora_speaker_tuning::manifest::NAME;
+    if !lib.join(name).exists() && run.join(name).exists() {
+        return Bundle::from_dir(run);
+    }
+    Bundle::discover()
 }

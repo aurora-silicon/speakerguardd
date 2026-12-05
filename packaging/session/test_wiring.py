@@ -69,6 +69,131 @@ class OwnerSenseWrites(unittest.TestCase):
             sgsc.switch_set(ctl, "Left Tweeter ISENSE Switch", "off")
 
 
+class MuxAndFirstGrant(unittest.TestCase):
+    """A kernel that saw another file write "Speaker Playback Mux" since its
+    last grant decision refuses the next grant once (EBUSY). The check routes
+    the mux on its own file, holds it there, and asks once more; the stream
+    starts only under the grant."""
+
+    MUX = "Speaker Playback Mux"
+
+    class Ctl:
+        def __init__(self, errors):
+            self.errors, self.writes = list(errors), []
+
+        def write(self, v, name="Speaker Protection"):
+            self.writes.append(v)
+            e = self.errors.pop(0) if self.errors else 0
+            if e:
+                raise OSError(e, os.strerror(e))
+
+    def test_one_refusal_before_the_first_grant_is_asked_again(self):
+        ctl = self.Ctl([sgsc.errno.EBUSY])
+        lease = sgsc.Lease(ctl)
+        lease.start()
+        try:
+            self.assertTrue(lease.wait_granted(timeout=2.0))
+        finally:
+            lease.stop_ev.set()
+            lease.join(2.0)
+        self.assertIsNone(lease.err)
+        self.assertGreaterEqual(len(ctl.writes), 2)
+
+    def test_a_second_refusal_grants_nothing(self):
+        lease = sgsc.Lease(self.Ctl([sgsc.errno.EBUSY, sgsc.errno.EBUSY]))
+        lease.start()
+        self.assertFalse(lease.wait_granted(timeout=2.0))
+        lease.join(2.0)
+        self.assertEqual(lease.err.errno, sgsc.errno.EBUSY)
+
+    def test_a_refusal_under_the_grant_ends_the_lease(self):
+        lease = sgsc.Lease(self.Ctl([0, sgsc.errno.EBUSY]))
+        lease.start()
+        lease.join(2.0)
+        self.assertFalse(lease.is_alive())
+        self.assertTrue(lease.granted.is_set())
+        self.assertEqual(lease.err.errno, sgsc.errno.EBUSY)
+
+    def test_the_mux_is_held_on_the_owners_file(self):
+        ctl = object.__new__(sgsc.Control)
+        ctl.fd = 73
+        with mock.patch.object(sgsc.fcntl, "ioctl") as ioctl:
+            ctl.hold(self.MUX)
+            self.assertEqual(ioctl.call_args.args, (73, sgsc._ELEM_LOCK, ctl._id(self.MUX)))
+            ioctl.side_effect = OSError(sgsc.errno.EBUSY, "busy")
+            with self.assertRaisesRegex(wiring.Refused, "locked by another file"):
+                ctl.hold(self.MUX)
+
+    def test_the_stream_waits_for_the_grant(self):
+        class Lease:
+            err = OSError(sgsc.errno.EBUSY, "busy")
+
+            def __init__(self, ctl):
+                pass
+
+            def start(self):
+                pass
+
+            def wait_granted(self):
+                return False
+
+        st = sgsc.Streams(None, "AppleJ413", 1, 2, 4, 48000)
+        with mock.patch.object(sgsc, "Lease", Lease), \
+                mock.patch.object(sgsc.subprocess, "Popen"), \
+                mock.patch.object(sgsc.threading, "Thread"), \
+                mock.patch.object(st, "_owned", return_value=True), \
+                mock.patch.object(st, "_check_sense_params", create=True), \
+                mock.patch.object(st, "_play") as play:
+            with self.assertRaisesRegex(wiring.Refused, "granted the self-check nothing"):
+                st.start(1)
+        play.assert_not_called()
+
+    def test_the_check_routes_the_mux_on_its_own_file(self):
+        import tempfile
+        import types
+        from contextlib import ExitStack
+        calls = []
+        mux = self.MUX
+
+        class Control:
+            def __init__(self, idx, switch=False):
+                calls.append(("own",))
+
+            def hold(self, name):
+                calls.append(("hold", name))
+
+            def write(self, v, name="Speaker Protection"):
+                calls.append(("write", name, v))
+
+            def close(self):
+                calls.append(("close",))
+
+        def amixer(card, *args):
+            calls.append(("amixer", *args))
+            return types.SimpleNamespace(returncode=0, stdout=(
+                f"numid=7,iface=MIXER,name='{mux}'\n  ; type=ENUMERATED,access=rw------,values=1,items=2\n"
+                "  ; Item #0 'Primary'\n  ; Item #1 'Secondary'\n  : values=0\n"))
+
+        def check_sense(ctl, *args):
+            calls.append(("sense",))
+            return [], "S24_LE"
+
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            patches = {
+                "pcm_ids": lambda idx: {("Secondary", "p"): 1, ("Speaker Sense", "c"): 2},
+                "pcm_state": lambda *args: "closed", "check_registers": lambda w: ([], {}),
+                "Control": Control, "amixer": amixer, "check_sense": check_sense,
+                "format_errors": lambda *args: [], "MARKER": os.path.join(tmp, "active"),
+            }
+            for name, value in patches.items():
+                stack.enter_context(mock.patch.object(sgsc, name, value))
+            self.assertEqual(sgsc.active(1, "AppleJ413", {"sense": True}, {}), [])
+        # held and routed on the owner's file before the grant; the old route
+        # back only once that file (and its lock) is closed
+        self.assertEqual(calls, [("own",), ("amixer", "cget", f"name={mux}"), ("hold", mux), ("write", mux, 1),
+                                 ("sense",), ("close",), ("amixer", "-q", "cset", f"name={mux}", "0")])
+
+
 class Derivation(unittest.TestCase):
     def test_every_fixture_derives(self):
         for m in gen.machines():
@@ -1393,6 +1518,125 @@ class Describe(unittest.TestCase):
             self.assertIn(f'hw:CARD={c["card"]},DEV=1', gen.pipewire_conf(m, c, w))
 
 
+class Microphones(unittest.TestCase):
+    """The built-in microphone graph's shipped files, from the fixtures'
+    microphone nodes (wiring.read_mic_dt of each board's device tree)."""
+
+    def with_mic(self):
+        return [m for m in gen.machines() if gen.mic_machine(m) is not None]
+
+    def test_shipped_files_are_the_fixtures_with_an_array(self):
+        pkg = os.path.dirname(os.path.dirname(os.path.abspath(gen.__file__)))
+        have = sorted(f[len("sgv2-mic-"):-len(".conf")] for f in os.listdir(os.path.join(pkg, "pipewire")) if f.startswith("sgv2-mic-"))
+        rules = sorted(f[len("61-sgv2-mic-"):-len(".conf")] for f in os.listdir(os.path.join(pkg, "wireplumber")) if f.startswith("61-sgv2-mic-"))
+        self.assertEqual(have, self.with_mic())
+        self.assertEqual(rules, self.with_mic())
+        self.assertTrue(have)
+        # a desktop Mac has no array, and every fixture says which it is
+        self.assertTrue(set(gen.machines()) - set(have))
+        for m in gen.machines():
+            self.assertIn("mic", gen.fixture(m), m)
+
+    def test_family_name(self):
+        f = wiring.family_name
+        # the root model, as macOS names the Mac in its device names
+        self.assertEqual(f("Apple MacBook Air (13-inch, M2, 2022)"), "MacBook Air")
+        self.assertEqual(f("Apple MacBook Pro (16-inch PROLED XDR, M5 Max, 2026)"), "MacBook Pro")
+        self.assertEqual(f("Apple MacBook Neo"), "MacBook Neo")
+        self.assertEqual(f("Apple Mac mini (M2, 2023)"), "Mac mini")
+        self.assertEqual(f("Apple Mac Studio (M4 Max, 2025)"), "Mac Studio")
+        self.assertEqual(f("Apple iMac (24-inch, 4x USB-C, M1, 2021)"), "iMac")
+        # it wins over the card model; without it the card model, board word dropped
+        self.assertEqual(f("Apple MacBook Air (15-inch, M3, 2024)", "MacBook Air J613"), "MacBook Air")
+        self.assertEqual(f(None, "MacBook Air J413"), "MacBook Air")
+        self.assertEqual(f("", "MacBook Pro J316"), "MacBook Pro")
+        self.assertEqual(f(None, "Mac mini J473"), "Mac mini")
+        self.assertEqual(f(None, "MacBook Neo"), "MacBook Neo")
+        self.assertIsNone(f(None, None))
+        self.assertIsNone(f("Not an Apple model", "J413"))
+
+    def test_every_listed_name_is_the_macs(self):
+        for m in gen.machines():
+            fx = gen.fixture(m)
+            family = wiring.family_name(None, fx["hw"].get("model"))
+            self.assertTrue(family and not re.search(r"\bJ\d{3}", family), (m, family))
+            c, _ = gen.machine(m)
+            self.assertEqual(gen.speakers_name(c), f"{family} Speakers", m)
+            # the root model names the same Mac the card model does
+            self.assertEqual(wiring.family_name(f"Apple {family} (test)", c["name"]), family, m)
+            d = gen.mic_machine(m) if fx.get("mic") else None
+            if d:
+                self.assertEqual(gen.mic_name(d), f"{family} Microphone", m)
+        # Cached selfcheck.json records written before the family field was
+        # added still strip trailing board codenames on upgrade.
+        self.assertEqual(gen.speakers_name({"name": "MacBook Air J615"}), "MacBook Air Speakers")
+        self.assertEqual(gen.speakers_name({"name": "MacBook Pro J616"}), "MacBook Pro Speakers")
+        self.assertEqual(gen.mic_name({"kind": "MacBook Air J615"}), "MacBook Air Microphone")
+
+    def test_static_mic_confs_hide_raw_nodes(self):
+        mic_dir = os.path.join(gen.PKG, "pipewire")
+        files = sorted(f for f in os.listdir(mic_dir) if f.startswith("sgv2-mic-") and f.endswith(".conf"))
+        self.assertTrue(files)
+        for name in files:
+            text = open(os.path.join(mic_dir, name)).read()
+            self.assertEqual(text.count('media.class            = "Audio/Source/Internal"'), 1, name)
+            self.assertEqual(text.count('media.class        = "Audio/Source"'), 1, name)
+            self.assertNotIn("raw channels", text, name)
+            self.assertNotIn("# Listed,", text, name)
+            self.assertNotIn("Built-in Microphone", text, name)
+
+    def test_the_graph_is_the_arrays(self):
+        for m in self.with_mic():
+            d = gen.mic_machine(m)
+            fx = gen.fixture(m)["mic"]
+            t = wiring.mic_transport(fx)
+            self.assertIn(t["dma"], fx["dma_names"])
+            self.assertEqual((d["key"], d["card"], d["dev"]), (m, f"Apple{fx['chassis']}{t['card']}", t["dev"]))
+            pw, wp = gen.mic_pipewire_conf(d), gen.mic_wireplumber_conf(d)
+            for text in (pw, wp):
+                self.assertEqual(text.count("{"), text.count("}"))
+                self.assertEqual(text.count("["), text.count("]"))
+            # sgv2's own node on the PCM, by the name no other rule matches
+            self.assertIn(f'api.alsa.path          = "hw:CARD={d["card"]},DEV={d["dev"]}"', pw)
+            self.assertNotIn(f'"hw:{d["card"]},{d["dev"]}"', pw)
+            self.assertIn(f'sgv2#mic-{d["channels"]}ch"', pw)
+            self.assertEqual(pw.count('"mic:in_'), d["channels"])
+            self.assertEqual(pw.count(f"audio.rate         = {d['rate']}"), 2)
+            # exactly one source is listed, named as macOS names the Mac's
+            # microphone; the raw array is internal (never in a picker)
+            self.assertTrue(d["family"], m)
+            self.assertEqual(pw.count(f'node.description   = "{d["family"]} Microphone"'), 1)
+            self.assertEqual(pw.count('media.class        = "Audio/Source"'), 1)
+            self.assertEqual(pw.count('media.class            = "Audio/Source/Internal"'), 1)
+            self.assertNotIn("Built-in Microphone", pw)
+            self.assertIn(f"priority.session       = {gen.MIC_RAW_PRIORITY}", pw)
+            self.assertIn(f"priority.session   = {gen.MIC_PRIORITY}", pw)
+            self.assertLess(gen.MIC_RAW_PRIORITY, gen.MIC_PRIORITY)
+            self.assertIn(f'target.object      = "{gen.mic_names(m)["raw"]}"', pw)
+            # WirePlumber's own node on that PCM is the one switched off
+            self.assertIn(f'{{ api.alsa.path = "hw:{d["card"]},{d["dev"]}" }}', wp)
+            self.assertIn(f'{{ alsa.id = "{d["card"]}", alsa.device = {d["dev"]} }}', wp)
+            self.assertIn("node.disabled = true", wp)
+            self.assertNotIn("software-dsp", wp.split("monitor.alsa.rules")[1])
+
+    def test_no_array_without_its_stream_or_its_card_name(self):
+        fx = gen.fixture(self.with_mic()[0])["mic"]
+        self.assertEqual(wiring.describe_mic(fx)["channels"], wiring.mic_transport(fx)["channels"])
+        with self.assertRaises(wiring.Refused):
+            wiring.describe_mic(dict(fx, chassis=None))
+        with self.assertRaises(wiring.Refused):
+            wiring.describe_mic(dict(fx, chassis="J3/16"))
+        with self.assertRaises(wiring.Refused):
+            wiring.describe_mic(dict(fx, compatible=["apple,other-audio"]))
+
+    def test_the_speaker_wiring_does_not_read_the_microphone_node(self):
+        for m in gen.machines():
+            fx = gen.fixture(m)
+            c, w = gen.machine(m)
+            fx2 = dict(fx, mic=None)
+            self.assertEqual(wiring.derive(fx2["hw"], fx2["tuning"])["hash"], w[2])
+
+
 class PcmWidths(unittest.TestCase):
     """A transport whose PCMs are wider than the link's amps: the T6040
     speaker service has six playback and twelve sense channels on every
@@ -1530,16 +1774,36 @@ class PcmWidths(unittest.TestCase):
 
 class AudioStack(unittest.TestCase):
     """wiring.audio_stack: the speaker card, the nodes its links point at and
-    the loaded sound modules, nothing else."""
+    only the speaker-path modules (bound drivers + ancestors + transitive
+    holders dependencies), nothing else."""
 
     @staticmethod
     def be(*w):
         import struct
         return struct.pack(">%dI" % len(w), *w)
 
+    @staticmethod
+    def _add_module(mods, name, build_id, holders=()):
+        os.makedirs(os.path.join(mods, name, "notes"), exist_ok=True)
+        with open(os.path.join(mods, name, "notes", ".note.gnu.build-id"), "wb") as f:
+            f.write(b"\x04\0\0\0\x14\0\0\0\x03\0\0\0GNU\0" + build_id)
+        if holders:
+            hdir = os.path.join(mods, name, "holders")
+            os.makedirs(hdir, exist_ok=True)
+            for h in holders:
+                os.symlink(os.path.join(mods, h), os.path.join(hdir, h))
+
+    @staticmethod
+    def _bind_dev(sysfs, bus, dev_name, dt_node_path, mod_path):
+        dev = os.path.join(sysfs, "bus", bus, "devices", dev_name)
+        os.makedirs(os.path.join(dev, "driver"), exist_ok=True)
+        os.symlink(dt_node_path, os.path.join(dev, "of_node"))
+        os.symlink(mod_path, os.path.join(dev, "driver", "module"))
+
     def tree(self, d):
-        import struct
-        root, mods = os.path.join(d, "dt"), os.path.join(d, "module")
+        root = os.path.join(d, "dt")
+        mods = os.path.join(d, "module")
+        sysfs = os.path.join(d, "sys")
 
         def node(path, props):
             p = os.path.join(root, path)
@@ -1558,20 +1822,31 @@ class AudioStack(unittest.TestCase):
         node("sound/dai-link@0", {"link-name": b"Speakers\0"})
         node("sound/dai-link@0/cpu", {"sound-dai": be(1, 0)})
         node("sound/dai-link@0/codec", {"sound-dai": be(2)})
-        for m, v in (("snd_soc_apple_mca", b"\xaa" * 20), ("snd_soc_macaudio", b"\xbb" * 20), ("nvme", b"\xcc" * 20)):
-            os.makedirs(os.path.join(mods, m, "notes"))
-            with open(os.path.join(mods, m, "notes", ".note.gnu.build-id"), "wb") as f:
-                f.write(b"\x04\0\0\0\x14\0\0\0\x03\0\0\0GNU\0" + v)
-        return root, mods
+        self._add_module(mods, "snd_soc_apple_mca", b"\xaa" * 20)
+        self._add_module(mods, "snd_soc_macaudio", b"\xbb" * 20)
+        self._add_module(mods, "snd_soc_tas2764", b"\xbc" * 20)
+        self._add_module(mods, "snd_soc_core", b"\xbd" * 20,
+                         holders=("snd_soc_apple_mca", "snd_soc_macaudio", "snd_soc_tas2764"))
+        self._add_module(mods, "snd_pcm", b"\xbe" * 20, holders=("snd_soc_core",))
+        self._add_module(mods, "snd_timer", b"\xbf" * 20, holders=("snd_pcm",))
+        self._add_module(mods, "snd", b"\xc0" * 20, holders=("snd_pcm", "snd_timer"))
+        self._add_module(mods, "nvme", b"\xcc" * 20)
+        self._bind_dev(sysfs, "platform", "sound", os.path.join(root, "sound"),
+                       os.path.join(mods, "snd_soc_macaudio"))
+        self._bind_dev(sysfs, "platform", "2a3400000.i2s", os.path.join(root, "soc/i2s@2a3400000"),
+                       os.path.join(mods, "snd_soc_apple_mca"))
+        self._bind_dev(sysfs, "i2c", "0-0038", os.path.join(root, "soc/i2c@0/codec@38"),
+                       os.path.join(mods, "snd_soc_tas2764"))
+        return root, mods, sysfs
 
     def test_what_changes_the_fingerprint(self):
         import tempfile
         with tempfile.TemporaryDirectory() as d:
-            root, mods = self.tree(d)
+            root, mods, sysfs = self.tree(d)
             be = self.be
 
             def fp():
-                return wiring.audio_stack("sound", root, mods)
+                return wiring.audio_stack("sound", root, mods, sysfs)
             base = fp()
             self.assertRegex(base, r"^[0-9a-f]{16}$")
             self.assertEqual(fp(), base)
@@ -1581,13 +1856,26 @@ class AudioStack(unittest.TestCase):
             with open(os.path.join(mods, "nvme", "notes", ".note.gnu.build-id"), "ab") as f:
                 f.write(b"\xdd")
             self.assertEqual(fp(), base)
+            # late-loading software-only sound modules (issue #263: ALSA
+            # sequencer and hrtimer load after boot self-check) do not drift
+            # the fingerprint, even when they add themselves to snd/snd_timer
+            # holders
+            self._add_module(mods, "snd_seq_device", b"\xd1" * 20)
+            self._add_module(mods, "snd_seq", b"\xd2" * 20)
+            self._add_module(mods, "snd_seq_dummy", b"\xd3" * 20)
+            self._add_module(mods, "snd_hrtimer", b"\xd4" * 20)
+            self._add_module(mods, "snd_usb_audio", b"\xd5" * 20)
+            os.symlink(os.path.join(mods, "snd_seq"), os.path.join(mods, "snd", "holders", "snd_seq"))
+            os.symlink(os.path.join(mods, "snd_hrtimer"), os.path.join(mods, "snd_timer", "holders", "snd_hrtimer"))
+            os.makedirs(os.path.join(mods, "snd_seq", "holders"), exist_ok=True)
+            os.symlink(os.path.join(mods, "snd_seq_dummy"), os.path.join(mods, "snd_seq", "holders", "snd_seq_dummy"))
+            self.assertEqual(fp(), base)
             # the serializer node a link points at (the J615's receiver delay)
             with open(os.path.join(root, "soc/i2s@2a3400000/apple,rx-delay-bclks"), "wb") as f:
                 f.write(bytes.fromhex("00000001000000010000000000000000"))
             with_prop = fp()
             self.assertNotEqual(with_prop, base)
-            # a rebuilt sound module under the same kernel release (its
-            # build ID; srcversion where the module has one)
+            # a rebuilt bound speaker-path module under the same kernel release
             with open(os.path.join(mods, "snd_soc_apple_mca", "notes", ".note.gnu.build-id"), "r+b") as f:
                 f.seek(16)
                 f.write(b"\xee" * 20)
@@ -1595,14 +1883,58 @@ class AudioStack(unittest.TestCase):
             self.assertNotEqual(rebuilt_id, with_prop)
             with open(os.path.join(mods, "snd_soc_apple_mca", "srcversion"), "w") as f:
                 f.write("EEEE\n")
-            self.assertNotEqual(fp(), rebuilt_id)
             rebuilt = fp()
+            self.assertNotEqual(rebuilt, rebuilt_id)
             self.assertNotEqual(rebuilt, with_prop)
+            # a rebuilt transitive dependency (snd_soc_core via holders) also
+            # changes the fingerprint
+            with open(os.path.join(mods, "snd_soc_core", "notes", ".note.gnu.build-id"), "r+b") as f:
+                f.seek(16)
+                f.write(b"\xef" * 20)
+            rebuilt_dep = fp()
+            self.assertNotEqual(rebuilt_dep, rebuilt)
             # an amp node a link points at
             with open(os.path.join(root, "soc/i2c@0/codec@38/ti,imon-slot-no"), "wb") as f:
                 f.write(be(4))
-            self.assertNotEqual(fp(), rebuilt)
-            self.assertEqual(wiring.audio_stack("nowhere", root, mods), "-")
+            self.assertNotEqual(fp(), rebuilt_dep)
+            self.assertEqual(wiring.audio_stack("nowhere", root, mods, sysfs), "-")
+
+    def test_aop_ancestor_module_is_included(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            root = os.path.join(d, "dt")
+            mods = os.path.join(d, "module")
+            sysfs = os.path.join(d, "sys")
+
+            def node(path, props):
+                p = os.path.join(root, path)
+                os.makedirs(p, exist_ok=True)
+                for k, v in props.items():
+                    with open(os.path.join(p, k), "wb") as f:
+                        f.write(v)
+
+            be = self.be
+            node("soc/aop@310c00000", {"compatible": b"apple,aop\0"})
+            node("soc/aop@310c00000/audio", {"compatible": b"apple,aop-audio\0", "phandle": be(1),
+                                             "#sound-dai-cells": be(1)})
+            node("sound", {"compatible": b"apple,macaudio\0"})
+            node("sound/dai-link@0", {"link-name": b"Speakers\0"})
+            node("sound/dai-link@0/cpu", {"sound-dai": be(1, 0)})
+            self._add_module(mods, "aop", b"\x11" * 20)
+            self._add_module(mods, "snd_soc_aop", b"\x22" * 20)
+            self._add_module(mods, "snd_soc_macaudio", b"\x33" * 20)
+            self._bind_dev(sysfs, "platform", "sound", os.path.join(root, "sound"),
+                           os.path.join(mods, "snd_soc_macaudio"))
+            self._bind_dev(sysfs, "platform", "310c00000.aop", os.path.join(root, "soc/aop@310c00000"),
+                           os.path.join(mods, "aop"))
+            self._bind_dev(sysfs, "platform", "audio.2.auto", os.path.join(root, "soc/aop@310c00000/audio"),
+                           os.path.join(mods, "snd_soc_aop"))
+
+            base = wiring.audio_stack("sound", root, mods, sysfs)
+            with open(os.path.join(mods, "aop", "notes", ".note.gnu.build-id"), "r+b") as f:
+                f.seek(16)
+                f.write(b"\x99" * 20)
+            self.assertNotEqual(wiring.audio_stack("sound", root, mods, sysfs), base)
 
     def test_the_bind_carries_it(self):
         rec = {"schema": 1, "version": 1, "result": "pass", "board": "j615", "kernel": "k", "params_sha256": "ab",
@@ -1711,6 +2043,50 @@ class RegmapRead(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d, mock.patch.object(sgsc, "REGMAP", d):
             with self.assertRaises(sgsc.wiring.Refused):
                 sgsc.regmap_values("3-0038", {0x0C})
+
+
+class SenseOpen(unittest.TestCase):
+    def test_checks_applied_pcm_geometry_before_taking_the_grant(self):
+        st = sgsc.Streams(None, "AppleK114c", 1, 2, 6, 48000)
+        good = "format: S16_LE\nchannels: 12\nrate: 48000 (48000/1)\nperiod_size: 2730\n"
+        for line, replacement in (
+            ("S16_LE", "S32_LE"),
+            ("channels: 12", "channels: 10"),
+            ("48000 (48000/1)", "44100 (44100/1)"),
+            ("period_size: 2730", "period_size: 0"),
+            (good, "closed\n"),
+        ):
+            with self.subTest(replacement=replacement), \
+                    mock.patch("builtins.open", mock.mock_open(read_data=good.replace(line, replacement))), \
+                    mock.patch.object(sgsc.subprocess, "Popen"), \
+                    mock.patch.object(sgsc.threading, "Thread"), \
+                    mock.patch.object(st, "_owned", return_value=True), \
+                    mock.patch.object(sgsc, "Lease") as lease:
+                with self.assertRaisesRegex(wiring.Refused, "sense PCM hw_params"):
+                    st.start(3)
+                lease.assert_not_called()
+
+        # Some kernels print the rate field as 0 and the applied rate only as
+        # NUM/DEN (J413, 7.3.0-aurora: "rate: 0 (48000/1)"): that is accepted,
+        # another rate in either form is not.
+        self.assertTrue(sgsc._rate_is("0 (48000/1)", 48000))
+        self.assertTrue(sgsc._rate_is("48000 (48000/1)", 48000))
+        self.assertTrue(sgsc._rate_is("48000", 48000))
+        self.assertTrue(sgsc._rate_is("0 (96000/2)", 48000))
+        for bad in ("0 (44100/1)", "44100 (44100/1)", "0", "0 (48000/0)", "", "48000 (x/1)"):
+            with self.subTest(rate=bad):
+                self.assertFalse(sgsc._rate_is(bad, 48000))
+
+        # The applied size need not equal the requested period or the graph
+        # quantum: a valid 2730-frame capture can proceed to the silent grant.
+        with mock.patch("builtins.open", mock.mock_open(read_data=good)) as proc, \
+                mock.patch.object(sgsc.subprocess, "Popen"), \
+                mock.patch.object(sgsc.threading, "Thread"), \
+                mock.patch.object(st, "_owned", return_value=True), \
+                mock.patch.object(sgsc, "Lease", side_effect=RuntimeError("ready for grant")):
+            with self.assertRaisesRegex(RuntimeError, "ready for grant"):
+                st.start(3)
+            proc.assert_called_once_with("/proc/asound/card3/pcm2c/sub0/hw_params")
 
 
 class StreamStop(unittest.TestCase):
@@ -2169,6 +2545,37 @@ class Capabilities(unittest.TestCase):
             # --live with no card bound to the node refuses (exit 2)
             with mock.patch.object(wiring, "live_card", return_value=None), contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(wiring.main(["caps", "--hw", hwp, "--live"]), 2)
+
+    def test_spatial_pipewire_conf_and_manifest_uri(self):
+        conf = gen.spatial_pipewire_conf("j616", "MacBook Pro J616", 48000)
+        self.assertIn('node.description = "MacBook Pro Speakers (Spatial Audio)"', conf)
+        self.assertNotIn("J616", conf.split("node.description", 1)[1].splitlines()[0])
+        self.assertIn('plugin = "https://aurora-silicon.org/lv2/sgv2#spatial-12ch"', conf)
+        self.assertIn("audio.channels     = 12", conf)
+        self.assertIn(gen.SPATIAL_POSITIONS, conf)
+        self.assertIn('target.object      = "sgv2.voicing.j616"', conf)
+        self.assertIn(f'node.loop.name     = "{gen.SPEAKER_LOOP_NAME}"', conf)
+        self.assertIn(f'node.loop.class    = "{gen.SPEAKER_LOOP_CLASS}"', conf)
+        self.assertIn(f"priority.session   = {gen.SPATIAL_PRIORITY}", conf)
+        with open(os.path.join(HERE, "..", "..", "crates", "sgv2-lv2", "lv2", "sgv2.lv2", "manifest.ttl")) as f:
+            self.assertIn("https://aurora-silicon.org/lv2/sgv2#spatial-12ch", f.read())
+
+    def test_pipewire_adapters_and_modules_are_nofail(self):
+        """Every generated PipeWire adapter object and filter-chain module must
+        carry flags = [ nofail ] so PipeWire starts even when the session cannot
+        open the speaker or microphone ALSA card (for example a headless login
+        without a seat ACL)."""
+        for path, text in gen.outputs():
+            if not path.endswith(".conf") or "/pipewire/" not in path.replace(os.sep, "/"):
+                continue
+            adapters = re.findall(r"\{\s*factory\s*=\s*adapter\b(.*?)args\s*=", text, flags=re.S)
+            self.assertTrue(adapters, f"expected adapter objects in {path}")
+            for block in adapters:
+                self.assertRegex(block, r"flags\s*=\s*\[\s*nofail\s*\]", f"adapter missing nofail in {path}")
+            modules = re.findall(r"\{\s*name\s*=\s*libpipewire-module-filter-chain\b(.*?)args\s*=", text, flags=re.S)
+            self.assertTrue(modules, f"expected filter-chain modules in {path}")
+            for block in modules:
+                self.assertRegex(block, r"flags\s*=\s*\[\s*nofail\s*\]", f"module missing nofail in {path}")
 
 
 if __name__ == "__main__":

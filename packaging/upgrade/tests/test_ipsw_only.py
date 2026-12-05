@@ -161,8 +161,10 @@ class OfflineAtBoot(unittest.TestCase):
                                       scratch=os.path.join(d, "scratch"), ipsw=None, no_switch=False)
             with mock.patch.object(up.collect, "Identity", return_value=ident), \
                     mock.patch.object(up, "interface_mode", return_value=("v2-only", "card")), \
+                    mock.patch.object(up, "card_identity", return_value="card"), \
                     mock.patch.object(up, "playback_proof", return_value=True), \
                     mock.patch.object(up, "speaker_id_source", return_value=(None, False, "none")), \
+                    mock.patch.object(up, "NET_WAIT_S", 0), \
                     mock.patch.object(up.Store, "ensure", lambda self: os.makedirs(self.root, exist_ok=True)), \
                     mock.patch.object(up, "say"):
                 try:
@@ -216,8 +218,10 @@ class NoMachineRoutes(unittest.TestCase):
     def test_the_installed_macos_readers_are_gone(self):
         for name in ("system_volumes", "apfs_partitions", "preboot_build", "installer_bundle", "build_key"):
             self.assertFalse(hasattr(collect, name), name)
-        for name in ("route0", "route1", "route2", "route3", "build_hint", "GUIDE"):
+        for name in ("route0", "route1", "route2", "route3", "build_hint", "GUIDE", "with_fill"):
             self.assertFalse(hasattr(up, name), name)
+        for name in ("installer_fill", "installer_fill_build"):
+            self.assertFalse(hasattr(unit, name), name)
 
     def test_the_old_route_options_are_refused(self):
         for argv in (["--route", "1"], ["--collection", "x.tar.gz"], ["--macos-build", "26B131"],
@@ -287,7 +291,7 @@ class ReadbackBinding(unittest.TestCase):
         with self.assertRaises(collect.CollectError):
             collect.attach_fill(b, fill_for(b, self.C, unit_id="v" * 64), self.C)
 
-    def test_acquire_takes_this_units_installer_readback(self):
+    def test_acquire_refuses_short_bundle_without_ipsw_fill_even_with_installer_dir(self):
         b = short_bundle()
         fill = fill_for(b, self.C)
         with tempfile.TemporaryDirectory() as d:
@@ -302,11 +306,6 @@ class ReadbackBinding(unittest.TestCase):
             with mock.patch.object(up, "speaker_id_source", return_value=(None, False, "none")), \
                     mock.patch.object(up, "from_ipsw", return_value=(b, {"source": "ipsw"}, self.C)), \
                     mock.patch.object(up, "say"):
-                out, prov = up.acquire(ident, a)
-                self.assertEqual(prov["lsm2_fill_from"], inst)
-                self.assertIn(lsm2_fill.NAME, out)
-                # another unit's installer bundle is never read
-                ident.unit = "w" * 64
                 with self.assertRaises(up.Refused):
                     up.acquire(ident, a)
 
@@ -326,34 +325,6 @@ class UnitAllowList(unittest.TestCase):
             self.assertEqual(unit.speaker_id(ident, os.path.join(t, "none"), [b])[:2], (5, True))
             ident.unit = "x" * 64
             self.assertEqual(unit.speaker_id(ident, os.path.join(t, "none"), [b])[:2], (None, False))
-
-    def test_installer_fill_build_is_unit_bound(self):
-        ident = types.SimpleNamespace(unit="u" * 64)
-        with tempfile.TemporaryDirectory() as t:
-            b1 = os.path.join(t, "b1")
-            b2 = os.path.join(t, "b2")
-            os.makedirs(b1)
-            os.makedirs(b2)
-            with open(os.path.join(b1, at.MANIFEST), "w") as f:
-                json.dump({"unit_id": "u" * 64, "aid": "AID37",
-                           "lsm2_param_fill": {"path": lsm2_fill.NAME, "macos_build": "25G83"}}, f)
-            with open(os.path.join(b1, lsm2_fill.NAME), "wb") as f:
-                f.write(b"{}")
-            with open(os.path.join(b2, at.MANIFEST), "w") as f:
-                json.dump({"unit_id": "u" * 64, "aid": "AID37",
-                           "lsm2_param_fill": {"path": lsm2_fill.NAME, "macos_build": "26B131"}}, f)
-            with open(os.path.join(b2, lsm2_fill.NAME), "wb") as f:
-                f.write(b"{}")
-            # Without pinned_builds, dirs order wins; with pinned_builds, the pinned bundle wins.
-            self.assertEqual(unit.installer_fill_build(ident, "AID37", [b1, b2]), "25G83")
-            self.assertEqual(unit.installer_fill_build(ident, "AID37", [b1, b2],
-                                                       pinned_builds=["26B123", "26B131"]), "26B131")
-            # Missing fill file is skipped.
-            os.remove(os.path.join(b2, lsm2_fill.NAME))
-            self.assertEqual(unit.installer_fill_build(ident, "AID37", [b2]), None)
-            self.assertIsNone(unit.installer_fill_build(ident, "AID42", [b1]))
-            ident.unit = "x" * 64
-            self.assertIsNone(unit.installer_fill_build(ident, "AID37", [b1]))
 
     def test_only_unit_py_opens_machine_paths(self):
         here = pathlib.Path(__file__).resolve().parents[1] / "aurora_speaker_upgrade"

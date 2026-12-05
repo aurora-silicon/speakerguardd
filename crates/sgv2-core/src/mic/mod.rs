@@ -35,6 +35,13 @@
 //!   `hop` frames of latency. It and every pre stage after it run at the
 //!   analysis frame rate on the latest hop block, so its blocks fall on
 //!   the analysis frames' boundaries, as the graph's reblocker makes them.
+//! * [`Stage::SensFreq`]: the same suppressor placed after the analysis
+//!   (pre stages only): applied to each microphone's analysis spectrum
+//!   ([`sens::Run::process_spectrum`]), with no transform of its own and
+//!   no latency. It and every pre stage after it run on the spectra, so
+//!   only [`Stage::Gain`] (a factor on the spectrum), further
+//!   [`Stage::SensFreq`] and [`Stage::Identity`] may follow it.
+//! * [`Stage::Delay`]: a pure delay of a whole number of frames.
 //! * [`Stage::Graph`]: filter boxes and nested graphs, run by the voicing
 //!   chain ([`crate::voicing::chain`]) with its filter-box law.
 //! * [`Stage::Identity`]: a stage the compiler could not characterise and
@@ -57,6 +64,13 @@
 //!
 //! [`Engine::process`] is real-time code: every buffer is made in
 //! [`Engine::new`].
+//!
+//! On aarch64 the transforms and the beams' multiply-accumulate run NEON
+//! bodies ([`fft`]: [`Fft::forward_fast`], [`fft::cmac`]); other hosts run
+//! their scalar references. The bodies agree to f64 rounding, so the f32
+//! output is mostly bit-identical across hosts; where a rounding-level
+//! difference crosses one of the suppressor's discrete choices (its box
+//! length) the outputs differ by a few frames' small gain change.
 
 pub mod artifact;
 pub mod blend;
@@ -80,6 +94,8 @@ pub const BLOCK: usize = 512;
 pub const MAX_STAGES: usize = 32;
 /// Largest boost, dB, of a gain stage (any attenuation is allowed).
 pub const MAX_GAIN_DB: f64 = 60.0;
+/// Longest [`Stage::Delay`], frames.
+pub const MAX_DELAY: usize = 8192;
 
 /// The analysis/synthesis window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -185,6 +201,12 @@ pub enum Stage {
     Identity([u8; 4]),
     /// The noise-floor suppressor ([`sens`]); pre stages only.
     Sens(Sens),
+    /// The noise-floor suppressor placed after the analysis, on each
+    /// microphone's analysis spectrum; pre stages only (see the module
+    /// notes for what may follow it).
+    SensFreq(Sens),
+    /// A pure delay, frames (`1..=MAX_DELAY`).
+    Delay { frames: usize },
 }
 
 /// A stage between the beam and the synthesis.
@@ -210,7 +232,8 @@ impl Stage {
             }
             Stage::Graph(spec) => spec.program_channels == width && spec.outputs.len() == width && spec.check().is_ok(),
             Stage::Identity(_) => true,
-            Stage::Sens(s) => s.valid(width, fs),
+            Stage::Sens(s) | Stage::SensFreq(s) => s.valid(width, fs),
+            Stage::Delay { frames } => (1..=MAX_DELAY).contains(frames),
         }
     }
 }
@@ -253,8 +276,11 @@ impl Params {
             && self.pre.len() <= MAX_STAGES
             && self.post.len() <= MAX_STAGES
             && self.pre.iter().all(|st| st.valid(self.mics, fs))
-            && self.post.iter().all(|st| st.valid(1, fs) && !matches!(st, Stage::Sens(_)))
-            && self.pre.iter().all(|st| !matches!(st, Stage::Sens(x) if x.hop != s.hop))
+            && self.post.iter().all(|st| st.valid(1, fs) && !matches!(st, Stage::Sens(_) | Stage::SensFreq(_)))
+            && self.pre.iter().all(|st| !matches!(st, Stage::Sens(x) | Stage::SensFreq(x) if x.hop != s.hop))
+            && self.pre[self.freq_start()..]
+                .iter()
+                .all(|st| matches!(st, Stage::Gain { .. } | Stage::SensFreq(_) | Stage::Identity(_)))
             && (!self.pre.iter().any(|st| matches!(st, Stage::Sens(_))) || s.hop <= BLOCK)
             && self.refs.len() <= MAX_MICS
             && self.refs.iter().all(|r| {
@@ -273,16 +299,29 @@ impl Params {
             && self.partial == self.pre.iter().chain(&self.post).any(|st| matches!(st, Stage::Identity(_)))
     }
 
-    /// Algorithmic latency of the whole chain, frames: the transform's and
-    /// a hop per suppressor.
+    /// Algorithmic latency of the whole chain, frames: the transform's, a
+    /// hop per time-domain suppressor and every delay (a frequency-placed
+    /// suppressor adds none).
     pub fn latency(&self) -> usize {
-        self.stft.latency() + self.stft.hop * self.pre.iter().filter(|st| matches!(st, Stage::Sens(_))).count()
+        let delays: usize = self
+            .pre
+            .iter()
+            .chain(&self.post)
+            .map(|st| if let Stage::Delay { frames } = st { *frames } else { 0 })
+            .sum();
+        self.stft.latency() + self.stft.hop * self.pre.iter().filter(|st| matches!(st, Stage::Sens(_))).count() + delays
     }
 
     /// Index of the first pre stage that runs on hop blocks (the first
-    /// suppressor), or `pre.len()`.
+    /// time-domain suppressor), or [`Params::freq_start`].
     pub fn block_start(&self) -> usize {
-        self.pre.iter().position(|st| matches!(st, Stage::Sens(_))).unwrap_or(self.pre.len())
+        self.pre.iter().position(|st| matches!(st, Stage::Sens(_))).unwrap_or_else(|| self.freq_start())
+    }
+
+    /// Index of the first pre stage that runs on the analysis spectra (the
+    /// first frequency-placed suppressor), or `pre.len()`.
+    pub fn freq_start(&self) -> usize {
+        self.pre.iter().position(|st| matches!(st, Stage::SensFreq(_))).unwrap_or(self.pre.len())
     }
 }
 
@@ -300,6 +339,12 @@ enum Run {
         at: Option<usize>,
     },
     Sens(alloc::boxed::Box<sens::Run>),
+    SensFreq(alloc::boxed::Box<sens::Run>),
+    Delay {
+        /// Per channel, a ring of `frames` samples at `at`.
+        lines: Vec<Vec<f32>>,
+        at: usize,
+    },
     Graph {
         chain: alloc::boxed::Box<Chain>,
         out: Vec<Vec<f32>>,
@@ -308,7 +353,8 @@ enum Run {
 }
 
 impl Run {
-    fn new(st: &Stage, width: usize, fs: f64) -> Option<Run> {
+    /// `window`: the analysis window, for a frequency-placed suppressor.
+    fn new(st: &Stage, width: usize, fs: f64, window: &[f64]) -> Option<Run> {
         Some(match st {
             Stage::Gain { db } => Run::Gain(libm::pow(10.0, db / 20.0) as f32),
             Stage::DcBlock { cutoff_hz, ramp_ms, gain_db } => {
@@ -324,6 +370,10 @@ impl Run {
                 }
             }
             Stage::Sens(p) => Run::Sens(alloc::boxed::Box::new(sens::Run::new(p, fs)?)),
+            Stage::SensFreq(p) => {
+                Run::SensFreq(alloc::boxed::Box::new(sens::Run::with_window(p, fs, window.to_vec())?))
+            }
+            Stage::Delay { frames } => Run::Delay { lines: vec![vec![0.0; *frames]; width], at: 0 },
             Stage::Graph(spec) => Run::Graph {
                 chain: alloc::boxed::Box::new(Chain::new(spec.clone(), fs, BLOCK)?),
                 out: vec![vec![0.0; BLOCK]; width],
@@ -338,7 +388,11 @@ impl Run {
                 state.iter_mut().for_each(|s| *s = [0.0; 2]);
                 *at = None;
             }
-            Run::Sens(r) => r.reset(),
+            Run::Sens(r) | Run::SensFreq(r) => r.reset(),
+            Run::Delay { lines, at } => {
+                lines.iter_mut().for_each(|l| l.fill(0.0));
+                *at = 0;
+            }
             Run::Graph { chain, .. } => chain.reset(),
             Run::Gain(_) | Run::Identity => {}
         }
@@ -381,6 +435,22 @@ impl Run {
             }
             // whole hop blocks only: `Engine::frame_blocks`
             Run::Sens(r) => r.process(bufs),
+            Run::Delay { lines, at } => {
+                let len = lines.first().map_or(1, Vec::len);
+                for (b, line) in bufs.iter_mut().zip(lines.iter_mut()).take(width) {
+                    let mut i = *at;
+                    for x in b[..frames].iter_mut() {
+                        core::mem::swap(x, &mut line[i]);
+                        i += 1;
+                        if i == len {
+                            i = 0;
+                        }
+                    }
+                }
+                *at = (*at + frames) % len;
+            }
+            // on the spectra only: `Run::process_spectrum`
+            Run::SensFreq(_) => {}
             Run::Graph { chain, out } => {
                 let ins: [&[f32]; MAX_MICS] =
                     core::array::from_fn(|c| if c < width { &bufs[c][..frames] } else { &[][..] });
@@ -398,6 +468,19 @@ impl Run {
                 }
             }
             Run::Identity => {}
+        }
+    }
+
+    /// Mic `m`'s analysis spectrum (`x[..bins]`) in place: the stages
+    /// [`Params::valid`] admits after a frequency-placed suppressor.
+    fn process_spectrum(&mut self, m: usize, x: &mut [Complex]) {
+        match self {
+            Run::SensFreq(r) => r.process_spectrum(m, x),
+            Run::Gain(g) => {
+                let g = f64::from(*g);
+                x.iter_mut().for_each(|v| *v = Complex::new(v.re * g, v.im * g));
+            }
+            _ => {}
         }
     }
 }
@@ -421,6 +504,8 @@ pub struct Engine {
     freq: Vec<blend::Run>,
     /// Pre stages from this index run on hop blocks at frame time.
     block_start: usize,
+    /// Pre stages from this index run on the analysis spectra.
+    freq_start: usize,
     /// Per mic, the latest hop block (block stages run on it in place).
     blk: Vec<Vec<f32>>,
     /// Per mic, the last `size` samples after the block stages.
@@ -440,10 +525,11 @@ impl Engine {
         }
         let fs = params.sample_rate as f64;
         let s = params.stft;
-        let pre = params.pre.iter().map(|st| Run::new(st, params.mics, fs)).collect::<Option<Vec<_>>>()?;
-        let post = params.post.iter().map(|st| Run::new(st, 1, fs)).collect::<Option<Vec<_>>>()?;
-        let window = (0..s.size).map(|n| s.window.at(n, s.size, s.half_offset)).collect();
+        let window: Vec<f64> = (0..s.size).map(|n| s.window.at(n, s.size, s.half_offset)).collect();
+        let pre = params.pre.iter().map(|st| Run::new(st, params.mics, fs, &window)).collect::<Option<Vec<_>>>()?;
+        let post = params.post.iter().map(|st| Run::new(st, 1, fs, &window)).collect::<Option<Vec<_>>>()?;
         let block_start = params.block_start();
+        let freq_start = params.freq_start();
         let freq = params
             .freq
             .iter()
@@ -455,6 +541,7 @@ impl Engine {
             refs: vec![vec![Complex::ZERO; s.bins()]; params.refs.len()],
             freq,
             block_start,
+            freq_start,
             blk: vec![vec![0.0; s.hop.max(BLOCK)]; params.mics],
             ring2: vec![vec![0.0; s.size]; params.mics],
             fft: Fft::new(s.size)?,
@@ -510,7 +597,7 @@ impl Engine {
                 *v = self.ring[m][(self.ring_at + n - hop + i) % n];
             }
         }
-        for r in &mut self.pre[self.block_start..] {
+        for r in &mut self.pre[self.block_start..self.freq_start] {
             r.process(&mut self.blk, mics, hop);
         }
         for (r2, b) in self.ring2.iter_mut().zip(&self.blk) {
@@ -523,7 +610,7 @@ impl Engine {
     fn transform(&mut self) {
         let s = self.params.stft;
         let (n, hop, bins) = (s.size, s.hop, s.bins());
-        let blocked = self.block_start < self.pre.len();
+        let blocked = self.block_start < self.freq_start;
         if blocked {
             self.frame_blocks();
         }
@@ -544,15 +631,12 @@ impl Engine {
                 }
             }
             self.fft.forward(&mut self.frame);
-            let w = &b.weights[m * bins..(m + 1) * bins];
-            for ((acc, wk), x) in self.beam.iter_mut().zip(w).zip(&self.frame) {
-                *acc = acc.plus(Complex::new(wk[0], wk[1]).times(*x));
+            for r in &mut self.pre[self.freq_start..] {
+                r.process_spectrum(m, &mut self.frame[..bins]);
             }
+            fft::cmac(&mut self.beam, &b.weights[m * bins..(m + 1) * bins], &self.frame[..bins]);
             for (r, rb) in self.refs.iter_mut().zip(&self.params.refs) {
-                let w = &rb.weights[m * bins..(m + 1) * bins];
-                for ((acc, wk), x) in r.iter_mut().zip(w).zip(&self.frame) {
-                    *acc = acc.plus(Complex::new(wk[0], wk[1]).times(*x));
-                }
+                fft::cmac(r, &rb.weights[m * bins..(m + 1) * bins], &self.frame[..bins]);
             }
         }
         if let Some(eq) = &b.eq {
@@ -807,6 +891,134 @@ mod tests {
         let lat = e.latency();
         for i in 8000..n {
             assert!((y[i] - 2.0 * x[0][i - lat]).abs() < 1e-3, "at {i}: {} vs {}", y[i], 2.0 * x[0][i - lat]);
+        }
+    }
+
+    fn noise(n: usize, amp: f64, seed: u64) -> Vec<f32> {
+        let mut s = seed;
+        (0..n)
+            .map(|_| {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (((s >> 11) as f64 / (1u64 << 53) as f64 - 0.5) * amp * 3.46) as f32
+            })
+            .collect()
+    }
+
+    fn snr_db(want: &[f32], got: &[f32]) -> f64 {
+        let (mut e, mut p) = (0.0, 0.0);
+        for (w, g) in want.iter().zip(got) {
+            e += (f64::from(*g) - f64::from(*w)).powi(2);
+            p += f64::from(*w).powi(2);
+        }
+        10.0 * (p / e).log10()
+    }
+
+    /// A two-mic chain with a suppressor (time or frequency placed) and a gain
+    /// after it, into a beam that mixes the mics (mic 0 delayed 100 samples
+    /// inside the frame, plus half of mic 1). With a beam that passes one
+    /// mic the transform pair is the identity, and the two placements give
+    /// the same output whatever the gain does; through a mixing beam they
+    /// differ while the gain moves.
+    fn suppressed(freq: bool) -> Params {
+        let mut p = unit_params(2, 480);
+        for k in 0..481 {
+            let a = -2.0 * core::f64::consts::PI * k as f64 * 100.0 / 960.0;
+            p.beam.weights[k] = [libm::cos(a), libm::sin(a)];
+            p.beam.weights[481 + k] = [0.5, 0.0];
+        }
+        let sp = sens::tests::params(2, 480);
+        p.pre.push(Stage::Gain { db: -3.0 });
+        p.pre.push(if freq { Stage::SensFreq(sp) } else { Stage::Sens(sp) });
+        p.pre.push(Stage::Gain { db: 6.0 });
+        p
+    }
+
+    #[test]
+    fn a_frequency_placed_suppressor_is_the_time_domain_one_a_hop_earlier() {
+        let (pt, pf) = (suppressed(false), suppressed(true));
+        assert!(pt.valid() && pf.valid());
+        assert_eq!(pt.latency(), 959 + 480);
+        assert_eq!(pf.latency(), 959);
+        let n = 48_000;
+        // noise held under the profile, then rising through it (the gain
+        // sweeps from the floor to 1), then held loud
+        let level = |i: usize| match i {
+            0..12_000 => 1e-6,
+            12_000..36_000 => 1e-6 * libm::pow(10.0, 3.0 * (i - 12_000) as f64 / 24_000.0),
+            _ => 1e-3,
+        };
+        let x: Vec<Vec<f32>> = (0..2)
+            .map(|c| noise(n, 1.0, 20 + c as u64).iter().enumerate().map(|(i, v)| v * level(i) as f32).collect())
+            .collect();
+        let yt = render(&mut Engine::new(pt).unwrap(), &x, 333);
+        let yf = render(&mut Engine::new(pf).unwrap(), &x, 333);
+        // held at the floor (one gain on every bin) the two are the same
+        // signal a hop apart
+        let snr = |r: core::ops::Range<usize>| snr_db(&yt[r.clone()], &yf[r.start - 480..r.end - 480]);
+        assert!(snr(4_000..11_000) > 110.0, "{}", snr(4_000..11_000));
+        // where the gain differs across bins or moves, they still agree
+        // closely a hop apart (the time-domain stage's own transform pair
+        // leaks each frame's gain into its neighbours before the beam)...
+        assert!(snr(12_000..36_000) > 40.0, "{}", snr(12_000..36_000));
+        assert!(snr(40_000..n) > 40.0, "{}", snr(40_000..n));
+        // ...and not at any other alignment
+        let off = snr_db(&yt[12_000..n], &yf[12_000..n]);
+        assert!(off < 10.0, "{off}");
+        // block size independence and reset
+        let mut e = Engine::new(suppressed(true)).unwrap();
+        let ya = render(&mut e, &x, 17);
+        assert!(ya.iter().zip(&yf).all(|(a, b)| (a - b).abs() < 1e-9));
+        e.reset();
+        assert_eq!(render(&mut e, &x, 512), render(&mut Engine::new(suppressed(true)).unwrap(), &x, 512));
+    }
+
+    #[test]
+    fn frequency_placed_suppressors_take_only_spectral_stages_after_them() {
+        let sp = sens::tests::params(2, 480);
+        let mut p = suppressed(true);
+        p.pre.push(Stage::SensFreq(sp.clone()));
+        assert!(p.valid(), "a second one on the spectra");
+        let mut p = suppressed(true);
+        p.pre.push(Stage::DcBlock { cutoff_hz: 30.0, ramp_ms: 0.0, gain_db: 0.0 });
+        assert!(!p.valid(), "a time-domain stage after it");
+        let mut p = suppressed(true);
+        p.pre.push(Stage::Delay { frames: 10 });
+        assert!(!p.valid(), "a delay after it");
+        let mut p = suppressed(true);
+        p.pre.push(Stage::Identity(*b"freq"));
+        p.partial = true;
+        assert!(p.valid(), "identity is allowed on the spectra");
+        let mut p = suppressed(true);
+        p.pre.insert(0, Stage::Sens(sp.clone()));
+        assert!(p.valid(), "a time-domain one before it");
+        assert_eq!(p.latency(), 959 + 480);
+        let mut p = unit_params(1, 480);
+        p.post.push(Stage::SensFreq(sens::tests::params(1, 480)));
+        assert!(!p.valid(), "not after the synthesis");
+        let mut p = unit_params(2, 480);
+        p.pre.push(Stage::SensFreq(sens::tests::params(2, 240)));
+        assert!(!p.valid(), "another hop");
+    }
+
+    #[test]
+    fn a_delay_stage_delays_and_counts_in_the_latency() {
+        for (frames, ok) in [(0usize, false), (1, true), (480, true), (MAX_DELAY, true), (MAX_DELAY + 1, false)] {
+            let mut p = unit_params(1, 480);
+            p.post.push(Stage::Delay { frames });
+            assert_eq!(p.valid(), ok, "{frames}");
+        }
+        let mut p = unit_params(2, 480);
+        p.pre.push(Stage::Delay { frames: 37 });
+        p.post.push(Stage::Delay { frames: 480 });
+        assert_eq!(p.latency(), 959 + 37 + 480);
+        let n = 9600;
+        let x: Vec<Vec<f32>> = (0..2).map(|c| noise(n, 0.1, 30 + c as u64)).collect();
+        let mut e = Engine::new(p).unwrap();
+        for block in [333usize, 17, 512] {
+            e.reset();
+            let y = render(&mut e, &x, block);
+            let lat = e.latency();
+            assert!((3000..n).all(|i| (y[i] - x[0][i - lat]).abs() < 1e-5), "block {block}");
         }
     }
 

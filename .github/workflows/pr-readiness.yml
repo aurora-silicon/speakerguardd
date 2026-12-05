@@ -11,6 +11,12 @@ on:
     types: [submitted, dismissed]
   issue_comment:
     types: [created, edited]
+  # CI finishing on a pull request changes the CI row: an incremental sweep
+  # re-reads only the pull requests whose head check state changed. Covers
+  # fork pull requests (their workflow_run payload names no pull request).
+  workflow_run:
+    workflows: ["**", "!pr-readiness"]
+    types: [completed]
   schedule:
     - cron: "0 */3 * * *"
   workflow_dispatch:
@@ -30,7 +36,8 @@ jobs:
   readiness:
     # Skipped (no runner used): reviews on pull requests from forks (read-only
     # token; the sweep picks those up), bot comments, edits that change
-    # neither title, body nor base, and labels other than the human holds.
+    # neither title, body nor base, labels other than the human holds, and
+    # finished workflows that did not run for a pull request.
     if: >-
       github.repository_owner == 'aurora-silicon' &&
       (github.event.action != 'edited' || github.event_name != 'pull_request_target' ||
@@ -41,7 +48,10 @@ jobs:
       (github.event_name != 'pull_request_review' ||
        github.event.pull_request.head.repo.full_name == github.repository) &&
       (github.event_name != 'issue_comment' ||
-       (github.event.issue.pull_request && github.event.comment.user.type != 'Bot'))
+       (github.event.issue.pull_request && github.event.comment.user.type != 'Bot')) &&
+      (github.event_name != 'workflow_run' ||
+       (github.event.workflow_run.name != 'pr-readiness' &&
+        contains(fromJSON('["pull_request","pull_request_target"]'), github.event.workflow_run.event)))
     # One group per pull request, on the job so that skipped events never
     # enter it: a burst collapses into one pending run, which reads the
     # current state anyway.

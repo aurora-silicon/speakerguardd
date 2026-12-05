@@ -33,6 +33,7 @@ pub mod prestage;
 pub mod resonator;
 pub mod ring;
 pub mod sense;
+pub mod spatial;
 pub mod spp3;
 pub mod telemetry;
 pub mod vdsp;

@@ -3,8 +3,9 @@
 # A capture filter-chain around the sgv2 built-in microphone plugin
 # (`sgv2_mic`, `crates/sgv2-lv2/src/mic.rs`). It reads the raw microphone
 # channels of the machine's capture PCM and publishes one processed channel
-# as the virtual source "Built-in Microphone". The raw source stays
-# available under its own name for applications that want the channels.
+# as the virtual source "MacBook Air Microphone" (named after the Mac
+# model, matching macOS). The raw source is marked Audio/Source/Internal
+# so desktops and apps list only the processed microphone.
 #
 # Before using it on a machine:
 # - compile the blob from the Mac's own bundle:
@@ -15,8 +16,9 @@
 # - pick the variant matching the microphone count (#mic-1ch .. #mic-4ch);
 # - replace RAW_MIC_SOURCE with the raw capture node's name and the channel
 #   positions with the PCM's;
-# - keep the raw source's priority below this one so "Built-in Microphone"
-#   is the default input.
+# - keep the raw source's media.class as Audio/Source/Internal and its
+#   priority below this one so the processed microphone is the only listed
+#   internal source and the default input.
 #
 # Drop into ~/.config/pipewire/pipewire.conf.d/ (or /etc/pipewire/...)
 # with a .conf suffix and restart PipeWire.
@@ -24,8 +26,8 @@
 context.modules = [
     {   name = libpipewire-module-filter-chain
         args = {
-            node.description = "Built-in Microphone"
-            media.name       = "Built-in Microphone"
+            node.description = "MacBook Air Microphone"
+            media.name       = "MacBook Air Microphone"
             filter.graph = {
                 nodes = [
                     {   type   = lv2
@@ -42,13 +44,13 @@ context.modules = [
                 audio.rate     = 48000
                 audio.channels = 3
                 audio.position = [ AUX0 AUX1 AUX2 ]
-                # the raw capture node; it stays visible to applications
+                # internal raw capture node (Audio/Source/Internal)
                 target.object  = "RAW_MIC_SOURCE"
                 stream.dont-remix = true
             }
             playback.props = {
                 node.name        = "sgv2.mic.builtin"
-                node.description = "Built-in Microphone"
+                node.description = "MacBook Air Microphone"
                 media.class      = "Audio/Source"
                 audio.rate       = 48000
                 audio.channels   = 1

@@ -58,6 +58,12 @@ impl Kernel for Card {
     fn speaker_route(&mut self) -> Result<Option<String>, KernelError> {
         self.k.speaker_route()
     }
+    fn hold_route(&mut self) -> Result<bool, KernelError> {
+        self.k.hold_route()
+    }
+    fn free_route(&mut self) -> Result<(), KernelError> {
+        self.k.free_route()
+    }
     fn sleeps(&mut self) -> Result<Option<u32>, KernelError> {
         self.k.sleeps()
     }

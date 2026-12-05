@@ -17,12 +17,14 @@ it. The allow-list, and why each item is per unit:
   the serial number's hash is kept, see audio_tuning.unit_id).
 - `/chosen/asahi,speaker-id` (the boot chain reads the speaker strap): which
   vendor's speakers this unit carries, for tunings that select by it.
-- The speaker ID and the lsm2 parameter readback recorded in this unit's
-  own installer bundle (installer_speaker_id, installer_fill): the speaker
-  ID is this unit's strap as macOS reported it; the readback was taken on
-  this unit and is used only when it was read from the exact files and
-  AudioDSP component of the restore image (collect.attach_fill checks both),
-  so it never carries another build's tuning.
+- The speaker ID recorded in this unit's own installer bundle
+  (`installer_speaker_id`), as a fallback when an older boot chain does not
+  publish `/chosen/asahi,speaker-id`. No macOS speaker tuning or lsm2
+  readback is read from the installer bundle.
+- Whether the live device tree has a speaker card (dt_speaker_card: an
+  enabled apple,macaudio node with a Speaker link). Nothing from it goes
+  into the bundle; a boot run uses it to decide whether to wait for the
+  card or to say that this kernel's device tree lacks the speaker nodes.
 
 Nothing else is read from the Mac.
 """
@@ -31,10 +33,11 @@ import os
 import struct
 
 from . import adt_ro
-from .asahi_firmware import audio_tuning, lsm2_fill
+from .asahi_firmware import audio_tuning
 
 CHOSEN_SPID = "/proc/device-tree/chosen/asahi,speaker-id"
 DT_SERIAL = "/proc/device-tree/serial-number"
+DT = "/proc/device-tree"
 INSTALLER_BUNDLES = ("/lib/firmware/vendor/apple/audio-tuning",
                      "/run/aurora-firmware/vendorfw/apple/audio-tuning")
 # The HAL's invalid strap value. aura (aura#121) publishes it in
@@ -127,45 +130,42 @@ def speaker_id(identity, chosen=CHOSEN_SPID, dirs=INSTALLER_BUNDLES):
     return None, False, "none"
 
 
-def installer_fill_build(identity, aid, dirs=INSTALLER_BUNDLES, pinned_builds=None):
-    """The macOS build recorded in this unit's installer lsm2 readback for
-    this AID, or None. Follows dirs order (matching installer_fill) and
-    requires a readable lsm2-param-fill.bin; when pinned_builds is given,
-    prefers the first eligible readback whose build is in pinned_builds."""
-    if not getattr(identity, "unit", None):
+def dt_speaker_card(dt=None):
+    """Whether the live device tree describes a speaker card: True for an
+    enabled apple,macaudio node at the root with a "Speaker"/"Speakers"
+    link (the jack-only card has none), False when the tree is readable
+    and has none, None when it cannot be read. Same rule as
+    speakerguardd-gate's dt_speaker_node()."""
+    dt = dt or DT
+    try:
+        names = os.listdir(dt)
+    except OSError:
         return None
-    found = []
-    for d, m in _own_manifests(identity, dirs):
-        fill = m.get("lsm2_param_fill")
-        if m.get("aid") != aid or not isinstance(fill, dict) or not isinstance(fill.get("macos_build"), str):
-            continue
+    for d in names:
+        node = os.path.join(dt, d)
         try:
-            sz = os.path.getsize(os.path.join(d, lsm2_fill.NAME))
+            with open(os.path.join(node, "compatible"), "rb") as f:
+                if b"apple,macaudio" not in f.read().split(b"\0"):
+                    continue
         except OSError:
             continue
-        if 0 < sz <= lsm2_fill.MAX_BYTES:
-            found.append(fill["macos_build"])
-    if not found:
-        return None
-    if pinned_builds is not None:
-        for b in found:
-            if b in pinned_builds:
-                return b
-    return found[0]
-
-
-def installer_fill(identity, aid, dirs=INSTALLER_BUNDLES):
-    """[(directory, lsm2 readback bytes)] from this unit's installer bundles
-    for this AID; collect.attach_fill decides whether one fits."""
-    out = []
-    for d, m in _own_manifests(identity, dirs):
-        if m.get("aid") != aid or not isinstance(m.get("lsm2_param_fill"), dict):
-            continue
         try:
-            with open(os.path.join(d, lsm2_fill.NAME), "rb") as f:
-                data = f.read(lsm2_fill.MAX_BYTES + 1)
+            with open(os.path.join(node, "status"), "rb") as f:
+                if f.read().rstrip(b"\0") not in (b"okay", b"ok"):
+                    continue
+        except FileNotFoundError:
+            pass
         except OSError:
-            continue
-        if 0 < len(data) <= lsm2_fill.MAX_BYTES:
-            out.append((d, data))
-    return out
+            return None
+        try:
+            links = os.listdir(node)
+        except OSError:
+            return None
+        for c in links:
+            try:
+                with open(os.path.join(node, c, "link-name"), "rb") as f:
+                    if f.read().rstrip(b"\0") in (b"Speaker", b"Speakers"):
+                        return True
+            except OSError:
+                continue
+    return False

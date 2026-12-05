@@ -38,8 +38,8 @@
 //! | `aufx/lwbo` | the low-frequency blend (`sgv2_core::mic::blend`) against the reference beams; law from the summary, measured against black-box whole-graph renders of the unit (broadband, wind-like, steered, onset: 43-60 dB; low-level and tone-in-noise residuals), TODO(SPEC) | approximate |
 //! | `aufx/ocns` | identity, partial blobs only (documented transparent or attenuating) | uncharacterised |
 //! | bypassed in the strip | nothing | bypassed |
-//! | `aufx/sens` after the analysis (frequency domain, before the beam) | the same suppressor carried before the transform: black-box equal there, one block later than the unit; with the trackpad block below the two blocks cancel, without it the blob carries one block (10 ms) more latency than the unit, stated in the report | approximate |
-//! | trackpad block (`aufx/nnet` bypassed, `delay` set from its latency, `adif`, `dbgn`, `asum`) | one block of delay (black-box exact), which the frequency-placed suppressor's block carries; the unit not bypassed, or the block alone, refuses | exact |
+//! | `aufx/sens` after the analysis (frequency domain, before the beam) | the same suppressor on each microphone's analysis spectrum (`Stage::SensFreq`): its law on the analysis frames, no transform of its own, no latency (as the unit); its processing bypass (parameter 0) refuses there | approximate |
+//! | trackpad block (`aufx/nnet` bypassed, `delay` set from its latency, `adif`, `dbgn`, `asum`) | one block of delay (black-box exact), `Stage::Delay`; the unit not bypassed refuses | exact |
 //! | anything else | refused, partial or not | refused |
 //!
 //! **Refusal.** The default compile refuses, and writes no blob, when any
@@ -79,9 +79,9 @@ pub const PROP_SENS_FILE: u32 = 1000;
 /// cover: the unit's default (its parameter information's default, also its
 /// maximum); any other refuses.
 pub const SENS_MODE: f64 = 6.0;
-/// The suppressor's autoregressive order. TODO(SPEC): fitted to black-box
-/// renders (the summary names the estimator, not its order).
-pub const SENS_ORDER: usize = 48;
+/// The bypassed trackpad block's delay, frames (one block at 48 kHz; the
+/// block is characterised there only).
+pub const TRACKPAD_DELAY: usize = 480;
 /// A nested graph box's graph, property strip and AU strip properties.
 pub const PROP_GRAPH: u32 = u32::from_be_bytes(*b"dspg");
 pub const PROP_PROPSTRIP: u32 = u32::from_be_bytes(*b"pstp");
@@ -107,8 +107,6 @@ pub struct Options {
     /// no blob is ever written with it; the offline harness uses it to
     /// measure what an uncarried slot type does.
     pub dev_drop_tone_types: u64,
-    /// The suppressor's autoregressive order (default [`SENS_ORDER`]).
-    pub sens_order: usize,
     /// Development analysis only: replace the DC blocker's ramp time, ms
     /// (adds a refusal: never a blob).
     pub dev_dccb_ramp_ms: Option<f64>,
@@ -123,7 +121,6 @@ impl Default for Options {
             frame_phase: 0,
             beam_eq: false,
             dev_drop_tone_types: 0,
-            sens_order: SENS_ORDER,
             dev_dccb_ramp_ms: None,
         }
     }
@@ -340,11 +337,37 @@ pub fn prepare_graph(text: &str) -> (String, Vec<NamedLink>) {
             Some("graphName") if toks.len() == 2 && !toks[1].starts_with('"') => {
                 out.push_str(&format!("graphName \"{}\"", toks[1]));
             }
+            // Older graphs carry `set NAME VALUE...` settings: kept as a comment.
+            Some("set") => {
+                out.push_str("; ");
+                out.push_str(line);
+            }
+            // Older graphs quote node names: unquote plain identifiers.
+            Some("box" | "in" | "out" | "wire") if body.contains('"') => out.push_str(&unquote_names(line)),
             _ => out.push_str(line),
         }
         out.push('\n');
     }
     (out, links)
+}
+
+/// Replaces `"name"` with `name` where the name is a plain identifier.
+fn unquote_names(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(open) = rest.find('"') {
+        let Some(len) = rest[open + 1..].find('"') else { break };
+        let name = &rest[open + 1..open + 1 + len];
+        out.push_str(&rest[..open]);
+        if !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            out.push_str(name);
+        } else {
+            out.push_str(&rest[open..open + len + 2]);
+        }
+        rest = &rest[open + len + 2..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Chooses the default microphone chain from the DSP database.
@@ -981,7 +1004,7 @@ fn need_param(e: &Effect, id: u32, what: &str) -> Result<f64> {
 /// The suppressor of a strip effect (global scope: black-box renders
 /// follow the global scope, not the per-element one) and its noise profile
 /// file, for `mics` microphones in blocks of `hop` at `fs`.
-pub fn sens(e: &Effect, file: &Dict, mics: usize, hop: usize, fs: u32, order: usize) -> Result<mic::sens::Sens> {
+pub fn sens(e: &Effect, file: &Dict, mics: usize, hop: usize, fs: u32) -> Result<mic::sens::Sens> {
     let w = "suppressor";
     let get = |id| need_param(e, id, w);
     if get(1)? != SENS_MODE {
@@ -1023,7 +1046,6 @@ pub fn sens(e: &Effect, file: &Dict, mics: usize, hop: usize, fs: u32, order: us
         mics,
         hop,
         bypass: get(0)? != 0.0,
-        order,
         signal_ms: get(3)?,
         gain_ms: get(4)?,
         output_db: get(5)?,
@@ -1662,9 +1684,6 @@ pub fn compile(b: &Bundle, opts: &Options, diags: &mut Diagnostics) -> Result<Co
     let mut refs: Vec<Beam> = Vec::new();
     let mut freq: Vec<mic::FreqStage> = Vec::new();
     let mut sens_hop: Option<usize> = None;
-    // a frequency-placed suppressor's extra block, until a trackpad block takes it
-    let mut freq_sens_block = false;
-    let mut freq_sens_count = 0usize;
     let mut domain = Domain::PreTime;
     let mut node = input.clone();
     let mut visited = vec![input.clone()];
@@ -1700,27 +1719,21 @@ pub fn compile(b: &Bundle, opts: &Options, diags: &mut Diagnostics) -> Result<Co
         }
         if domain == Domain::PostTime && next.len() == 2 {
             match trackpad_block(&g, &strip, &node, fs) {
-                Ok((mix, names)) if freq_sens_block => {
-                    freq_sens_block = false;
+                Ok((mix, names)) => {
                     for n in &names {
                         let bx = g.find_box(n).unwrap();
                         let detail = if subtype(bx) == "nnet" {
-                            "trackpad block, neural unit bypassed: one block of delay (black-box exact), carried by the \
-                             frequency-placed suppressor's block"
+                            "trackpad block, neural unit bypassed: one block of delay (black-box exact)"
                         } else {
                             "part of the trackpad block"
                         };
                         r.stage(n, &kind_name(bx), "time", Status::Exact, detail);
                     }
+                    // characterised at 48 kHz, block 480 only (`trackpad_block`)
+                    post.push(Stage::Delay { frames: TRACKPAD_DELAY });
                     visited.extend(names);
                     node = mix;
                     continue;
-                }
-                Ok(_) => {
-                    r.refusals.push(format!(
-                        "{node}: a trackpad block (one block of delay) without a frequency-placed suppressor to carry it"
-                    ));
-                    break;
                 }
                 Err(err) => {
                     r.refusals.push(err.to_string());
@@ -2065,7 +2078,7 @@ pub fn compile(b: &Bundle, opts: &Options, diags: &mut Diagnostics) -> Result<Co
                         })? as usize;
                     let p = box_path(b, props.as_ref(), &nx, PROP_SENS_FILE)?
                         .ok_or_else(|| bad(format!("{nx}: the property strip names no noise profile")))?;
-                    sens(e, &plist_dict(b, &p)?, in_w, hop, fs, opts.sens_order)
+                    sens(e, &plist_dict(b, &p)?, in_w, hop, fs)
                 })();
                 match res {
                     Ok(sp) => {
@@ -2073,29 +2086,24 @@ pub fn compile(b: &Bundle, opts: &Options, diags: &mut Diagnostics) -> Result<Co
                             r.refusals.push(format!("{nx}: suppressors on different blocks"));
                         }
                         sens_hop = Some(sp.hop);
-                        let placed = if domain == Domain::Freq {
-                            freq_sens_count += 1;
-                            if freq_sens_count > 1 {
-                                r.refusals.push(format!(
-                                    "{nx}: a second frequency-placed suppressor (one trackpad block carries one block)"
-                                ));
-                            }
-                            freq_sens_block = true;
-                            "; after the analysis: carried before the transform (black-box equal, one block later)"
-                        } else {
-                            ""
-                        };
+                        let freq_placed = domain == Domain::Freq;
+                        if freq_placed && sp.bypass {
+                            r.refusals.push(format!(
+                                "{nx}: processing bypass on the analysis spectra (its timing there is not characterised)"
+                            ));
+                        }
                         let detail = format!(
-                            "noise-floor suppressor, {} microphones, block {}, Burg order {}{}{placed}",
+                            "noise-floor suppressor, {} microphones, block {}, periodogram over {} bins{}{}",
                             sp.mics,
                             sp.hop,
-                            sp.order,
-                            if sp.bypass { ", bypass (a block of delay)" } else { "" }
+                            sp.min_len,
+                            if sp.bypass { ", bypass (a block of delay)" } else { "" },
+                            if freq_placed { "; after the analysis: on the analysis spectra (no latency)" } else { "" }
                         );
-                        stages.push(Stage::Sens(sp));
+                        stages.push(if freq_placed { Stage::SensFreq(sp) } else { Stage::Sens(sp) });
                         r.stage(&nx, &kind, dom, Status::Approximate, detail);
-                        r.todo("sens artifact step: boxcar lengths, edges, mask slope fitted to black-box renders");
-                        r.todo("sens Burg order fitted");
+                        r.todo("sens artifact step: box lengths, placement, threshold switch, mask slope fitted to black-box renders");
+                        r.todo("sens PSD estimator (periodogram, box over the minimum length) fitted; held tones about 0.4 dB loud");
                         r.todo("sens gain/signal smoother start-up state (gain 1, PSD 0 after reset)");
                     }
                     Err(err) => {
@@ -2130,17 +2138,6 @@ pub fn compile(b: &Bundle, opts: &Options, diags: &mut Diagnostics) -> Result<Co
             r.refusals.push(format!("{nx}: {in_w} channels in, {out_w} out"));
         }
         node = nx;
-    }
-    if freq_sens_block {
-        // measured: the same output as the unit, one block later; the
-        // blob's latency says so, so a host aligns it
-        r.notes.push(
-            "the frequency-placed suppressor runs one block later than the unit (no trackpad block absorbs it): \
-             lag-aligned approximate parity with the unit, one block (10 ms at 48 kHz) more latency than macOS, \
-             carried in the blob's latency"
-                .into(),
-        );
-        r.todo("frequency-placed suppressor: one block more latency than the unit (a frequency-domain suppressor stage would remove it)");
     }
     // every box off the path must be a dead end, parameter logic, or bypassed
     for bx in &g.boxes {
@@ -2179,7 +2176,7 @@ pub fn compile(b: &Bundle, opts: &Options, diags: &mut Diagnostics) -> Result<Co
 
 /// The suppressor of the bundle's default microphone chain alone (its
 /// first `aufx/sens` box), for offline analysis of that stage.
-pub fn stage_sens(b: &Bundle, opts: &Options, diags: &mut Diagnostics) -> Result<mic::sens::Sens> {
+pub fn stage_sens(b: &Bundle, diags: &mut Diagnostics) -> Result<mic::sens::Sens> {
     let sel = select(b, diags)?;
     let (gtext, _) = prepare_graph(graph_text(b, &sel.graph)?);
     let g = dspg::parse(&gtext, &sel.substitutions, &sel.graph)?;
@@ -2204,7 +2201,7 @@ pub fn stage_sens(b: &Bundle, opts: &Options, diags: &mut Diagnostics) -> Result
         .ok_or_else(|| bad("the suppressor's input is not blocked"))? as usize;
     let e = strip.effect(&bx.name).ok_or_else(|| bad("no suppressor preset"))?;
     let p = box_path(b, props.as_ref(), &bx.name, PROP_SENS_FILE)?.ok_or_else(|| bad("no suppressor profile"))?;
-    sens(e, &plist_dict(b, &p)?, wire_ch(&g, w)?, hop, fs, opts.sens_order)
+    sens(e, &plist_dict(b, &p)?, wire_ch(&g, w)?, hop, fs)
 }
 
 /// The binding of a microphone blob, checked as the speaker blob's is.

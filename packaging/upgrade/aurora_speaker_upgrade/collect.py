@@ -275,23 +275,27 @@ def for_this_reader(bundle):
     return out, dropped
 
 
+def audiodsp_path(staged):
+    """Path to the staged AudioDSP component inside `staged`."""
+    return os.path.join(staged, lsm2_lattice.AUDIODSP)
+
+
 def component_sha256(staged):
     """SHA-256 of the staged AudioDSP component (the restore image's)."""
     import hashlib
-    with open(os.path.join(staged, lsm2_lattice.AUDIODSP), "rb") as f:
+    with open(audiodsp_path(staged), "rb") as f:
         return hashlib.sha256(f.read()).hexdigest()
 
 
 def attach_fill(bundle, fill, component):
-    """The bundle with this unit's lsm2 parameter readback, or a reason it
+    """The bundle with this unit's lsm2 parameter fill, or a reason it
     does not fit (CollectError).
 
-    The readback runs Apple's AudioUnit, which only a running macOS can do,
-    so it cannot come from the restore image. It is taken only when it was
-    read from exactly this bundle: the same AID, build and unit, a
-    configuration digest over byte-identical strips, propstrips and property
-    lists, and the same AudioDSP component (SHA-256) as the restore image's.
-    The tuning itself always stays the restore image's."""
+    The fill is taken only when it matches this exact bundle: the same AID,
+    build and unit, a configuration digest over byte-identical strips,
+    propstrips and property lists, and the same AudioDSP component (SHA-256)
+    as the restore image's. The tuning itself always stays the restore
+    image's."""
     m = json.loads(bundle[audio_tuning.MANIFEST])
     aid, build, own = m.get("aid"), m.get("macos_build"), m.get("unit_id")
     try:

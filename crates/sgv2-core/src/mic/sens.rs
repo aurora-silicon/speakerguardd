@@ -7,14 +7,15 @@
 //! own short-time transform: a frame of `2 hop` samples (the previous block
 //! and this one), the power-complementary [`super::Window::Quadrant`]
 //! window, `hop + 1` bins, and `hop` samples of latency. Per frame and
-//! microphone (`k` a bin):
+//! microphone (`k` a bin, `M` the minimum length, ID 12):
 //!
 //! ```text
-//! P(k)  = E / (|A(e^{i w_k})|^2 Pw) Burg autoregressive estimate of the
-//!                                   windowed frame, order `order`, over
-//!                                   the window's mean power Pw (1/2)
-//! S(k)  = a_s S(k) + (1 - a_s) P(k)            a_s = exp(-hop/(Fs tau_s))
-//! N(k)  = profile_m(k + 1) * multiplier       (the last bin: its own entry)
+//! P(k)  = |X(k)|^2 / (2 hop Pw)            periodogram of the windowed frame
+//!                                          over the window's mean power Pw
+//! B(k)  = (1/M) sum P(k .. k+M-1)          box over M bins from k up
+//!                                          (zeros past Nyquist)
+//! S(k)  = a_s S(k) + (1 - a_s) B(k)        a_s = exp(-hop/(Fs tau_s))
+//! N(k)  = profile_m(k + 1) * multiplier    (the last bin: its own entry)
 //! g(k)  = clip(S / (S + N), floor, 1)
 //! ```
 //!
@@ -22,31 +23,41 @@
 //! `G = a_g G + (1 - a_g) g` (`a_g = exp(-hop/(Fs tau_g))`), and
 //! `Y(k) = X(k) G(k) output`, `X` the windowed frame's spectrum.
 //!
-//! **Artifact step.** The retained-signal probability of the frame is
-//! `p = sum g^2 S / sum S`. The gain is frequency-smoothed by an odd
-//! boxcar of `L = 2 min_len - 1` bins, longer when `p` is under the
-//! threshold: `L += 2 round(2 scale (threshold - p) / threshold)`. With the
-//! aggressive switch the smoothed gain is multiplied by the same boxcar of
-//! the local mask `1 / (1 + exp(-MASK_SLOPE (g - threshold)))`. The
-//! boxcar averages over the bins it covers at DC (it does not reach below
-//! DC) and counts zeros above Nyquist. The result is clipped to
-//! `[floor, 1]` again.
+//! **Artifact step.** Every box of this unit is "centred" `(M - 1) / 2`
+//! bins above the bin it writes: a box of `L` bins for bin `k` averages
+//! `k - (L - M)/2 .. k + (L + M)/2 - 1`, counting zeros below DC and past
+//! Nyquist (the PSD box above is the `L = M` case). The retained-signal
+//! probability of the frame is `p = sum g^2 S / sum S`. While `p` is at
+//! or over the threshold the gain is not smoothed in frequency; under it
+//! the gain is boxed over `L = 2 M - 1 + 2 round(2 scale (threshold - p)
+//! / threshold)` bins. With the aggressive switch the gain is multiplied
+//! by the box of the local mask `1 / (1 + exp(-MASK_SLOPE (g - threshold)))`
+//! (`L` bins under the threshold, `M` bins otherwise). The result is
+//! clipped to `[floor, 1]` again.
+//!
+//! **Placement.** Before the chain's analysis transform the unit runs on
+//! time-domain blocks as above ([`Run::process`]). After it (a graph wiring
+//! the analysis spectra into the unit) it takes each microphone's analysis
+//! spectrum as `X` directly ([`Run::process_spectrum`]): the same frame
+//! (the chain's frames fall on the graph's blocks), the same periodogram
+//! and gain law, and no transform pair of its own, so no block of latency.
 //!
 //! TODO(SPEC): the clean behaviour summary fixes the law above up to the
-//! artifact step's exact shape and the profile's bin alignment. The boxcar
-//! lengths, the edge handling, the mask's input and slope
-//! ([`MASK_SLOPE`]), the Burg order, its window-power normalisation and the
-//! profile's one-bin offset are the best fit to black-box renders of the
-//! installed unit (mean gain per bin within about 0.2 dB from -95 to -65
-//! dBFS), not a specification.
+//! estimator and the artifact step's exact shape. The periodogram with its
+//! `M`-bin box, the box placement, the threshold switch of the gain box,
+//! the mask's input and slope ([`MASK_SLOPE`]) and the profile's one-bin
+//! offset are the best fit to black-box renders of the installed unit
+//! (impulses exact; stationary noise 0.25 to 1 dB over the profile within
+//! about 27 dB difference SNR per frame), not a specification. Stationary
+//! narrow-band peaks (a held tone) come out about 0.4 dB louder than the
+//! unit, which pulls them down within about 100 ms by a mechanism not
+//! identified yet.
 
 use super::fft::{Complex, Fft};
 use super::Window;
 use alloc::vec;
 use alloc::vec::Vec;
 
-/// Largest autoregressive order.
-pub const MAX_ORDER: usize = 128;
 /// The local mask's slope (per unit of gain). Fitted, see the module notes.
 pub const MASK_SLOPE: f64 = 15.0;
 
@@ -59,8 +70,6 @@ pub struct Sens {
     pub hop: usize,
     /// ID 0: pass the input through (still `hop` samples late).
     pub bypass: bool,
-    /// Autoregressive order of the PSD estimate (TODO(SPEC): fitted).
-    pub order: usize,
     /// ID 3, ms.
     pub signal_ms: f64,
     /// ID 4, ms.
@@ -77,7 +86,7 @@ pub struct Sens {
     pub threshold: f64,
     /// ID 11.
     pub scale: f64,
-    /// ID 12, bins.
+    /// ID 12, bins: the PSD box and the base of the artifact step's boxes.
     pub min_len: usize,
     /// ID 13.
     pub aggressive: bool,
@@ -96,8 +105,6 @@ impl Sens {
         self.mics == mics
             && (2..=super::MAX_HOP).contains(&self.hop)
             && Fft::new(2 * self.hop).is_some()
-            && (1..=MAX_ORDER).contains(&self.order)
-            && self.order < 2 * self.hop
             && fin(self.signal_ms)
             && (0.0..=10_000.0).contains(&self.signal_ms)
             && fin(self.gain_ms)
@@ -134,8 +141,8 @@ pub struct Run {
     p: Sens,
     fft: Fft,
     window: Vec<f64>,
-    /// The window's mean power.
-    wpow: f64,
+    /// `1 / (2 hop Pw)`, `Pw` the window's mean power.
+    pnorm: f64,
     a_s: f64,
     a_g: f64,
     floor: f64,
@@ -149,14 +156,10 @@ pub struct Run {
     g: Vec<f64>,
     // scratch
     frame: Vec<Complex>,
-    poly: Vec<Complex>,
-    fwd: Vec<f64>,
-    bwd: Vec<f64>,
-    a: Vec<f64>,
-    a_prev: Vec<f64>,
     raw: Vec<f64>,
     mask: Vec<f64>,
-    ext: Vec<f64>,
+    /// Prefix sums for the boxes (`bins + 1`).
+    cum: Vec<f64>,
     tmp: Vec<f64>,
 }
 
@@ -164,11 +167,28 @@ impl Run {
     /// `None` if the transform cannot be built. Not real time.
     pub fn new(p: &Sens, fs: f64) -> Option<Run> {
         let n = 2 * p.hop;
+        let window: Vec<f64> = (0..n).map(|i| Window::Quadrant.at(i, n, false)).collect();
+        Self::with_window(p, fs, window)
+    }
+
+    /// As [`Run::new`], with the frame's window given (`2 hop` samples):
+    /// the periodogram's normalization is that window's mean power. The
+    /// frequency-placed stage passes the chain's analysis window, whose
+    /// spectra it is given ([`Run::process_spectrum`]). Not real time.
+    pub fn with_window(p: &Sens, fs: f64, window: Vec<f64>) -> Option<Run> {
+        let n = 2 * p.hop;
         let bins = p.bins();
+        if window.len() != n {
+            return None;
+        }
+        let wpow = window.iter().map(|w| w * w).sum::<f64>() / n as f64;
+        if !(wpow.is_finite() && wpow > 0.0) {
+            return None;
+        }
         Some(Run {
             fft: Fft::new(n)?,
-            window: (0..n).map(|i| Window::Quadrant.at(i, n, false)).collect(),
-            wpow: (0..n).map(|i| Window::Quadrant.at(i, n, false).powi(2)).sum::<f64>() / n as f64,
+            window,
+            pnorm: 1.0 / (n as f64 * wpow),
             a_s: coef(p.hop, fs, p.signal_ms),
             a_g: coef(p.hop, fs, p.gain_ms),
             floor: libm::pow(10.0, p.floor_db / 20.0),
@@ -178,14 +198,9 @@ impl Run {
             s: vec![0.0; p.mics * bins],
             g: vec![1.0; p.mics * bins],
             frame: vec![Complex::ZERO; n],
-            poly: vec![Complex::ZERO; n],
-            fwd: vec![0.0; n],
-            bwd: vec![0.0; n],
-            a: vec![0.0; p.order + 1],
-            a_prev: vec![0.0; p.order + 1],
             raw: vec![0.0; bins],
             mask: vec![0.0; bins],
-            ext: vec![0.0; 3 * bins + 2],
+            cum: vec![0.0; bins + 1],
             tmp: vec![0.0; bins],
             p: p.clone(),
         })
@@ -197,65 +212,35 @@ impl Run {
         self.g.fill(1.0);
     }
 
-    /// The Burg estimate of `fwd` (the windowed frame) into `raw`, over the
-    /// window's mean power.
-    fn burg(&mut self) {
-        let n = self.fwd.len();
-        let order = self.p.order;
-        self.bwd.copy_from_slice(&self.fwd);
-        let mut e = self.fwd.iter().map(|v| v * v).sum::<f64>() / n as f64;
-        self.a.fill(0.0);
-        self.a[0] = 1.0;
-        for m in 0..order {
-            let (mut num, mut den) = (0.0, 0.0);
-            for (f, b) in self.fwd[m + 1..].iter().zip(&self.bwd[m..n - 1]) {
-                num += f * b;
-                den += f * f + b * b;
-            }
-            if den <= 0.0 {
-                break;
-            }
-            let k = -2.0 * num / den;
-            // descending, so `bwd[i - 1]` is still the previous stage's
-            for i in (m + 1..n).rev() {
-                let (f, b) = (self.fwd[i], self.bwd[i - 1]);
-                self.fwd[i] = f + k * b;
-                self.bwd[i] = b + k * f;
-            }
-            self.a_prev[..=m + 1].copy_from_slice(&self.a[..=m + 1]);
-            for j in 1..=m + 1 {
-                self.a[j] = self.a_prev[j] + k * self.a_prev[m + 1 - j];
-            }
-            e *= 1.0 - k * k;
+    /// `src` boxed over `len` bins into `dst`: bin `k` gets the sum of
+    /// `src[k - back ..= k - back + len - 1]` over `len`, the bins outside
+    /// `0..bins` counting as zeros. `cum` holds `bins + 1` prefix sums.
+    fn boxed(cum: &mut [f64], src: &[f64], dst: &mut [f64], len: usize, back: usize) {
+        let bins = src.len();
+        cum[0] = 0.0;
+        for k in 0..bins {
+            cum[k + 1] = cum[k] + src[k];
         }
-        self.poly.fill(Complex::ZERO);
-        for (c, a) in self.poly.iter_mut().zip(&self.a) {
-            c.re = *a;
-        }
-        self.fft.forward(&mut self.poly);
-        for (r, c) in self.raw.iter_mut().zip(&self.poly) {
-            let d = c.re * c.re + c.im * c.im;
-            *r = if d > 0.0 { e / (d * self.wpow) } else { 0.0 };
+        let inv = 1.0 / len as f64;
+        for (k, d) in dst.iter_mut().enumerate() {
+            // [lo, hi) clipped to the bins
+            let lo = k.saturating_sub(back).min(bins);
+            let hi = (k + len).saturating_sub(back).min(bins);
+            *d = if hi > lo { (cum[hi] - cum[lo]) * inv } else { 0.0 };
         }
     }
 
-    /// `src` boxcar-smoothed over `len` (odd) bins into `dst`: near DC the
-    /// mean of the bins the box covers, above Nyquist zeros that count.
-    fn boxcar(ext: &mut [f64], src: &[f64], dst: &mut [f64], len: usize) {
-        let bins = src.len();
-        let h = (len / 2).min(bins - 1);
-        // ext: src then h zeros; window of bin k is ext[k-h ..= k+h] cut at 0
-        let total = bins + h;
-        ext[..bins].copy_from_slice(src);
-        ext[bins..total].fill(0.0);
-        let mut acc: f64 = ext[..h].iter().sum();
-        for (k, d) in dst.iter_mut().enumerate() {
-            acc += ext[k + h];
-            if k > h {
-                acc -= ext[k - h - 1];
-            }
-            let lo = k.saturating_sub(h);
-            *d = acc / (k + h + 1 - lo) as f64;
+    /// The periodogram of `frame` (the windowed frame's spectrum) into
+    /// `raw`, boxed over the minimum length from each bin up.
+    fn psd(&mut self) {
+        Self::periodogram(&self.frame, self.pnorm, &mut self.tmp);
+        Self::boxed(&mut self.cum, &self.tmp, &mut self.raw, self.p.min_len, 0);
+    }
+
+    /// `|x(k)|^2 pnorm` into `dst` (as many bins as `dst` holds).
+    fn periodogram(x: &[Complex], pnorm: f64, dst: &mut [f64]) {
+        for (t, c) in dst.iter_mut().zip(x) {
+            *t = (c.re * c.re + c.im * c.im) * pnorm;
         }
     }
 
@@ -279,32 +264,58 @@ impl Run {
                 all += sv;
             }
             let prob = if all > 0.0 { kept / all } else { 1.0 };
-            let mut len = 2 * self.p.min_len - 1;
+            let ml = self.p.min_len;
             let thr = self.p.threshold;
-            if prob < thr && thr > 0.0 {
-                len += 2 * libm::round(2.0 * self.p.scale * (thr - prob) / thr) as usize;
-            }
+            // under the threshold: the gain and mask boxes grow
+            let low = prob < thr && thr > 0.0;
+            let len =
+                if low { 2 * ml - 1 + 2 * libm::round(2.0 * self.p.scale * (thr - prob) / thr) as usize } else { ml };
+            let back = (len - ml) / 2;
             if self.p.aggressive {
-                for (mk, t) in self.mask.iter_mut().zip(&self.tmp) {
+                for (mk, t) in self.raw.iter_mut().zip(&self.tmp) {
                     *mk = 1.0 / (1.0 + libm::exp(-MASK_SLOPE * (t - thr)));
                 }
-                let mut sm = core::mem::take(&mut self.raw);
-                Self::boxcar(&mut self.ext, &self.mask, &mut sm, len);
-                self.mask.copy_from_slice(&sm);
-                self.raw = sm;
+                Self::boxed(&mut self.cum, &self.raw, &mut self.mask, len, back);
             } else {
                 self.mask.fill(1.0);
             }
-            let mut sm = core::mem::take(&mut self.raw);
-            Self::boxcar(&mut self.ext, &self.tmp, &mut sm, len);
-            for ((t, v), mk) in self.tmp.iter_mut().zip(&sm).zip(&self.mask) {
-                *t = (v * mk).clamp(self.floor, 1.0);
+            if low {
+                self.raw.copy_from_slice(&self.tmp);
+                Self::boxed(&mut self.cum, &self.raw, &mut self.tmp, len, back);
             }
-            self.raw = sm;
+            for (t, mk) in self.tmp.iter_mut().zip(&self.mask) {
+                *t = (*t * mk).clamp(self.floor, 1.0);
+            }
         }
         let g = &mut self.g[m * bins..(m + 1) * bins];
         for (gv, t) in g.iter_mut().zip(&self.tmp) {
             *gv = self.a_g * *gv + (1.0 - self.a_g) * t;
+        }
+    }
+
+    /// The frequency-placed suppressor: mic `m`'s spectrum of one analysis
+    /// frame (`x[..hop + 1]`, the frame windowed by the window this run was
+    /// made with), suppressed in place. The same law, frame and arithmetic
+    /// as [`Run::process`] on that frame, without its own transform pair and
+    /// so without its block of latency. DC and Nyquist come out real, as the
+    /// time-domain stage's inverse transform makes them. A bypassed stage is
+    /// refused by the compiler here (its timing on the spectrum is not
+    /// characterised) and passes the spectrum unchanged. Real time.
+    pub fn process_spectrum(&mut self, m: usize, x: &mut [Complex]) {
+        let hop = self.p.hop;
+        let bins = self.p.bins();
+        if m >= self.p.mics || x.len() < bins || self.p.bypass {
+            return;
+        }
+        Self::periodogram(&x[..bins], self.pnorm, &mut self.tmp);
+        Self::boxed(&mut self.cum, &self.tmp, &mut self.raw, self.p.min_len, 0);
+        self.gain(m);
+        let g = &self.g[m * bins..(m + 1) * bins];
+        x[0] = Complex::new(x[0].re * g[0] * self.out, 0.0);
+        x[hop] = Complex::new(x[hop].re * g[hop] * self.out, 0.0);
+        for (v, gk) in x[1..hop].iter_mut().zip(&g[1..hop]) {
+            let s = gk * self.out;
+            *v = Complex::new(v.re * s, v.im * s);
         }
     }
 
@@ -330,18 +341,16 @@ impl Run {
                 }
                 continue;
             }
-            for (i, (f, w)) in self.fwd.iter_mut().zip(&self.window).enumerate() {
-                *f = w * if i < hop { self.prev[m][i] } else { f64::from(blk[i - hop]) };
-            }
-            for (fr, f) in self.frame.iter_mut().zip(self.fwd.iter()) {
-                *fr = Complex::new(*f, 0.0);
+            for (i, (fr, w)) in self.frame.iter_mut().zip(&self.window).enumerate() {
+                let v = if i < hop { self.prev[m][i] } else { f64::from(blk[i - hop]) };
+                *fr = Complex::new(w * v, 0.0);
             }
             for (p, x) in self.prev[m].iter_mut().zip(blk.iter()) {
                 *p = f64::from(*x);
             }
-            self.burg();
-            self.gain(m);
             self.fft.forward(&mut self.frame);
+            self.psd();
+            self.gain(m);
             let g = &self.g[m * bins..(m + 1) * bins];
             self.frame[0] = Complex::new(self.frame[0].re * g[0] * self.out, 0.0);
             self.frame[hop] = Complex::new(self.frame[hop].re * g[hop] * self.out, 0.0);
@@ -370,7 +379,6 @@ pub(crate) mod tests {
             mics,
             hop,
             bypass: false,
-            order: 16,
             signal_ms: 12.0,
             gain_ms: 6.0,
             output_db: 0.0,
@@ -469,6 +477,61 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_frequency_placed_stage_is_the_same_law_on_the_same_frames() {
+        // the time-domain stage frames [previous block, this block]; the
+        // frequency-placed one is handed that frame's windowed spectrum
+        let p = params(2, 480);
+        let mut t = Run::new(&p, 48_000.0).unwrap();
+        let w: Vec<f64> = (0..960).map(|i| Window::Quadrant.at(i, 960, false)).collect();
+        let mut f = Run::with_window(&p, 48_000.0, w.clone()).unwrap();
+        let mut fft = Fft::new(960).unwrap();
+        // noise near the profile level with a level step, so the gain moves
+        let x: Vec<Vec<f32>> = (0..2)
+            .map(|c| {
+                let mut v = noise(48_000, 1e-5, 10 + c as u64);
+                v[24_000..].iter_mut().for_each(|s| *s *= 30.0);
+                v
+            })
+            .collect();
+        let mut blocks = vec![vec![0.0f32; 480]; 2];
+        let mut spec = vec![Complex::ZERO; 960];
+        for b in 0..x[0].len() / 480 {
+            for (blk, c) in blocks.iter_mut().zip(&x) {
+                blk.copy_from_slice(&c[b * 480..(b + 1) * 480]);
+            }
+            t.process(&mut blocks);
+            for (m, c) in x.iter().enumerate() {
+                for (i, v) in spec.iter_mut().enumerate() {
+                    let at = (b * 480 + i).checked_sub(480);
+                    let s = at.map_or(0.0, |a| f64::from(c[a]));
+                    *v = Complex::new(s * w[i], 0.0);
+                }
+                fft.forward(&mut spec);
+                let before: Vec<Complex> = spec[..481].to_vec();
+                f.process_spectrum(m, &mut spec);
+                // the same gain, bit for bit, applied to the same spectrum
+                let g = &f.g[m * 481..(m + 1) * 481];
+                assert_eq!(g, &t.g[m * 481..(m + 1) * 481], "block {b} mic {m}");
+                for k in 1..480 {
+                    let want = before[k].re * g[k];
+                    assert_eq!(spec[k].re, want, "block {b} mic {m} bin {k}");
+                }
+                assert_eq!((spec[0].im, spec[480].im), (0.0, 0.0));
+            }
+        }
+        // and the gain did move: the floor before the step, near 1 after
+        let g = &f.g[..481];
+        assert!(g[100] > 0.9, "{}", g[100]);
+    }
+
+    #[test]
+    fn a_window_of_the_wrong_length_or_no_power_is_refused() {
+        let p = params(1, 480);
+        assert!(Run::with_window(&p, 48_000.0, vec![1.0; 959]).is_none());
+        assert!(Run::with_window(&p, 48_000.0, vec![0.0; 960]).is_none());
+    }
+
+    #[test]
     fn bypass_is_a_pure_block_delay() {
         let mut p = params(1, 240);
         p.bypass = true;
@@ -478,29 +541,46 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn burg_of_white_noise_is_flat_at_its_variance() {
+    fn the_psd_of_white_noise_is_flat_at_its_variance() {
         let p = params(1, 480);
         let mut r = Run::new(&p, 48_000.0).unwrap();
         let x = noise(960, 0.1, 4);
-        for (f, (v, w)) in r.fwd.iter_mut().zip(x.iter().zip(&r.window)) {
-            *f = f64::from(*v) * w;
+        for (f, (v, w)) in r.frame.iter_mut().zip(x.iter().zip(&r.window)) {
+            *f = Complex::new(f64::from(*v) * w, 0.0);
         }
         let var = x.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / 960.0;
-        r.burg();
-        let mean = r.raw[1..480].iter().sum::<f64>() / 479.0;
+        r.fft.forward(&mut r.frame);
+        r.psd();
+        // the box ends at Nyquist: the top bins see zeros
+        let mean = r.raw[1..470].iter().sum::<f64>() / 469.0;
         assert!((mean / var - 1.0).abs() < 0.1, "{mean} vs {var}");
-        assert!(r.raw.iter().all(|v| (v / var) > 0.5 && (v / var) < 2.0));
+        // a box of a periodogram: positive, centred on the variance
+        let mut v: Vec<f64> = r.raw[..470].iter().map(|v| v / var).collect();
+        assert!(v.iter().all(|x| *x > 0.0));
+        v.sort_by(f64::total_cmp);
+        assert!(v[235] > 0.6 && v[235] < 1.4, "median {}", v[235]);
     }
 
     #[test]
-    fn the_boxcar_is_cut_at_dc_and_zero_past_nyquist() {
+    fn the_boxes_count_zeros_outside_the_bins() {
         let src = [1.0, 2.0, 3.0, 4.0, 5.0];
         let mut dst = [0.0; 5];
-        let mut ext = [0.0; 20];
-        Run::boxcar(&mut ext, &src, &mut dst, 5);
-        let want = [2.0, 2.5, 3.0, (2.0 + 3.0 + 4.0 + 5.0) / 5.0, (3.0 + 4.0 + 5.0) / 5.0];
+        let mut cum = [0.0; 6];
+        // from each bin up
+        Run::boxed(&mut cum, &src, &mut dst, 3, 0);
+        let want = [2.0, 3.0, 4.0, 9.0 / 3.0, 5.0 / 3.0];
         for (d, w) in dst.iter().zip(want) {
             assert!((d - w).abs() < 1e-12, "{dst:?}");
         }
+        // reaching one bin below
+        Run::boxed(&mut cum, &src, &mut dst, 3, 1);
+        let want = [1.0, 2.0, 3.0, 4.0, 3.0];
+        for (d, w) in dst.iter().zip(want) {
+            assert!((d - w).abs() < 1e-12, "{dst:?}");
+        }
+        // longer than the bins
+        Run::boxed(&mut cum, &src, &mut dst, 9, 4);
+        assert!(dst.iter().all(|d| *d <= 15.0 / 9.0 + 1e-12));
+        assert!((dst[4] - 15.0 / 9.0).abs() < 1e-12, "{dst:?}");
     }
 }

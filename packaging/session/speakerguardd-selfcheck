@@ -4,9 +4,12 @@ speakerguardd may grant.
 
     speakerguardd-selfcheck run      --params BLOB [--force] [--defer] [--switch-interface] [-- TUNING-SOURCE...]
     speakerguardd-selfcheck pending
+    speakerguardd-selfcheck audio-fingerprint
     speakerguardd-selfcheck check    --params BLOB
     speakerguardd-selfcheck verify   --params BLOB [--json FILE] [--attestations FILE] [-- TUNING-SOURCE...]
     speakerguardd-selfcheck generate --pipewire-dir D --wireplumber-dir D
+    speakerguardd-selfcheck mic      [--blob BLOB] [--json FILE|-]   (the built-in microphone's verdict, apart
+                                                                      from the speakers': see mic_verdict)
 
 It runs as root, before the supervisor, while the kernel holds the speakers
 at its floor, in two units:
@@ -62,8 +65,10 @@ directory), so the two units never overlap.
    The kernel admits the stream only under a grant, so the check takes
    "Speaker Protection" itself: one grant, renewed as a 50 ms lease only
    while its own zero-sample stream owns the speaker PCM, for the whole
-   switch test (the kernel logs one grant and one release). It keeps the
-   PCMs to itself and tells the session helper not to link
+   switch test (the kernel logs one grant and one release). It locks
+   "Speaker Playback Mux" on that same file and routes it there, so no
+   other file can re-route during the test. It keeps the PCMs to itself
+   and tells the session helper not to link
    (/run/speakerguardd-selfcheck/active).
 4. **Bind** the result to the board, the kernel release, the parameter
    blob's SHA-256 and the wiring hash, in /var/lib/speakerguardd/selfcheck.bind
@@ -80,7 +85,7 @@ before it switches a Mac to v2. It changes nothing, plays only zero samples,
 and stops at the first failing step:
 
 0. **kernel**: the v2 interface, alone or beside the volume lock (the dual
-   kernel's "Speaker Protection Interface"); a legacy-only kernel cannot run.
+   kernel's "Speaker Protection Interface"); a kernel without it cannot run.
 1. **hardware** (steps 1-3 above): a passing record bound to this board,
    kernel and blob. Without one (never run, or stale) it cannot run (2).
 2. **voicing** (`aurora-speaker-tuning voicing-check`): the Mac's own chain
@@ -104,9 +109,9 @@ and stops at the first failing step:
    one more that wakes the path) must leave their xrun counts unchanged.
    Without a running v2 graph only the generated config is checked.
 
-Exit codes: 0 pass (the switch may proceed), 1 refused (stay on the legacy
-stack; reason on stderr), 2 cannot run (retry later; do not switch), 3
-internal error (treat as refused). `--json FILE`: {"result", "board",
+Exit codes: 0 pass (the switch may proceed), 1 refused (no switch: the
+speakers stay at the kernel's own limit; reason on stderr), 2 cannot run
+(retry later; do not switch), 3 internal error (treat as refused). `--json FILE`: {"result", "board",
 "kernel", "params_sha256", "wiring_hash", "steps": [{"name", "result",
 "detail"}]}.
 """
@@ -119,6 +124,7 @@ import json
 import math
 import os
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -228,11 +234,9 @@ def pcm_ids(idx):
     return out
 
 
-def pcm_status(idx, dev, d):
-    """The substream's /proc status as a dict ({"state": "closed"} when
-    closed, {} when unreadable)."""
+def pcm_info(idx, dev, d, name):
     try:
-        with open(f"/proc/asound/card{idx}/pcm{dev}{d}/sub0/status") as f:
+        with open(f"/proc/asound/card{idx}/pcm{dev}{d}/sub0/{name}") as f:
             t = f.read()
     except OSError:
         return {}
@@ -244,6 +248,11 @@ def pcm_status(idx, dev, d):
         if sep:
             out.setdefault(k.strip(), v.strip())
     return out
+
+
+def pcm_status(idx, dev, d):
+    """The substream's status (state=closed on close, {} if unreadable)."""
+    return pcm_info(idx, dev, d, "status")
 
 
 def pcm_state(idx, dev, d):
@@ -281,6 +290,16 @@ class Control:
         struct.pack_into("q", buf, 72, v)
         fcntl.ioctl(self.fd, _ELEM_WRITE, buf)
 
+    def hold(self, name):
+        """Lock `name` on this file until it closes: no other file can write
+        it, and this file's own writes still go through."""
+        try:
+            fcntl.ioctl(self.fd, _ELEM_LOCK, self._id(name))
+        except OSError as e:
+            if e.errno == errno.EBUSY:
+                raise wiring.Refused(f"{name!r} is locked by another file")
+            raise wiring.Refused(f"locking {name!r}: {e}")
+
     def close(self):
         # closing the owner's file withdraws any grant at once
         try:
@@ -305,7 +324,7 @@ def lease_interface(card, switch=False):
         if not (switch or wiring.upgraded()):
             raise wiring.Refused(
                 f"this kernel serves both speaker interfaces and {wiring.IF_UNLOCK!r} is in charge: this Mac was not "
-                "switched to speakerguardd v2 (aurora-speaker-upgrade), so the older daemons own the speakers")
+                "switched to speakerguardd v2 (aurora-speaker-upgrade), so the kernel's volume lock holds the speakers")
         wiring.interface_lease(card)
         log(f"{wiring.INTERFACE_CONTROL!r} = {wiring.IF_LEASE!r} (the volume lock's floor first)")
     return "dual"
@@ -313,27 +332,48 @@ def lease_interface(card, switch=False):
 
 class Lease(threading.Thread):
     """Renews a LEASE_MS grant every TICK_S until stopped. A lapse (the
-    kernel's -ETIMEDOUT) is recorded and the run it spans is void."""
+    kernel's -ETIMEDOUT) is recorded and the run it spans is void.
+
+    A kernel that saw another file write "Speaker Playback Mux" since its
+    last grant decision refuses the next grant once with EBUSY (the seat's
+    UCM, provisioning or an earlier check may have set it). The check holds
+    the mux on its own file from before the first grant, so the route is
+    still the one it set: it asks once more. Any other refusal ends the
+    lease. `granted` is set on the first grant."""
 
     def __init__(self, ctl):
         super().__init__(daemon=True)
         self.ctl, self.stop_ev, self.lapsed, self.err = ctl, threading.Event(), False, None
+        self.granted = threading.Event()
 
     def run(self):
         try:
             os.sched_setscheduler(0, os.SCHED_FIFO, os.sched_param(50))
         except (OSError, AttributeError):
             pass
+        refused = False
         while not self.stop_ev.is_set():
             try:
                 self.ctl.write(LEASE_MS)
+                self.granted.set()
             except OSError as e:
                 if e.errno == errno.ETIMEDOUT:
                     self.lapsed = True
+                elif e.errno == errno.EBUSY and not self.granted.is_set() and not refused:
+                    refused = True
                 else:
                     self.err = e
                     return
             self.stop_ev.wait(TICK_S)
+
+    def wait_granted(self, timeout=1.0):
+        """True once the kernel granted; False if the lease ended or
+        `timeout` s passed without a grant."""
+        deadline = time.monotonic() + timeout
+        while not self.granted.wait(TICK_S):
+            if self.err is not None or not self.is_alive() or time.monotonic() >= deadline:
+                return self.granted.is_set()
+        return True
 
     def end(self):
         self.stop_ev.set()
@@ -480,6 +520,18 @@ def idle_too_loud(st):
     return [k for k, c in enumerate(st["ch"]) if c["rms"] > IDLE_RMS_MAX]
 
 
+def _rate_is(field, rate):
+    """hw_params' "rate: R (NUM/DEN)" names `rate`. Some kernels print R as 0
+    while NUM/DEN carries the applied rate (7.3.0-aurora on J413 prints
+    "0 (48000/1)"), so either form counts; anything else does not."""
+    m = re.fullmatch(r"(\d+)(?: \((\d+)/(\d+)\))?", field.strip())
+    if not m:
+        return False
+    if int(m.group(1)) == rate:
+        return True
+    return m.group(2) is not None and int(m.group(3)) > 0 and int(m.group(2)) == rate * int(m.group(3))
+
+
 class Streams:
     """One capture, armed before playback, spans the entire silent test.
 
@@ -569,6 +621,19 @@ class Streams:
                 proc.kill()
                 proc.wait(2)
 
+    def _check_sense_params(self):
+        params = pcm_info(self.idx, self.sense, "c", "hw_params")
+        period = params.get("period_size", "")
+        if (params.get("format") != "S16_LE"
+                or params.get("channels") != str(self.sense_ch)
+                or not _rate_is(params.get("rate", ""), self.rate)
+                or not period.isdecimal() or int(period) == 0):
+            raise wiring.Refused(f"sense PCM hw_params do not match S16_LE, "
+                                 f"{self.sense_ch} channels at {self.rate} Hz and "
+                                 f"a positive period: {params}")
+        log(f"sense capture accepted S16_LE, {self.sense_ch} channels at "
+            f"{self.rate} Hz, period {period} frames")
+
     def start(self, idx):
         self.idx = idx
         self.capture_deadline = time.monotonic() + 30
@@ -588,9 +653,13 @@ class Streams:
             if time.monotonic() >= deadline:
                 raise wiring.Refused("sense capture did not become owned/RUNNING before playback")
             time.sleep(0.01)
+        self._check_sense_params()
         self.lease = Lease(self.ctl)
         self.lease.start()
         log("holding \"Speaker Protection\" for the silent switch test (zero samples only)")
+        # The kernel refuses a start before the grant: the stream waits for it.
+        if not self.lease.wait_granted():
+            raise wiring.Refused(f"the kernel granted the self-check nothing ({self.lease.err or 'no grant within 1 s'})")
         last = None
         for fmt in [self.fmt] if self.fmt else ["S24_LE", "S32_LE", "S16_LE"]:
             self.play = self._play(fmt)
@@ -1223,7 +1292,18 @@ def active(idx, card, w, report, args=None):
         if r.returncode == 0:
             m = re.search(r": values=(\d+)", r.stdout)
             old_mux = m.group(1) if m else None
-            amixer(card, "-q", "cset", f"name={mux}", "Secondary")
+            item = re.search(r"; Item #(\d+) 'Secondary'", r.stdout)
+            if not item:
+                raise wiring.Refused(f"{mux!r} has no 'Secondary' item")
+            # Locked and routed on the owner's file: a re-route by another
+            # file would refuse the next grant (the kernel cannot tell it
+            # from one between a route check and a grant), and none can
+            # land during the test. Closing the file unlocks it.
+            ctl.hold(mux)
+            try:
+                ctl.write(int(item.group(1)), name=mux)
+            except OSError as e:
+                raise wiring.Refused(f"routing {mux!r} to Secondary: {e}")
         runs = {}
         report["runs"] = runs
         sense_errs, fmt = check_sense(ctl, idx, card, (spk, sense), w, runs, pcm_widths(report.get("machine")))
@@ -1282,6 +1362,96 @@ def cmd_check(args):
     return 0
 
 
+# ------------------------------------------------------------------ microphone
+
+MIC_BLOB = os.path.join(STATE, "mic.bin")
+MIC_PROBE_S = 30
+
+
+def mic_probe(blob, mics, rate, lv2_dirs=SYSTEM_LV2):
+    """(health, latency) of the packaged plugin's microphone variant on
+    `blob` (wiring.mic_plugin_health), from a process of its own: the probe
+    loads the plugin's native code, and whatever that does must not end a
+    speaker check. Refuses when the probe gives no answer."""
+    cmd = [sys.executable, "-I", os.path.join(HERE, os.path.basename(__file__)), "mic-probe", "--blob", blob,
+           "--mics", str(mics), "--rate", str(rate), "--lv2-dir", ":".join(lv2_dirs)]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=MIC_PROBE_S)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise wiring.Refused(f"the plugin probe did not run ({e})") from None
+    m = re.fullmatch(r"health=(-?\d+) latency=(-?\d+)", r.stdout.strip())
+    if r.returncode != 0 or not m:
+        raise wiring.Refused(f"the plugin probe failed (exit {r.returncode}): {r.stderr.strip()[-300:]}")
+    return int(m.group(1)), int(m.group(2))
+
+
+def cmd_mic_probe(args):
+    try:
+        health, latency = wiring.mic_plugin_health(wiring.mic_plugin_lib(args.lv2_dir.split(":")), args.blob,
+                                                   args.mics, args.rate)
+    except wiring.Refused as e:
+        log(f"mic-probe: {e}")
+        return EXIT_REFUSED
+    print(f"health={health} latency={latency}")
+    return 0
+
+
+def mic_verdict(blob, dt="/proc/device-tree"):
+    """The built-in microphone's verdict, apart from the speakers':
+
+    - absent: this Mac has no microphone array, or no microphone blob is
+      provisioned (the distribution's own microphone graph is in use);
+    - pass: the blob is this board's, complete, of the version, rate and
+      microphone count the packaged plugin's variant for this Mac's array
+      takes, and that plugin runs it (health 0);
+    - refused: anything else, with the reasons.
+
+    Read-only: the blob's header and one silent block through the plugin;
+    the microphone itself is never opened."""
+    out = {"result": "refused", "board": "-", "detail": "", "blob_sha256": "-"}
+    try:
+        mic = wiring.read_mic_dt(dt)
+        if mic is None:
+            return dict(out, result="absent", detail="this Mac has no built-in microphone array")
+        desc = wiring.describe_mic(mic)
+        out["board"] = wiring.board_of(wiring._strs(wiring._read(os.path.join(dt, "compatible"))))
+        out.update(card=desc["card"], channels=desc["channels"], rate=desc["rate"])
+        try:
+            with open(blob, "rb") as f:
+                data = f.read(wiring.MIC_BLOB_MAX + 1)
+        except FileNotFoundError:
+            return dict(out, result="absent", detail=f"no microphone blob is provisioned ({blob})")
+        out["blob_sha256"] = hashlib.sha256(data).hexdigest()
+        h = wiring.mic_blob_header(data)
+        out.update(version=h["version"], mics=h["mics"], latency=h["latency"])
+        errs = wiring.mic_blob_errors(h, out["board"], desc)
+        if errs:
+            return dict(out, detail="; ".join(errs))
+        health, latency = mic_probe(blob, desc["channels"], desc["rate"])
+        out["health"] = health
+        if health != 0:
+            return dict(out, detail=f"the packaged plugin refuses the blob (health {health})")
+        if latency != h["latency"]:
+            return dict(out, detail=f"the plugin reports {latency} frames of latency, the blob {h['latency']}")
+        return dict(out, result="pass",
+                    detail=f"{h['mics']} microphones at {h['rate']} Hz, blob version {h['version']}, plugin health 0")
+    except (wiring.Refused, OSError) as e:
+        return dict(out, detail=str(e))
+    except Exception as e:  # noqa: BLE001 - the verdict is a report, never an error of the caller
+        return dict(out, detail=f"internal error: {type(e).__name__}: {e}")
+
+
+def cmd_mic(args):
+    """`mic`: the microphone verdict alone (exit 0 pass or absent, 1 refused)."""
+    v = mic_verdict(args.blob or MIC_BLOB, args.dt)
+    if args.json == "-":
+        print(json.dumps(v, indent=1))
+    elif args.json:
+        write_atomic(args.json, json.dumps(v, indent=1) + "\n")
+    log(f"mic: {v['result']}: {v['detail']}")
+    return EXIT_REFUSED if v["result"] == "refused" else EXIT_PASS
+
+
 # ------------------------------------------------------------------ verify
 
 EXIT_PASS, EXIT_REFUSED, EXIT_CANNOT, EXIT_ERROR = 0, 1, 2, 3
@@ -1290,6 +1460,11 @@ ATTESTATIONS = (os.path.join(HERE, "parity.json"), "/usr/share/speakerguardd/par
 QUANTUM = 512
 PILOT_STARTS = 5
 PILOT_S = 0.6
+# The pilot is a stereo float32 client of the voicing sink. Bound its
+# in-memory payload independently of the rate declared by the tuning.
+PILOT_CHANNELS = 2
+PILOT_SAMPLE_BYTES = 4
+PILOT_MAX_BYTES = 8 * 1024 * 1024
 
 
 class Cannot(Exception):
@@ -1328,7 +1503,7 @@ def verify_kernel(args):
     volume lock behind "Speaker Protection Interface")."""
     iface, card = kernel_interface()
     if iface in (None, "legacy"):
-        raise Cannot(f"this kernel has no v2 speaker interface ({card or 'no speaker card'}): the legacy protection keeps the speakers")
+        raise Cannot(f"this kernel has no v2 speaker interface ({card or 'no speaker card'}): the kernel's own limit holds the speakers")
     return f"{card}: " + ("both interfaces (Speaker Protection Interface)" if iface == "dual" else "v2 interface only")
 
 
@@ -1379,12 +1554,25 @@ def verify_voicing(args):
     raise RuntimeError(f"voicing-check exit {r.returncode}: {r.stderr.strip()[-300:]}")
 
 
+def _runuser_prefix(uid, name):
+    """Command prefix to run as seat user `name`, finding runuser even when
+    PATH omits /usr/sbin (e.g. Debian's default sudo secure_path)."""
+    if os.getuid() == uid:
+        return []
+    runuser = (
+        shutil.which("runuser")
+        or shutil.which("runuser", path="/usr/sbin:/sbin")
+        or "runuser"
+    )
+    return [runuser, "-u", name, "--"]
+
+
 def as_user(uid, cmd, timeout=20, **kw):
     """`cmd` as the seat user, against that user's PipeWire."""
     import pwd as _pwd
     name = _pwd.getpwuid(uid).pw_name
     env = ["env", f"XDG_RUNTIME_DIR=/run/user/{uid}"]
-    pre = [] if os.getuid() == uid else ["runuser", "-u", name, "--"]
+    pre = _runuser_prefix(uid, name)
     return subprocess.run(pre + env + cmd, capture_output=True, text=True, timeout=timeout, **kw)
 
 
@@ -1487,14 +1675,20 @@ def verify_graph(args):
         raise wiring.Refused("the speaker graph has xrun since it started: "
                              + ", ".join(f"{k} {v} beyond one per start" for k, v in sorted(started.items())))
     sink = f"sgv2.voicing.{m}"
-    zeros = bytes(int(48000 * PILOT_S) * 2 * 4)
+    # Provisioning checks this rate against the tuning used to generate
+    # the graph and to open the hardware PCMs.
+    rate = blob_rate(args.params)
+    size = int(rate * PILOT_S) * PILOT_CHANNELS * PILOT_SAMPLE_BYTES
+    if not 0 < size <= PILOT_MAX_BYTES:
+        raise wiring.Refused(f"the parameter rate {rate} Hz gives an invalid pilot payload size")
+    zeros = bytes(size)
     # the first pilot wakes the path (if it is powered down); the counted
     # starts follow it while the amps stay up
-    _pilot(uid, sink, zeros)
+    _pilot(uid, sink, rate, zeros)
     time.sleep(0.3)
     before = pw_errors(uid, nodes) or before
     for _ in range(PILOT_STARTS):
-        _pilot(uid, sink, zeros)
+        _pilot(uid, sink, rate, zeros)
         time.sleep(0.3)
     time.sleep(0.5)
     after = pw_errors(uid, nodes) or {}
@@ -1507,13 +1701,13 @@ def verify_graph(args):
     return f"{QUANTUM}-frame quantum locked; {PILOT_STARTS} silent pilot starts, no xrun on {', '.join(sorted(grew))}"
 
 
-def _pilot(uid, sink, zeros):
+def _pilot(uid, sink, rate, zeros):
     """One zero-sample stream into the voicing input: start, play, stop."""
     import pwd as _pwd
     name = _pwd.getpwuid(uid).pw_name
-    pre = [] if os.getuid() == uid else ["runuser", "-u", name, "--"]
+    pre = _runuser_prefix(uid, name)
     cmd = pre + ["env", f"XDG_RUNTIME_DIR=/run/user/{uid}", "pw-cat", "--playback", "--raw", "--target", sink,
-                 "--rate", "48000", "--channels", "2", "--format", "f32", "-"]
+                 "--rate", str(rate), "--channels", str(PILOT_CHANNELS), "--format", "f32", "-"]
     p = subprocess.run(cmd, input=zeros, capture_output=True, timeout=15)
     if p.returncode:
         raise Cannot(f"the silent pilot stream did not run: {p.stderr.decode(errors='replace').strip()[-200:]}")
@@ -1549,11 +1743,15 @@ def cmd_verify(args):
     except Exception as e:  # noqa: BLE001 - an internal error refuses
         out["steps"].append({"name": "internal", "result": "error", "detail": f"{type(e).__name__}: {e}"})
         out["result"], code = "error", EXIT_ERROR
+    # The built-in microphone's verdict, reported beside the speakers': it
+    # is not a step, and changes neither the result nor the exit code.
+    out["mic"] = mic_verdict(os.path.join(args.state, "mic.bin"))
     if args.json:
         write_atomic(args.json, json.dumps(out, indent=1) + "\n")
     for st in out["steps"]:
         log(f"verify {st['name']}: {st['result']}: {st['detail']}")
     log(f"verify: {out['result']} ({out['board']}, {out['kernel']})")
+    log(f"verify mic (apart from the result above): {out['mic']['result']}: {out['mic']['detail']}")
     return code
 
 
@@ -1604,7 +1802,8 @@ def cmd_generate(args):
 
 def main():
     ap = argparse.ArgumentParser(prog="speakerguardd-selfcheck")
-    ap.add_argument("cmd", choices=["run", "pending", "check", "generate", "verify"])
+    ap.add_argument("cmd", choices=["run", "pending", "check", "generate", "verify",
+                                    "mic", "mic-probe", "audio-fingerprint"])
     ap.add_argument("--params")
     ap.add_argument("--state", default=STATE)
     ap.add_argument("--tuning-cli", default="aurora-speaker-tuning")
@@ -1624,14 +1823,27 @@ def main():
     ap.add_argument("--conf", default=None,
                     help="verify: the units' environment file (default /etc/speakerguardd/speakerguardd.conf; "
                          "aurora-speaker-upgrade --check passes its private root's)")
+    ap.add_argument("--blob", help="mic: the microphone blob (default the provisioned one)")
+    ap.add_argument("--dt", default="/proc/device-tree", help="mic: the device tree")
+    ap.add_argument("--mics", type=int, help="mic-probe: the plugin variant's microphone count")
+    ap.add_argument("--rate", type=int, help="mic-probe: the sample rate")
+    ap.add_argument("--lv2-dir", default=":".join(SYSTEM_LV2), help="mic-probe: the LV2 directories to load the plugin from")
     ap.add_argument("tuning", nargs="*", help="after --: the tuning source, as aurora-speaker-tuning takes it")
     args = ap.parse_args()
+    if args.cmd == "audio-fingerprint":
+        try:
+            print(audio_of(wiring.read_dt()))
+        except (OSError, ValueError, wiring.Refused):
+            return 1
+        return 0
     if args.cmd in ("run", "check", "verify") and not args.params:
         ap.error("--params is required")
     if args.cmd == "generate" and not (args.pipewire_dir and args.wireplumber_dir):
         ap.error("--pipewire-dir and --wireplumber-dir are required")
+    if args.cmd == "mic-probe" and not (args.blob and args.mics and args.rate):
+        ap.error("--blob, --mics and --rate are required")
     return {"run": cmd_run, "pending": cmd_pending, "check": cmd_check, "generate": cmd_generate,
-            "verify": cmd_verify}[args.cmd](args)
+            "verify": cmd_verify, "mic": cmd_mic, "mic-probe": cmd_mic_probe}[args.cmd](args)
 
 
 if __name__ == "__main__":

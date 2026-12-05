@@ -9,7 +9,7 @@
 //!            [--out OUT.f32] [--window sine|vorbis] [--half-offset] [--frame-phase P]
 //!            [--beam-eq] [--drop-tone-types 6,20]
 //! mic-parity probe --kind id|delay|bin48 --stim IN.f32 --oracle REF.f32 [transform options]
-//! mic-parity sens  --tunings-root DIR --aid N --stim IN.f32 --oracle REF.f32 [--sens-order N]
+//! mic-parity sens  --tunings-root DIR --aid N --stim IN.f32 --oracle REF.f32
 //! mic-parity beam  --tunings-root DIR --aid N --stim IN.f32 --oracle REF.f32 [transform options]
 //! ```
 //!
@@ -45,7 +45,7 @@ fn usage() -> ! {
          mic-parity probe --kind id|delay|bin48 --stim IN.f32 --oracle REF.f32 [opts]\n       \
          mic-parity sens|beam --tunings-root DIR --aid N --stim IN.f32 --oracle REF.f32 [opts]\n       \
          opts: --window sine|vorbis|quadrant --half-offset --frame-phase P --beam-eq --drop-tone-types A,B\n       \
-               --sens-order N --dccb-ramp-ms MS"
+               --dccb-ramp-ms MS"
     );
     std::process::exit(2)
 }
@@ -246,7 +246,6 @@ fn parse() -> Opt {
             "--half-offset" => o.mopts.half_offset = true,
             "--frame-phase" => o.mopts.frame_phase = v().parse().unwrap_or_else(|_| usage()),
             "--beam-eq" => o.mopts.beam_eq = true,
-            "--sens-order" => o.mopts.sens_order = v().parse().unwrap_or_else(|_| usage()),
             "--dccb-ramp-ms" => o.mopts.dev_dccb_ramp_ms = Some(v().parse().unwrap_or_else(|_| usage())),
             "--drop-tone-types" => {
                 for t in v().split(',') {
@@ -294,7 +293,7 @@ fn main() {
         // the suppressor alone, every channel
         "sens" => {
             let b = bundle(&o);
-            let sp = mic::stage_sens(&b, &o.mopts, &mut Diagnostics::default()).unwrap_or_else(|e| {
+            let sp = mic::stage_sens(&b, &mut Diagnostics::default()).unwrap_or_else(|e| {
                 eprintln!("{e}");
                 std::process::exit(1)
             });

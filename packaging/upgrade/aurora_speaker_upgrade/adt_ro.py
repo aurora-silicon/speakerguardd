@@ -4,9 +4,11 @@
 """adt_ro: read the Apple device tree (ADT) that the boot chain hands to
 Linux, read only.
 
-The boot chain exposes the ADT iBoot gave it as the MTD partition "adt"
-(/proc/mtd); this reads it through the read-only node (/dev/mtdNro) or a
-file, and returns nodes as {"name", "props", "children"}.
+The kernel exposes the original ADT read-only at /sys/firmware/apple/adt
+(without depending on the phram MTD module, which may be absent or blocked
+under kernel lockdown), and older kernels expose it as the MTD partition
+"adt" (/proc/mtd -> /dev/mtdNro). This reads whichever is present (or an
+explicit file) and returns nodes as {"name", "props", "children"}.
 
     adt_ro.py [FILE] find NODE-NAME [PROP]
 """
@@ -15,6 +17,7 @@ import struct
 import sys
 
 MAX_ADT = 8 << 20
+SYSFS_ADT = "/sys/firmware/apple/adt"
 
 
 class AdtError(Exception):
@@ -33,10 +36,19 @@ def mtd_path(name="adt", proc="/proc/mtd"):
     return None
 
 
+def default_path(sysfs=None, proc="/proc/mtd"):
+    sysfs = SYSFS_ADT if sysfs is None else sysfs
+    if sysfs and os.path.isfile(sysfs):
+        return sysfs
+    return mtd_path("adt", proc)
+
+
 def load(path=None):
-    path = path or mtd_path()
+    path = path or default_path()
     if not path:
-        raise AdtError("the boot chain exposes no ADT (no 'adt' MTD partition)")
+        raise AdtError(
+            f"the boot chain exposes no ADT (no {SYSFS_ADT} and no 'adt' MTD partition)"
+        )
     with open(path, "rb") as f:
         data = f.read(MAX_ADT)
     node, end = parse(data, 0, 0)
