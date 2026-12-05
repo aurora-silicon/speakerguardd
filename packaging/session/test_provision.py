@@ -1437,6 +1437,57 @@ class SessionStopStart(unittest.TestCase):
         self.assertIn("Requires=speakerguardd-graph.service", text)
         self.assertIn("After=speakerguardd-graph.service", text)
 
+        # Removing the installed unit removes the previously generated runtime
+        # drop-in so PipeWire does not fail on a missing Required unit.
+        os.unlink(os.path.join(udir, "speakerguardd-graph.service"))
+        self.assertIsNone(prov.ensure_pipewire_graph_requirement(self.p, preferred="speakerguardd-graph.service"))
+        self.assertFalse(os.path.exists(self.p.pipewire_graph_dropin))
+
+    def test_pipewire_requires_dropin_retries_failed_daemon_reload(self):
+        udir = os.path.join(self.p.root, "usr/lib/systemd/user")
+        os.makedirs(udir, exist_ok=True)
+        v2_unit = os.path.join(udir, "speakerguardd-v2-graph.service")
+        with open(v2_unit, "w") as f:
+            f.write("[Unit]\nDescription=test\n")
+        os.makedirs(self.p.graph, exist_ok=True)
+        rcs = [124, 0, 0]
+        calls = []
+
+        def mgr(user, *a, timeout=60):
+            calls.append((user, a))
+            return types.SimpleNamespace(returncode=rcs.pop(0), stdout="", stderr="")
+        mgr.monotonic, mgr.sleep = lambda: 0.0, lambda _: None
+
+        with self.manager(mgr):
+            # Pass 1: drop-in written, daemon-reload times out (rc=124).
+            self.assertEqual(
+                prov.ensure_pipewire_graph_requirement(self.p, user="u", reload_live=True),
+                "speakerguardd-v2-graph.service",
+            )
+            self.assertEqual(len(calls), 1)
+            self.assertFalse(os.path.exists(self.p.pipewire_graph_reloaded))
+            # Pass 2: identical drop-in content still retries daemon-reload and succeeds.
+            self.assertEqual(
+                prov.ensure_pipewire_graph_requirement(self.p, user="u", reload_live=True),
+                "speakerguardd-v2-graph.service",
+            )
+            self.assertEqual(len(calls), 2)
+            self.assertTrue(os.path.exists(self.p.pipewire_graph_reloaded))
+            # Pass 3: already reloaded for this user+unit, no redundant reload.
+            self.assertEqual(
+                prov.ensure_pipewire_graph_requirement(self.p, user="u", reload_live=True),
+                "speakerguardd-v2-graph.service",
+            )
+            self.assertEqual(len(calls), 2)
+            # Removing the unit removes the drop-in and reloads the live manager.
+            os.unlink(v2_unit)
+            self.assertIsNone(
+                prov.ensure_pipewire_graph_requirement(self.p, user="u", reload_live=True),
+            )
+            self.assertFalse(os.path.exists(self.p.pipewire_graph_dropin))
+            self.assertFalse(os.path.exists(self.p.pipewire_graph_reloaded))
+            self.assertEqual(len(calls), 3)
+
     def test_start_without_a_record_does_nothing(self):
         m = FakeUserManager(active=())
         with self.manager(m):

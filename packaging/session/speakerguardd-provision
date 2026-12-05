@@ -163,6 +163,7 @@ class Paths:
         # Runtime systemd --user drop-in so upgraded installs that still hold
         # pipewire.service.wants/ enforce Requires=speakerguardd-graph.service
         self.pipewire_graph_dropin = r("/run/systemd/user/pipewire.service.d/10-speakerguardd-graph.conf")
+        self.pipewire_graph_reloaded = os.path.join(self.graph, "pipewire-dropin.reloaded")
         # The built-in microphone (mic_step): its blob, binding and record
         # beside the speakers', never in them
         self.mic = os.path.join(self.state, "mic.bin")
@@ -220,12 +221,19 @@ def resolve_installed_graph_unit(p, preferred=None):
     return None
 
 
-def ensure_pipewire_graph_requirement(p, preferred=None, user=None):
+def ensure_pipewire_graph_requirement(p, preferred=None, user=None, reload_live=None):
     """Install the runtime user drop-in that makes pipewire.service require
-    the installed graph unit on both fresh and upgraded systems, and reload
-    an active user manager when the drop-in changes."""
+    the installed graph unit on both fresh and upgraded systems, remove any
+    stale drop-in if the graph unit is no longer installed, and reload the
+    active user manager (retrying on future passes if reload fails)."""
+    do_reload = (not p.root) if reload_live is None else bool(reload_live)
     unit = resolve_installed_graph_unit(p, preferred)
     if not unit:
+        had_dropin = os.path.exists(p.pipewire_graph_dropin)
+        unlink(p.pipewire_graph_dropin)
+        unlink(p.pipewire_graph_reloaded)
+        if had_dropin and user and do_reload:
+            user_systemctl(user, "daemon-reload", timeout=20)
         return None
     content = (
         "# Written by speakerguardd-provision so PipeWire requires the installed\n"
@@ -245,8 +253,22 @@ def ensure_pipewire_graph_requirement(p, preferred=None, user=None):
         os.makedirs(d, mode=0o755, exist_ok=True)
         os.chmod(d, 0o755)
         write_atomic(p.pipewire_graph_dropin, content, 0o644)
-        if user and not p.root:
-            user_systemctl(user, "daemon-reload", timeout=20)
+        unlink(p.pipewire_graph_reloaded)
+    if user and do_reload:
+        want_marker = f"{user}:{unit}\n"
+        have_marker = None
+        try:
+            with open(p.pipewire_graph_reloaded) as f:
+                have_marker = f.read()
+        except OSError:
+            pass
+        if have_marker != want_marker:
+            r = user_systemctl(user, "daemon-reload", timeout=20)
+            if r.returncode == 0:
+                os.makedirs(os.path.dirname(p.pipewire_graph_reloaded), mode=0o755, exist_ok=True)
+                write_atomic(p.pipewire_graph_reloaded, want_marker, 0o644)
+            else:
+                log(f"{user}: systemctl --user daemon-reload failed (rc={r.returncode}); will retry")
     return unit
 
 
