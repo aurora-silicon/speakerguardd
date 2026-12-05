@@ -1429,12 +1429,31 @@ class SessionStopStart(unittest.TestCase):
             text = f.read()
         self.assertNotIn("Requires=", text)
         self.assertIn("After=speakerguardd-v2-graph.service", text)
-        self.assertIn(f'''ExecStartPre=/bin/sh -c 'test ! -x "$1" || exec "$1" graph-user' _ {stub}''', text)
+        self.assertIn(f'''ExecStartPre=/bin/sh -c 'test ! -x "$1" || exec "$1" graph-user --switch-test-wait 0' _ {stub}''', text)
 
         # While installed, a failing graph-user blocks PipeWire (ExecStartPre exits 1).
         import subprocess
-        cmd = ["/bin/sh", "-c", 'test ! -x "$1" || exec "$1" graph-user', "_", stub]
+        cmd = ["/bin/sh", "-c", 'test ! -x "$1" || exec "$1" graph-user --switch-test-wait 0', "_", stub]
         self.assertEqual(subprocess.run(cmd).returncode, 1)
+
+        # With a deferred self-check marker still present after the ordered graph
+        # unit already spent its wait, the pre-start check returns 0 immediately
+        # without re-waiting or hitting PipeWire's 90s start timeout.
+        os.makedirs(self.p.graph, exist_ok=True)
+        with open(self.p.deferred, "w") as f:
+            f.write("version=1\n")
+        t0 = time.monotonic()
+        real_prov = os.path.join(HERE, "speakerguardd-provision")
+        xdg = os.path.join(self.p.root, "xdg")
+        env = dict(os.environ, SGV2_PROVISION_ROOT=self.p.root, XDG_CONFIG_HOME=xdg)
+        r_def = subprocess.run(
+            ["/bin/sh", "-c", 'test ! -x "$1" || exec "$1" graph-user --switch-test-wait 0', "_", real_prov],
+            env=env, capture_output=True, text=True, timeout=10,
+        )
+        elapsed = time.monotonic() - t0
+        self.assertEqual(r_def.returncode, 0, r_def.stderr)
+        self.assertLess(elapsed, 5.0)
+        os.unlink(self.p.deferred)
 
         # If the package is erased without running any uninstall hook (both
         # unit and provision executable vanish while the runtime drop-in stays),
@@ -3193,7 +3212,8 @@ class Units(unittest.TestCase):
                 if l.startswith(("ExecStart=", "ExecStartPost=", "ExecStop=", "ExecStopPost=", "ExecCondition=")):
                     self.assertTrue(l.split("=", 1)[1].startswith("/usr/libexec/speakerguardd/"), l)
         self.assertIn("Before=pipewire.service wireplumber.service", self.unit("speakerguardd-graph.service"))
-        self.assertIn("RequiredBy=pipewire.service", self.unit("speakerguardd-graph.service"))
+        self.assertIn("WantedBy=pipewire.service", self.unit("speakerguardd-graph.service"))
+        self.assertNotIn("RequiredBy=pipewire.service", self.unit("speakerguardd-graph.service"))
         # No unit or drop-in of this tree starts, enables or gates an older
         # speaker daemon: there is no fallback to speakersafetyd or 0.1.
         units = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "systemd")

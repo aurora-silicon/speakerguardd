@@ -160,8 +160,8 @@ class Paths:
         # The seat user's audio session units stopped for an interface switch
         # (session-stop), for session-start
         self.session_stopped = os.path.join(self.graph, "session.stopped")
-        # Runtime systemd --user drop-in so upgraded installs that still hold
-        # pipewire.service.wants/ enforce Requires=speakerguardd-graph.service
+        # Runtime systemd --user drop-in so PipeWire fails closed when
+        # graph-user cannot verify raw-PCM protection without using Requires=.
         self.pipewire_graph_dropin = r("/run/systemd/user/pipewire.service.d/10-speakerguardd-graph.conf")
         self.pipewire_graph_reloaded = os.path.join(self.graph, "pipewire-dropin.reloaded")
         # The built-in microphone (mic_step): its blob, binding and record
@@ -243,10 +243,13 @@ def ensure_pipewire_graph_requirement(p, preferred=None, user=None, reload_live=
         "# Written by speakerguardd-provision so PipeWire fails closed if\n"
         "# graph-user cannot verify raw-PCM protection (even with a legacy\n"
         "# .wants/ symlink), while staying harmless if the package is removed.\n"
+        "# The ordered graph unit already waited for any pending switch test,\n"
+        "# so the pre-start check uses --switch-test-wait 0 to preserve the\n"
+        "# bounded fallback without hitting PipeWire's start timeout.\n"
         "[Unit]\n"
         f"After={unit}\n"
         "[Service]\n"
-        f'''ExecStartPre=/bin/sh -c 'test ! -x "$1" || exec "$1" graph-user' _ {prov_bin}
+        f'''ExecStartPre=/bin/sh -c 'test ! -x "$1" || exec "$1" graph-user --switch-test-wait 0' _ {prov_bin}
 '''
     )
     prev = None
@@ -1523,6 +1526,9 @@ def wait_switch_test(p, limit):
     device, the pro-audio profile). During the test's streams that latched a
     TDM clock fault on an amp, and it would take the PCMs the test needs."""
     if not os.path.exists(p.deferred):
+        return
+    if limit <= 0:
+        log("the switch test is still pending: starting without the speaker graph")
         return
     log("the speaker self-check's switch test is running: PipeWire and WirePlumber start when it is done")
     t0 = time.monotonic()
