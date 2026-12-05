@@ -1257,9 +1257,10 @@ def session_start(p, graph_unit, wait=START_WAIT_S):
     if not units:
         return []
     r = user_systemctl(user, "start", graph_unit, timeout=200)
-    if r.returncode != 0:
-        log(f"{user}: systemctl --user start {graph_unit} failed: {(r.stderr or '').strip()[-200:]}")
     order = [u for u in SESSION_SOCKETS[::-1] + SESSION_SERVICES[::-1] if u in units]
+    if r.returncode != 0:
+        log(f"{user}: systemctl --user start {graph_unit} failed; refusing to start audio session: {(r.stderr or '').strip()[-200:]}")
+        return [graph_unit] + order
     r = user_systemctl(user, "start", "--no-block", *order, timeout=20)
     if r.returncode != 0:
         log(f"{user}: systemctl --user start failed: {(r.stderr or '').strip()[-200:]}")

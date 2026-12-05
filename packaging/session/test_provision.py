@@ -1374,6 +1374,26 @@ class SessionStopStart(unittest.TestCase):
         self.assertFalse(os.path.exists(self.p.session_stopped))
         self.assertEqual(m.verbs(), [])
 
+    def test_failed_graph_unit_blocks_session_start(self):
+        m = FakeUserManager(active=self.ALL)
+        real = m.__call__
+
+        def mgr(user, *a, timeout=60):
+            if a[:2] == ("start", "speakerguardd-graph.service"):
+                m.calls.append((m.now, a))
+                return types.SimpleNamespace(returncode=1, stdout="", stderr="stale speaker graph link could not be removed")
+            return real(user, *a, timeout=timeout)
+        mgr.monotonic, mgr.sleep = m.monotonic, m.sleep
+        with self.manager(mgr):
+            prov.session_stop(self.p, "u")
+            down = prov.session_start(self.p, "speakerguardd-graph.service")
+        self.assertIn("speakerguardd-graph.service", down)
+        self.assertIn("pipewire.service", down)
+        self.assertIn("wireplumber.service", down)
+        starts = [c[1] for c in m.calls if c[1][0] == "start"]
+        self.assertEqual(starts, [("start", "speakerguardd-graph.service")])
+        self.assertTrue(all(m.state[u] == "inactive" for u in self.ALL))
+
     def test_start_without_a_record_does_nothing(self):
         m = FakeUserManager(active=())
         with self.manager(m):
@@ -3062,6 +3082,7 @@ class Units(unittest.TestCase):
                 if l.startswith(("ExecStart=", "ExecStartPost=", "ExecStop=", "ExecStopPost=", "ExecCondition=")):
                     self.assertTrue(l.split("=", 1)[1].startswith("/usr/libexec/speakerguardd/"), l)
         self.assertIn("Before=pipewire.service wireplumber.service", self.unit("speakerguardd-graph.service"))
+        self.assertIn("RequiredBy=pipewire.service", self.unit("speakerguardd-graph.service"))
         # No unit or drop-in of this tree starts, enables or gates an older
         # speaker daemon: there is no fallback to speakersafetyd or 0.1.
         units = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "systemd")
