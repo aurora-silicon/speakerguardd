@@ -1,6 +1,6 @@
 policy_module(speakerguardd, 0.1.0)
 
-# TODO(lane D): complete and test in enforcing mode on every machine; the
+# TODO(lane D, #211): complete and test in enforcing mode on every machine; the
 # gate is zero AVCs (ausearch -m AVC,USER_AVC -ts boot) after the full
 # qualification suite, including fault injection.
 
@@ -16,6 +16,8 @@ manage_dirs_pattern(speakerguardd_t, speakerguardd_runtime_t, speakerguardd_runt
 manage_files_pattern(speakerguardd_t, speakerguardd_runtime_t, speakerguardd_runtime_t)
 # The engine page is shared memory.
 allow speakerguardd_t speakerguardd_runtime_t:file map;
+# The idle loop watches the helper directory and its runtime parents via inotify.
+allow speakerguardd_t speakerguardd_runtime_t:dir watch;
 files_pid_filetrans(speakerguardd_t, speakerguardd_runtime_t, { dir file })
 
 # The tuning bundle in the vendor firmware tree, and the ESP fallback.

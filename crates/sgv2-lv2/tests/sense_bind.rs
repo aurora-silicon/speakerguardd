@@ -18,6 +18,8 @@ use sgv2_core::{
 use sgv2_lv2::page::{EnginePage, SENSE_BIND_STALE_NS, SENSE_BOUND, SENSE_NO_COMPANION, SENSE_UNBOUND};
 use sgv2_lv2::{load_unit, lv2_descriptor, AnyUnit, Role, VARIANTS};
 
+mod common;
+
 /// The synthetic preset and companion of sgv2-core's LSID tests: six
 /// channels, the twelve-lane source "synthetic-sense", release-gated.
 fn preset() -> Preset {
@@ -186,6 +188,8 @@ fn only_an_lsid_companion_binds_and_its_gates_still_mute() {
 /// the word is withdrawn or names another blob. The output stays muted.
 #[test]
 fn run_follows_the_supervisor_word_through_the_c_abi() {
+    let lock = common::lock();
+    let _env = common::TestEnv::new(&lock);
     let dir = std::env::temp_dir().join(format!("sgv2-sense-bind-{}-abi", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let blob_path = dir.join("params.bin");
@@ -196,10 +200,10 @@ fn run_follows_the_supervisor_word_through_the_c_abi() {
     std::env::set_var("SGV2_ENGINE_PAGE", &page_path);
     let index = VARIANTS.iter().position(|v| v.1 == 6 && v.2 == 12 && v.3 == Role::Protect).unwrap();
     let d = lv2_descriptor(index as u32);
-    const N: usize = 512;
-    let sense = resistive_sense(N);
-    let mut input = [[0.25f32; N]; 6];
-    let mut output = [[9.0f32; N]; 6];
+    const FIRST: usize = 2730;
+    let sense = resistive_sense(FIRST);
+    let mut input = [[0.25f32; FIRST]; 6];
+    let mut output = [[9.0f32; FIRST]; 6];
     let mut controls = [0.0f32; 3];
     let h = page.header();
     unsafe {
@@ -218,11 +222,16 @@ fn run_follows_the_supervisor_word_through_the_c_abi() {
         ((*d).activate.unwrap())(inst);
         let crc = h.params_crc.load(Ordering::Relaxed);
         assert_ne!(crc, 0);
+        // Count the first callback's actual frames, not the scratch capacity.
+        ((*d).run)(inst, FIRST as u32);
+        assert_eq!(h.frames.load(Ordering::Acquire), FIRST as u64);
+        assert_eq!(h.sense_bound.load(Ordering::Acquire), SENSE_UNBOUND);
         let run = || {
-            ((*d).run)(inst, N as u32);
+            ((*d).run)(inst, 512);
             h.sense_bound.load(Ordering::Acquire)
         };
         assert_eq!(run(), SENSE_UNBOUND, "no word, no binding");
+        assert_eq!(h.frames.load(Ordering::Acquire), (FIRST + 512) as u64);
         page.set_sense_bind(Some(crc ^ 1));
         assert_eq!(run(), SENSE_UNBOUND, "a word for another blob");
         page.set_sense_bind(Some(crc));

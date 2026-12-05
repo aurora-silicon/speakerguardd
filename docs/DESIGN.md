@@ -101,7 +101,7 @@ SpTS is one unit's factory calibration. A bundle copied from another Mac of the 
 
 Open loop is the most protective case, not a guess: the closed loop can only raise the limit (`clamp(T_OL - T_CL, 0, cap)`), so without trusted calibration each channel holds its base limit, as M2 and M1 Pro already do. A unit without SpTS (lsm2, atsp, desktops) has nothing per unit, and a bundle without identity compiles for it as before. Provisioning binds the blob to the unit too (`provision.bind` key `unit`, the same hash), so a disk moved to another Mac recompiles and is refused there.
 
-To re-collect, run the installer's firmware step on this Mac's macOS, or `tools/speaker-tuning/collect-macos.sh` there and `install-linux.sh` on Linux (aurora-installer), then restart `speakerguardd-provision.service`. The manifest is integrity metadata, not a signature: the binding stops the wrong Mac's bundle, not a forged one.
+To re-collect, run `aurora-speaker-upgrade` (or the installer's firmware step). Both take the per-model tuning only from the pinned macOS restore image (27.2) and only per-unit values (calibration, speaker ID, identity) from the Mac. Then restart `speakerguardd-provision.service`. The manifest is integrity metadata, not a signature: the binding stops the wrong Mac's bundle, not a forged one.
 
 ## Rollout
 
@@ -128,4 +128,6 @@ git commit --amend --no-edit                                                    
 git push origin main                                                               # fast-forward: main's old history stays reachable
 ```
 
-The result is one merge commit whose first parent is the old `main` and second parent is `v2`, and whose tree is exactly `v2`'s. That commit lands as a pull request from a `v2-switch-main` branch, so it is reviewed like any other change, and the `main` push is a fast-forward. Afterwards `v2` is retired, and work continues on `main`.
+The result is one merge commit whose first parent is the old `main` and second parent is `v2`, and whose tree is exactly `v2`'s. That commit lands as a pull request from a `v2-switch-main` branch, so it is reviewed like any other change, and the `main` push is a fast-forward. Afterwards work continues on `main`, and `v2` is kept as an alias that follows `main` for those who track it.
+
+The switch has been made. The last 0.1.x commit on the old `main` is tagged `v0.1-final`, and `legacy/v0.1` carries that line on for security and safety fixes only.

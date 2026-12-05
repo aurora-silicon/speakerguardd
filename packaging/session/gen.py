@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Generate the per-machine PipeWire and WirePlumber files of the v2 speaker graph.
+"""Generate the per-machine PipeWire and WirePlumber files of the v2 speaker graph
+(and, further down, of the built-in microphone graph).
 
     python3 -I packaging/session/gen.py            # rewrite the files
     python3 -I packaging/session/gen.py --check    # fail if any file is stale
@@ -39,6 +40,7 @@ The graph, per machine:
 import json
 import math
 import os
+import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -48,6 +50,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 PKG = os.path.dirname(HERE)
 QUANTUM = 512
 PROTECT_INPUT = "alsa_output.platform-sound.RawSpeakers"
+SPEAKER_LOOP_NAME = "sgv2-speakers"
+SPEAKER_LOOP_CLASS = "sgv2.speakers"
 
 
 # Where gate.json is: beside this file in the source tree, else where every
@@ -83,6 +87,44 @@ def qualification_policy(board, units, gate=None):
         raise wiring.Refused(f"protection types not at parity: {', '.join(u for u in units if u not in parity)}")
 
 
+def playback_rows(aid, gate=None):
+    """The recorded protected playback rows for speaker `aid` ("AID<n>"),
+    or [] unless those with evidence together cover gate.json's
+    playback_covers. A malformed record proves nothing."""
+    gate = load_gate() if gate is None else gate
+    covers = gate.get("playback_covers")
+    record = gate.get("playback_rows")
+    if not isinstance(covers, list) or not covers or not all(isinstance(c, str) for c in covers) \
+            or not isinstance(record, dict):
+        return []
+    rows = record.get(aid) if isinstance(aid, str) else None
+    rows = [r for r in rows if isinstance(r, dict) and isinstance(r.get("evidence"), str) and r["evidence"].strip()
+            and isinstance(r.get("covers"), list) and all(isinstance(c, str) for c in r["covers"])] \
+        if isinstance(rows, list) else []
+    return rows if {c for r in rows for c in r["covers"]} >= set(covers) else []
+
+
+def held_for_playback_rows(units, gate=None):
+    """The graph's protection types the build releases only on a speaker
+    with protected playback rows on record (units_need_playback_rows)."""
+    gate = load_gate() if gate is None else gate
+    need = gate.get("units_need_playback_rows", [])
+    if not isinstance(need, list) or any(u not in wiring.PROTECTION_UNITS for u in need):
+        raise wiring.Refused("malformed playback row policy")
+    return [u for u in units if u in need]
+
+
+def playback_policy(aid, units, gate=None):
+    """A protection type the build releases without playback evidence yet
+    (units_need_playback_rows, e.g. LSID's static release) runs only on a
+    speaker whose protected playback rows are on record."""
+    gate = load_gate() if gate is None else gate
+    held = held_for_playback_rows(units, gate)
+    if held and not playback_rows(aid, gate):
+        raise wiring.Refused(f"{', '.join(held)} on {aid}: no protected playback row (loud step, thermal ramp) "
+                             "is on record for this speaker yet, so it stays muted")
+
+
 def voicing_enabled(board, gate=None):
     """Per-board deployment gate. Missing keys/boards keep the interim graph.
     Values must be literal JSON booleans; strings never enable a board.
@@ -110,31 +152,85 @@ def runtime_voicing_enabled(board):
     return True
 
 
-def voicing_bound(board, gate=None):
-    """Interim never-louder bound for a board's generated voicing: one gain
+SPEAKER_KEY = re.compile(r"AID[0-9]+")
+
+
+def speaker_table(name, gate):
+    """A gate.json table keyed by the speaker identity a tuning bundle names
+    (its AID). The values belong to the speaker, not the board, so a Mac
+    with the same speakers gets the same entry and no entry names a board.
+    A key that is not a speaker identity refuses the table: an entry left
+    under a board name would otherwise be skipped without a word.
+    """
+    t = gate.get(name, {})
+    if not isinstance(t, dict) or not all(isinstance(k, str) and SPEAKER_KEY.fullmatch(k) for k in t):
+        raise ValueError(f"{name}: keys must be speaker identities (AID<n>), got {sorted(t) if isinstance(t, dict) else type(t).__name__}")
+    return t
+
+
+def speaker_identity(c):
+    """The speaker identity (AID<n>) of the bundle a description was made
+    from. Only that form can match a speaker table's key, so anything else
+    (missing, "-", "13", "aid13", a placeholder) refuses the voicing rather
+    than reading no entry and silently dropping a speaker's bound."""
+    aid = c.get("aid")
+    if not isinstance(aid, str) or not SPEAKER_KEY.fullmatch(aid):
+        raise ValueError(f"{c.get('board', c.get('key'))}: the description names no speaker identity "
+                         f"(aid {aid!r}, want AID<n>)")
+    return aid
+
+
+def voicing_bound(aid, gate=None):
+    """Interim never-louder bound for a speaker's generated voicing: one gain
     in dB (<= 0) per unit lane, applied after the voicing plugin, from
-    gate.json voicing_pre_bound_db. It exists only while a voicing law is
-    still open (it keeps every lane at or below macOS on the full-chain
-    safety scan) and goes when the law is exact. Anything malformed, any
-    positive value or a wrong lane count refuses the board's voicing.
+    gate.json voicing_pre_bound_db, keyed by the bundle's speaker identity.
+    It exists only while a voicing law is still open (it keeps every lane at
+    or below macOS on the full-chain safety scan) and goes when the law is
+    exact. Anything malformed, any positive value or a wrong lane count
+    refuses the voicing.
     """
     if gate is None:
         gate = load_gate()
-    b = gate.get("voicing_pre_bound_db", {}).get(board)
+    b = speaker_table("voicing_pre_bound_db", gate).get(aid)
     if b is None:
         return None
     if not isinstance(b, list) or not all(isinstance(x, (int, float)) and not isinstance(x, bool) and -12.0 <= x <= 0.0 for x in b):
-        raise ValueError(f"voicing_pre_bound_db for {board}: want a list of dB values in [-12, 0]")
+        raise ValueError(f"voicing_pre_bound_db for {aid}: want a list of dB values in [-12, 0]")
     return [float(x) for x in b]
+
+
+def operating_volume_cap_db(board, gate=None):
+    """gate.json's cap on `board`'s operating volume, in dB on the volume
+    control's own TLV, or None (no entry: no cap below 0 dB). The operating
+    volume itself is the machine's: the ceiling the card reports under the
+    grant (every amp volume's TLV maximum: 0 dB, or on a machine whose
+    speaker only a lease may lift, macaudio's spk_fixed_ceiling, its
+    ceiling). The cap can only lower it: the supervisor grants only at the
+    card's ceiling, and only while that is at or below the cap; a card that
+    reports no ceiling is never granted, cap or not. The self-check records
+    the cap. Anything malformed, above 0 dB or below -40 dB refuses the
+    board.
+    """
+    if gate is None:
+        gate = load_gate()
+    table = gate.get("operating_volume_cap_db", {})
+    if not isinstance(table, dict):
+        raise wiring.Refused("malformed operating_volume_cap_db")
+    v = table.get(board)
+    if v is None:
+        return None
+    if not isinstance(v, (int, float)) or isinstance(v, bool) or not -40.0 <= v <= 0.0:
+        raise wiring.Refused(f"operating_volume_cap_db for {board}: want a volume in dB from -40 to 0")
+    return float(v)
 
 
 LOWPASS_ORDERS = (2, 4, 6, 8, 10, 12)
 
 
-def voicing_lowpass(board, gate=None):
-    """INTERIM never-louder band limit for a board's generated voicing, from
-    gate.json voicing_pre_lowpass: {"hz": corner, "order": even Butterworth
-    order}. It is not a macOS law. It exists only because one voicing law is
+def voicing_lowpass(aid, gate=None):
+    """INTERIM never-louder band limit for a speaker's generated voicing,
+    from gate.json voicing_pre_lowpass, keyed by the bundle's speaker
+    identity: {"hz": corner, "order": even Butterworth order}. It is not a macOS law. It exists only because one voicing law is
     still open and makes a board louder than macOS in a band no lane trim
     can hold: on the j700 (AID44) v2's ControlFreak lacks the AU's
     reconstruction low-pass, so above ~17 kHz the box is up to +23 dB
@@ -146,11 +242,11 @@ def voicing_lowpass(board, gate=None):
     bq_lowpass (RBJ) at the corner with the Butterworth Q of its pole pair,
     so the cascade is the bilinear Butterworth response, monotonic and
     never above 0 dB. It goes when the ControlFreak law is exact. Anything
-    malformed refuses the board's voicing.
+    malformed refuses the voicing.
     """
     if gate is None:
         gate = load_gate()
-    lp = gate.get("voicing_pre_lowpass", {}).get(board)
+    lp = speaker_table("voicing_pre_lowpass", gate).get(aid)
     if lp is None:
         return None
     hz = lp.get("hz") if isinstance(lp, dict) else None
@@ -165,7 +261,7 @@ def voicing_lowpass(board, gate=None):
         or isinstance(order, bool)
         or order not in LOWPASS_ORDERS
     ):
-        raise ValueError(f"voicing_pre_lowpass for {board}: want {{\"hz\": 1000..23000, \"order\": one of {LOWPASS_ORDERS}}}")
+        raise ValueError(f"voicing_pre_lowpass for {aid}: want {{\"hz\": 1000..23000, \"order\": one of {LOWPASS_ORDERS}}}")
     return float(hz), order
 
 
@@ -181,9 +277,10 @@ def voicing_conf(m, c, w):
     """
     amps = c["amps"]
     unit = w[0]
-    bound = voicing_bound(c.get("board", m))
+    aid = speaker_identity(c)
+    bound = voicing_bound(aid)
     if bound is not None and len(bound) != amps:
-        raise ValueError(f"voicing_pre_bound_db for {c.get('board', m)}: {len(bound)} lanes, the board has {amps}")
+        raise ValueError(f"voicing_pre_bound_db for {aid}: {len(bound)} lanes, this Mac has {amps}")
     trims = {k: bound[k] for k in range(amps) if bound and bound[k] < 0.0}
     outputs = " ".join(f'"b{unit[p]}:Out"' if unit[p] in trims else f'"voicing:out_{unit[p]}"' for p in range(amps))
     extra_nodes = "".join(
@@ -193,11 +290,11 @@ def voicing_conf(m, c, w):
     links = "".join(f' {{ output = "voicing:out_{k}" input = "b{k}:In" }}' for k in sorted(trims))
     inputs = '"voicing:in_0" "voicing:in_1"'
     pre_nodes = ""
-    lp = voicing_lowpass(c.get("board", m))
+    lp = voicing_lowpass(aid)
     if lp is not None:
         hz, order = lp
         if hz >= c["rate"] / 2:
-            raise ValueError(f"voicing_pre_lowpass for {c.get('board', m)}: {hz} Hz is not below Nyquist at {c['rate']} Hz")
+            raise ValueError(f"voicing_pre_lowpass for {aid}: {hz} Hz is not below Nyquist at {c['rate']} Hz")
         qs = butterworth_q(order)
         for ch in (0, 1):
             pre_nodes += "".join(
@@ -213,8 +310,8 @@ def voicing_conf(m, c, w):
     {{ name = libpipewire-module-filter-chain
        flags = [ nofail ]
        args = {{
-           node.description = "{c['name']} speakers"
-           media.name = "{c['name']} speakers"
+           node.description = "{speakers_name(c)}"
+           media.name = "{speakers_name(c)}"
            filter.graph = {{
                nodes = [{pre_nodes} {{ type = lv2 name = voicing plugin = "https://aurora-silicon.org/lv2/sgv2#voicing-{amps}ch" }}{extra_nodes} ]{links_line}
                inputs = [ {inputs} ]
@@ -223,8 +320,9 @@ def voicing_conf(m, c, w):
            }}
            capture.props = {{
                node.name = "sgv2.voicing.{m}"
-               node.description = "{c['name']} speakers"
+               node.description = "{speakers_name(c)}"
                media.class = "Audio/Sink"
+               device.icon-name = "audio-speakers"
                audio.rate = {c['rate']}
                # Held at the PCM rate like the amps' sink: while the amps
                # wait for a grant this sink runs on another driver, which
@@ -234,6 +332,8 @@ def voicing_conf(m, c, w):
                audio.channels = 2
                audio.position = [ FL FR ]
                priority.session = 1000
+               node.loop.name = "{SPEAKER_LOOP_NAME}"
+               node.loop.class = "{SPEAKER_LOOP_CLASS}"
                sgv2.stage = "voicing-pre"
                sgv2.machine = "{m}"
            }}
@@ -243,6 +343,8 @@ def voicing_conf(m, c, w):
                audio.rate = {c['rate']}
                audio.channels = {amps}
                audio.position = {aux(amps)}
+               node.loop.name = "{SPEAKER_LOOP_NAME}"
+               node.loop.class = "{SPEAKER_LOOP_CLASS}"
                node.passive = true
                stream.dont-remix = true
                channelmix.disable = true
@@ -296,7 +398,9 @@ def machine(m):
         raise SystemExit(f"{m}: {e}")
     if c["key"] != m:
         raise SystemExit(f"fixtures/{m}.json: its device tree names machine {c['key']}")
-    return c, (w["unit_channels"], w["sense_ports"], w["hash"])
+    # the speaker tables (voicing_pre_bound_db, voicing_pre_lowpass) are
+    # keyed by the bundle's speaker identity, as on a running Mac
+    return dict(c, aid=w["aid"]), (w["unit_channels"], w["sense_ports"], w["hash"])
 
 
 def pipewire_conf(m, c, w, source=None, voicing_pre=None):
@@ -330,6 +434,7 @@ def pipewire_conf(m, c, w, source=None, voicing_pre=None):
     if sense:
         sense_obj = f"""
     {{   factory = adapter
+        flags = [ nofail ]
         args = {{
             factory.name           = api.alsa.pcm.source
             node.name              = "{n['sense']}"
@@ -344,6 +449,8 @@ def pipewire_conf(m, c, w, source=None, voicing_pre=None):
             api.alsa.period-size   = {QUANTUM}
             api.alsa.headroom      = {c['sense_headroom']}{sense_batch}
             node.group             = "{n['group']}"
+            node.loop.name         = "{SPEAKER_LOOP_NAME}"
+            node.loop.class        = "{SPEAKER_LOOP_CLASS}"
             node.passive           = true
             priority.driver        = 0
             priority.session       = 0
@@ -361,8 +468,29 @@ def pipewire_conf(m, c, w, source=None, voicing_pre=None):
     text = f"""# Generated by packaging/session/gen.py from {source or f'fixtures/{m}.json'}; do not edit.
 # speakerguardd v2: the protect stage, the speaker amps and the sense of the {c['name']}.
 
+context.properties = {{
+    # Dedicated RT data loop for the speaker protection graph: keeps the
+    # 512-frame speaker period deadline isolated from heavier graphs on
+    # data-loop.0 (such as the built-in microphone filter-chain in
+    # full-duplex calls). Non-speaker nodes default to class data.rt and
+    # stay on data-loop.0; only nodes naming {SPEAKER_LOOP_CLASS} use this loop.
+    context.data-loops = [
+        {{
+            loop.rt-prio = -1
+            loop.class   = data.rt
+            thread.name  = data-loop.0
+        }}
+        {{
+            loop.rt-prio = -1
+            loop.class   = {SPEAKER_LOOP_CLASS}
+            thread.name  = {SPEAKER_LOOP_NAME}
+        }}
+    ]
+}}
+
 context.objects = [
     {{   factory = adapter
+        flags = [ nofail ]
         args = {{
             factory.name           = api.alsa.pcm.sink
             node.name              = "{n['speaker']}"
@@ -380,6 +508,8 @@ context.objects = [
             api.alsa.period-size   = {QUANTUM}
             api.alsa.headroom      = {c['speaker_headroom']}{speaker_irq}
             node.group             = "{n['group']}"
+            node.loop.name         = "{SPEAKER_LOOP_NAME}"
+            node.loop.class        = "{SPEAKER_LOOP_CLASS}"
             node.force-quantum     = {QUANTUM}
             node.lock-quantum      = true
             # The PCM runs at audio.rate only and resampling is off. A
@@ -400,6 +530,7 @@ context.objects = [
         }}
     }}{sense_obj}
     {{   factory = adapter
+        flags = [ nofail ]
         args = {{
             factory.name           = support.null-audio-sink
             node.name              = "{n['hold']}"
@@ -415,6 +546,8 @@ context.objects = [
             node.force-rate        = {c['rate']}
             audio.channels         = {amps}
             audio.position         = {aux(amps)}
+            node.loop.name         = "{SPEAKER_LOOP_NAME}"
+            node.loop.class        = "{SPEAKER_LOOP_CLASS}"
             node.driver            = false
             priority.driver        = 0
             priority.session       = 0
@@ -454,6 +587,8 @@ context.modules = [
                 audio.position     = {aux(amps + sense)}
                 priority.session   = 0
                 priority.driver    = 0
+                node.loop.name     = "{SPEAKER_LOOP_NAME}"
+                node.loop.class    = "{SPEAKER_LOOP_CLASS}"
                 node.lock-quantum  = true
                 node.pause-on-idle = false
                 # Runs while anything feeds it or its output is linked (the
@@ -478,6 +613,8 @@ context.modules = [
                 audio.rate         = {c['rate']}
                 audio.channels     = {amps}
                 audio.position     = {aux(amps)}
+                node.loop.name     = "{SPEAKER_LOOP_NAME}"
+                node.loop.class    = "{SPEAKER_LOOP_CLASS}"
                 node.autoconnect   = false
                 node.dont-reconnect = true
                 # Not passive: a link from here (to the amps, or to the hold)
@@ -605,11 +742,261 @@ node.software-dsp.rules = [
     return text
 
 
+# ---------------------------------------------------------------- microphones
+#
+# The built-in microphone graph, per machine with a microphone array
+# (wiring.read_mic_dt; recorded in the fixture's "mic"):
+#
+#     microphone array (ALSA, raw channels) ──► sgv2_mic ──► "<Mac> Microphone"
+#
+# - The array's capture PCM is an ALSA node of sgv2's own, opened as
+#   hw:CARD=<card>,DEV=<n>. It is Audio/Source/Internal: the filter captures
+#   it by name, desktops and applications list only the processed source,
+#   named as macOS names it ("MacBook Air Microphone", wiring.family_name).
+# - The processed source is a filter-chain around the sgv2_mic plugin, which
+#   runs the blob provisioning compiled from this Mac's own tuning
+#   (/run/speakerguardd/mic.bin). It has the priority asahi-audio gives its
+#   microphone filter, so the headset rules that sit above that still do.
+# - WirePlumber's own node for the array's PCM is disabled. asahi-audio's
+#   microphone filter (its node.software-dsp rule for hw:<card>,<n>) is
+#   attached to that node, so with these files there is exactly one
+#   processed source, and without them asahi-audio's is unchanged.
+# These files are never installed statically: speakerguardd-provision
+# writes them into /run only after the blob compiled and the packaged plugin
+# ran it, and removes them otherwise; a session links the pair or neither.
+MIC_PIPEWIRE = "sgv2-mic-{}.conf"
+MIC_WIREPLUMBER = "61-sgv2-mic-{}.conf"
+MIC_PRIORITY = 2005
+MIC_RAW_PRIORITY = 100
+MIC_PARAMS = "/run/speakerguardd/mic.bin"
+
+SPATIAL_PIPEWIRE = "sgv2-spatial-{}.conf"
+SPATIAL_PRIORITY = 900
+SPATIAL_PARAMS = "/run/speakerguardd/spatial.bin"
+SPATIAL_POSITIONS = "[ FL FR FC LFE RL RR SL SR TFL TFR TRL TRR ]"
+
+
+def spatial_pipewire_conf(m, name, rate=48000, source=None, family=None):
+    """PipeWire 7.1.4 spatial sink feeding `sgv2.voicing.<m>`.
+
+    Written into /run/speakerguardd-graph/spatial/pipewire only when
+    provisioning compiles a valid bound spatial blob for this Mac. Sits
+    strictly upstream of the voicing and protect stages, on the dedicated
+    speaker RT data loop, at priority 900 (below the default stereo voicing
+    sink at 1000) so ordinary stereo defaults stay unchanged.
+    """
+    inputs = " ".join(f'"spatial:in_{i}"' for i in range(12))
+    spk = speakers_name({"family": family or wiring.family_name(None, name), "name": name})
+    desc = f"{spk} (Spatial Audio)"
+    return f"""# Generated by packaging/session/gen.py from {source or f'fixtures/{m}.json'}; do not edit.
+# speakerguardd v2: 7.1.4 spatial audio sink for the {spk}.
+
+context.modules = [
+    {{   name = libpipewire-module-filter-chain
+        flags = [ nofail ]
+        args = {{
+            node.description = "{desc}"
+            media.name       = "{desc}"
+            filter.graph = {{
+                nodes = [
+                    {{ type = lv2 name = spatial plugin = "https://aurora-silicon.org/lv2/sgv2#spatial-12ch" }}
+                ]
+                inputs  = [ {inputs} ]
+                outputs = [ "spatial:out_0" "spatial:out_1" ]
+            }}
+            capture.props = {{
+                node.name          = "sgv2.spatial.{m}"
+                node.description   = "{desc}"
+                media.class        = "Audio/Sink"
+                device.icon-name   = "audio-speakers"
+                audio.rate         = {rate}
+                node.force-rate    = {rate}
+                audio.channels     = 12
+                audio.position     = {SPATIAL_POSITIONS}
+                priority.session   = {SPATIAL_PRIORITY}
+                node.loop.name     = "{SPEAKER_LOOP_NAME}"
+                node.loop.class    = "{SPEAKER_LOOP_CLASS}"
+                sgv2.stage         = "spatial"
+                sgv2.machine       = "{m}"
+            }}
+            playback.props = {{
+                node.name          = "sgv2.spatial.{m}.out"
+                target.object      = "sgv2.voicing.{m}"
+                audio.rate         = {rate}
+                audio.channels     = 2
+                audio.position     = [ FL FR ]
+                node.loop.name     = "{SPEAKER_LOOP_NAME}"
+                node.loop.class    = "{SPEAKER_LOOP_CLASS}"
+                node.passive       = true
+                stream.dont-remix  = true
+                channelmix.disable = true
+                resample.disable   = true
+            }}
+        }}
+    }}
+]
+"""
+
+
+def speakers_name(c):
+    """The voicing sink's name, the only speaker node desktops list: what
+    macOS calls the Mac's speakers ("MacBook Air Speakers"), from the
+    device tree (wiring.family_name)."""
+    family = c.get("family") or wiring.family_name(None, c.get("name"))
+    return f"{family} Speakers" if family else f"{c['name']} speakers"
+
+
+def mic_name(d):
+    """The processed microphone's name, as macOS calls the Mac's built-in
+    microphone ("MacBook Air Microphone")."""
+    family = d.get("family") or wiring.family_name(d.get("machine_model"), d.get("kind"))
+    return f"{family} Microphone" if family else "Built-in Microphone"
+
+
+def mic_names(k):
+    return {"raw": f"sgv2.mic.raw.{k}", "capture": f"sgv2.mic.{k}.in", "source": f"sgv2.mic.{k}"}
+
+
+def mic_machine(m):
+    """The description (wiring.describe_mic) of fixture `m`'s microphone
+    array, or None when the machine has none."""
+    fx = fixture(m)
+    if fx is None:
+        raise SystemExit(f"{m}: no fixture")
+    if not fx.get("mic"):
+        return None
+    mic = dict(fx["mic"])
+    # Fixtures predate the root model: name the Mac from its speaker card.
+    mic.setdefault("kind", wiring.family_name(fx["hw"].get("machine_model"), fx["hw"].get("model")))
+    try:
+        d = wiring.describe_mic(mic)
+    except wiring.Refused as e:
+        raise SystemExit(f"{m}: {e}")
+    if d["key"] != m:
+        raise SystemExit(f"fixtures/{m}.json: its microphone card is the {d['key']}'s")
+    return d
+
+
+def mic_pipewire_conf(d, source=None):
+    """The PipeWire file for microphone description `d` (wiring.describe_mic;
+    on a running Mac with the live card's PCM)."""
+    k, n, ch = d["key"], mic_names(d["key"]), d["channels"]
+    inputs = " ".join(f'"mic:in_{i}"' for i in range(ch))
+    return f"""# Generated by packaging/session/gen.py from {source or f'fixtures/{k}.json'}; do not edit.
+# speakerguardd v2: the built-in microphone of the {k.upper()}, processed with the Mac's own tuning.
+
+context.objects = [
+    {{   factory = adapter
+        flags = [ nofail ]
+        args = {{
+            factory.name           = api.alsa.pcm.source
+            node.name              = "{n['raw']}"
+            node.description       = "{mic_name(d)} raw array (internal)"
+            # Internal: the filter below captures it by name; desktops and
+            # apps list only the processed source.
+            media.class            = "Audio/Source/Internal"
+            # The same PCM as hw:{d['card']},{d['dev']}, under the name no
+            # asahi-audio rule matches (WirePlumber's own node for it is
+            # disabled while this file is linked).
+            api.alsa.path          = "hw:CARD={d['card']},DEV={d['dev']}"
+            audio.rate             = {d['rate']}
+            audio.channels         = {ch}
+            audio.position         = {aux(ch)}
+            # Internal: never listed or chosen as a user default.
+            priority.driver        = {MIC_RAW_PRIORITY}
+            priority.session       = {MIC_RAW_PRIORITY}
+            channelmix.disable     = true
+            monitor.channel-volumes = false
+            device.icon-name       = "audio-input-microphone"
+        }}
+    }}
+]
+
+context.modules = [
+    {{   name = libpipewire-module-filter-chain
+        flags = [ nofail ]
+        args = {{
+            node.description = "{mic_name(d)}"
+            media.name       = "{mic_name(d)}"
+            filter.graph = {{
+                nodes = [
+                    {{ type = lv2 name = mic plugin = "https://aurora-silicon.org/lv2/sgv2#mic-{ch}ch" }}
+                ]
+                inputs  = [ {inputs} ]
+                outputs = [ "mic:out" ]
+            }}
+            # The blob is for this rate only (the plugin is silent at any
+            # other): both streams stay at it, and their converters
+            # resample when the graph runs at another rate.
+            capture.props = {{
+                node.name          = "{n['capture']}"
+                node.description   = "{mic_name(d)} input (internal)"
+                audio.rate         = {d['rate']}
+                audio.channels     = {ch}
+                audio.position     = {aux(ch)}
+                target.object      = "{n['raw']}"
+                # Only ever the array: never moved to another source.
+                node.dont-fallback = true
+                node.passive       = true
+                stream.dont-remix  = true
+                sgv2.stage         = "mic"
+                sgv2.machine       = "{k}"
+            }}
+            playback.props = {{
+                node.name          = "{n['source']}"
+                node.description   = "{mic_name(d)}"
+                media.class        = "Audio/Source"
+                audio.rate         = {d['rate']}
+                audio.channels     = 1
+                audio.position     = [ MONO ]
+                priority.driver    = {MIC_PRIORITY}
+                priority.session   = {MIC_PRIORITY}
+                node.passive       = true
+                node.virtual       = false
+                device.icon-name   = "audio-input-microphone"
+                sgv2.stage         = "mic"
+                sgv2.machine       = "{k}"
+            }}
+        }}
+    }}
+]
+"""
+
+
+def mic_wireplumber_conf(d, source=None):
+    k = d["key"]
+    return f"""# Generated by packaging/session/gen.py from {source or f'fixtures/{k}.json'}; do not edit.
+# speakerguardd v2 on the {k.upper()}: the built-in microphone is sgv2's processed source.
+
+monitor.alsa.rules = [
+    # WirePlumber's own node for the microphone array's PCM (UCM and
+    # pro-audio profiles alike): never created, so asahi-audio's microphone
+    # filter, which is attached to it, is not created either. sgv2's own
+    # nodes (sgv2-mic-{k}.conf) are the array and the processed source.
+    {{
+        matches = [
+            {{ api.alsa.path = "hw:{d['card']},{d['dev']}" }}
+            {{ alsa.id = "{d['card']}", alsa.device = {d['dev']} }}
+        ]
+        actions = {{
+            update-props = {{
+                node.disabled = true
+            }}
+        }}
+    }}
+]
+"""
+
+
 def outputs():
     for m in machines():
         c, w = machine(m)
         yield os.path.join(PKG, "pipewire", f"sgv2-{m}.conf"), pipewire_conf(m, c, w)
         yield os.path.join(PKG, "wireplumber", f"60-sgv2-{m}.conf"), wireplumber_conf(m, c)
+        d = mic_machine(m)
+        if d is not None:
+            yield os.path.join(PKG, "pipewire", MIC_PIPEWIRE.format(m)), mic_pipewire_conf(d)
+            yield os.path.join(PKG, "wireplumber", MIC_WIREPLUMBER.format(m)), mic_wireplumber_conf(d)
 
 
 def main():

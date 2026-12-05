@@ -20,6 +20,13 @@
 //! method=derived
 //! ```
 //!
+//! A board with a gate.json cap on its operating volume
+//! (`operating_volume_cap_db`) adds it, in hundredths of a dB on the volume
+//! control's own TLV: `volume_cap_cdb=-1600`. The cap only lowers what the
+//! machine reports: the operating volume is the ceiling the card reports
+//! under the grant (the volume controls' TLV maximum), and a ceiling above
+//! the cap is not granted. Without the line there is no cap below 0 dB.
+//!
 //! The supervisor grants only with a passing record for exactly this board,
 //! this kernel release and this parameter blob, and then only while the
 //! session helper reports that the protect stage was built with the same
@@ -43,6 +50,9 @@ pub struct Bind {
     pub family: String,
     pub key: String,
     pub method: String,
+    /// gate.json's cap on the operating volume, cdB on the control's own
+    /// TLV (`volume_cap_cdb`; `None`: no cap below 0 dB).
+    pub volume_cap_cdb: Option<i32>,
     /// The first failure, for a failing record.
     pub reason: Option<String>,
 }
@@ -67,6 +77,21 @@ pub fn parse(text: &str) -> Result<Bind, String> {
         return Err(format!("schema {}", field("schema")?));
     }
     let num = |k: &str| field(k)?.parse::<usize>().map_err(|_| format!("{k} is not a number"));
+    // The operating volume itself is the machine's (the card's ceiling): a
+    // record that names one is from a self-check that took it from
+    // gate.json, and is checked again.
+    if get.contains_key("volume_cdb") {
+        return Err("volume_cdb is from a self-check that took the volume from gate.json: run it again".into());
+    }
+    // A cap only ever lowers the volume: at most 0 dB, and no lower than
+    // the -40 dB a speaker would still be worth granting at.
+    let volume_cap_cdb = match get.get("volume_cap_cdb") {
+        None => None,
+        Some(v) => match v.parse::<i32>() {
+            Ok(c) if (-4000..=0).contains(&c) => Some(c),
+            _ => return Err(format!("volume_cap_cdb {v:?} is not a volume from -4000 to 0 cdB")),
+        },
+    };
     Ok(Bind {
         result: field("result")?,
         board: field("board")?,
@@ -79,6 +104,7 @@ pub fn parse(text: &str) -> Result<Bind, String> {
         family: field("family")?,
         key: field("key")?,
         method: field("method")?,
+        volume_cap_cdb,
         reason: get.get("reason").map(|s| s.to_string()),
     })
 }
@@ -101,10 +127,13 @@ pub fn covers(bind: &Bind, board: &str, kernel: &str, params_sha256: &str) -> Re
         return Err(format!("the self-check ran on kernel {}, this is {kernel}: run it again", bind.kernel));
     }
     if bind.params_sha256 != params_sha256 {
+        // the first 12 characters: the record is text from a file, not
+        // necessarily the hex it should be
+        let short = |s: &str| s.chars().take(12).collect::<String>();
         return Err(format!(
             "the self-check ran with parameters {}, these are {}: run it again",
-            &bind.params_sha256[..bind.params_sha256.len().min(12)],
-            &params_sha256[..params_sha256.len().min(12)]
+            short(&bind.params_sha256),
+            short(params_sha256)
         ));
     }
     Ok(())
@@ -114,8 +143,12 @@ pub fn covers(bind: &Bind, board: &str, kernel: &str, params_sha256: &str) -> Re
 /// count and the amp family the self-check derived from this Mac's device
 /// tree and proved on its card. There is no table of boards: a new Mac
 /// runs on its own record. A family with V/I sense must have been proven
-/// with it (`method=derived`, two sense channels an amp); one without has
-/// nothing to prove silently (`method=derived-static`, no sense).
+/// with it (`method=derived`, two sense channels an amp), unless the
+/// self-check found that this Mac's speaker transport carries no sense
+/// (`method=derived-nosense`, no sense: the J773g's AOP, whose device tree
+/// names no sense DMA). That is admitted for one amp only: without sense
+/// nothing proves which of several amps plays which channel. One without
+/// has nothing to prove silently (`method=derived-static`, no sense).
 pub fn machine_for(board: &str, bind: &Bind) -> Result<&'static Machine, String> {
     if bind.board != board {
         return Err(format!("the self-check ran on {}, this Mac is {board}", bind.board));
@@ -126,7 +159,17 @@ pub fn machine_for(board: &str, bind: &Bind) -> Result<&'static Machine, String>
     if bind.amps == 0 {
         return Err(format!("{board}: the self-check found no amps"));
     }
-    let (method, sense) = if amp.has_sense() { ("derived", 2 * bind.amps) } else { ("derived-static", 0) };
+    let (method, sense) = match (amp.has_sense(), bind.method.as_str()) {
+        (true, "derived-nosense") if bind.amps == 1 => ("derived-nosense", 0),
+        (true, "derived-nosense") => {
+            return Err(format!(
+                "{board}: {} amps were proven without V/I sense, which is admitted for one amp only",
+                bind.amps
+            ))
+        }
+        (true, _) => ("derived", 2 * bind.amps),
+        (false, _) => ("derived-static", 0),
+    };
     if bind.method != method {
         return Err(format!("{board}: {} amps need a {method} wiring, the record says {}", bind.family, bind.method));
     }
@@ -157,11 +200,38 @@ mod tests {
     }
 
     #[test]
+    fn a_parameter_hash_that_is_not_hex_is_refused_without_a_panic() {
+        // a multi-byte character across the 12 bytes the message quotes
+        let t = GOOD.replace("params_sha256=aa11", "params_sha256=0123456789a\u{e9}f");
+        let b = parse(&t).unwrap();
+        let e = covers(&b, "j316s", "7.3.0-aurora-sgv2k5", "aa11").unwrap_err();
+        assert!(e.contains("0123456789a\u{e9}") && e.contains("aa11"), "{e}");
+        let e = covers(&parse(GOOD).unwrap(), "j316s", "7.3.0-aurora-sgv2k5", "0123456789a\u{e9}f").unwrap_err();
+        assert!(e.contains("parameters aa11"), "{e}");
+    }
+
+    #[test]
     fn a_failing_record_covers_nothing_and_says_why() {
         let t = GOOD.replace("result=pass", "result=fail") + "reason=Left Woofer 1 VSENSE off quietened channel 1\n";
         let b = parse(&t).unwrap();
         let e = covers(&b, "j316s", "7.3.0-aurora-sgv2k5", "aa11").unwrap_err();
         assert!(e.contains("failed") && e.contains("VSENSE"), "{e}");
+    }
+
+    #[test]
+    fn a_record_may_cap_the_volume_below_0_db() {
+        assert_eq!(parse(GOOD).unwrap().volume_cap_cdb, None);
+        assert_eq!(parse(&format!("{GOOD}volume_cap_cdb=-1600\n")).unwrap().volume_cap_cdb, Some(-1600));
+        assert_eq!(parse(&format!("{GOOD}volume_cap_cdb=0\n")).unwrap().volume_cap_cdb, Some(0));
+        // a cap only lowers the volume, within -40 dB, and is a number
+        for v in ["100", "1", "-4001", "-16.0", "", "x"] {
+            assert!(parse(&format!("{GOOD}volume_cap_cdb={v}\n")).is_err(), "{v:?}");
+        }
+        assert!(parse(&format!("{GOOD}volume_cap_cdb=-1600\nvolume_cap_cdb=-1600\n")).is_err());
+        // the volume itself is the card's: a record that names it is checked again
+        for v in ["-1600", "0"] {
+            assert!(parse(&format!("{GOOD}volume_cdb={v}\n")).is_err(), "{v:?}");
+        }
     }
 
     #[test]
@@ -209,6 +279,15 @@ mod tests {
             Bind { amps: 2, sense: 0, family: "max98360a".into(), method: "derived-static".into(), ..new.clone() };
         assert_eq!(machine_for("j999", &pair).unwrap().amp, Amp::Max98360a);
         assert!(machine_for("j999", &Bind { sense: 4, ..pair.clone() }).is_err());
-        assert!(machine_for("j999", &Bind { method: "derived".into(), ..pair }).is_err());
+        assert!(machine_for("j999", &Bind { method: "derived".into(), ..pair.clone() }).is_err());
+        assert!(machine_for("j999", &Bind { method: "derived-nosense".into(), ..pair }).is_err());
+        // a sense family on a transport without sense (the J773g): no sense
+        let mono = Bind { amps: 1, sense: 0, method: "derived-nosense".into(), ..new.clone() };
+        assert_eq!(machine_for("j999", &mono).unwrap().amp, Amp::Sn012776);
+        assert!(machine_for("j999", &Bind { sense: 2, ..mono.clone() }).is_err());
+        assert!(machine_for("j999", &Bind { method: "derived-static".into(), ..mono.clone() }).is_err());
+        // several sense amps without sense: their order would be unproven
+        let several = machine_for("j999", &Bind { amps: 4, ..mono }).unwrap_err();
+        assert!(several.contains("one amp only"), "{several}");
     }
 }

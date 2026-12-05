@@ -1,0 +1,36 @@
+name: vendored-sync
+
+# The asahi_firmware modules under packaging/upgrade are vendored from
+# aurora-silicon/aurora-installer (their one home). Fail if a copy here
+# differs from the installer at VENDORED_FROM; warn if the installer has
+# moved on since.
+
+on:
+  pull_request:
+    paths:
+      - packaging/upgrade/aurora_speaker_upgrade/asahi_firmware/**
+      - tools/check-vendored-asahi-firmware.py
+      - .github/workflows/vendored-sync.yml
+  push:
+    branches: [main]
+    paths:
+      - packaging/upgrade/aurora_speaker_upgrade/asahi_firmware/**
+  schedule:
+    - cron: "17 6 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vendored-sync-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: python3 tools/check-vendored-asahi-firmware.py --against-main

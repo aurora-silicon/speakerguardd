@@ -4,6 +4,8 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
+mod review_common;
+
 use sgv2_core::{atsp, lsm2, placeholder, spp3, Io, ProtectionUnit, Telemetry};
 
 struct Counting;
@@ -109,6 +111,11 @@ fn no_unit_allocates_in_process() {
     run(&mut real, 5, 12);
     run(&mut placeholder::Unit::new(placeholder::Params { channels: 6, ..Default::default() }), 6, 12);
     run(&mut lsm2::Unit::new(lsm2::Params::default()), 2, 0);
+    let mut compensated = review_common::lsm2_params();
+    compensated.ch[0].compensation = [1.0, 250.0, 1.0, 2.0, 6.0, 4.0, 0.8, 0.0002, 0.2, 1500.0];
+    let mut compensated = lsm2::Unit::new(compensated);
+    assert!(!compensated.is_failsafe());
+    run(&mut compensated, 2, 0);
     run(&mut atsp::Unit::new(atsp::Params::default()), 4, 0);
     let slot = atsp::Slot {
         channel_mask: 0b1111,
@@ -150,4 +157,24 @@ fn xtc_startup_and_reset_do_not_allocate() {
     let before = allocs();
     run.reset();
     assert_eq!(allocs(), before, "XTC allocated while selecting the restored filter");
+}
+
+#[test]
+fn spatial_engine_process_and_reset_do_not_allocate() {
+    use sgv2_core::spatial::{Engine, Params, CHANNELS, CH_FL, CH_FR, CH_SL};
+    let mut engine = Engine::new(Params::standard(48_000)).unwrap();
+    for frames in [1usize, 7, 31, 512, 1024] {
+        let mut ins_buf: [Vec<f32>; CHANNELS] = std::array::from_fn(|_| vec![0.0; frames]);
+        ins_buf[CH_FL].fill(0.25);
+        ins_buf[CH_FR].fill(-0.25);
+        ins_buf[CH_SL].fill(0.1);
+        let ins: [&[f32]; CHANNELS] = std::array::from_fn(|c| ins_buf[c].as_slice());
+        let (mut l, mut r) = (vec![0.0; frames], vec![0.0; frames]);
+        let before = allocs();
+        engine.process(&ins, &mut [&mut l[..], &mut r[..]], frames);
+        assert_eq!(allocs(), before, "spatial engine allocated at {frames} frames");
+    }
+    let before = allocs();
+    engine.reset();
+    assert_eq!(allocs(), before, "spatial engine allocated in reset");
 }
