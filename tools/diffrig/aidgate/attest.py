@@ -81,6 +81,15 @@ CHAOTIC_UNDER_PEAK_DB = 40.0
 # A main-band measurement may also differ by macOS's own spread for that cell, but never by more
 # than MAIN_SPREAD_CAP_DB (louder or quieter); beyond that the ordinary tolerance decides.
 MAIN_SPREAD_CAP_DB = 0.25
+# In a stepped-sine segment an arithmetic-chaotic measurement holds two things: the program's own
+# tone (what the chain does to the input) and Float32 residue the units make themselves (what
+# macOS does not reproduce run to run). Where macOS's tone sits no more than
+# TONE_RESOLVED_UNDER_PEAK_DB under its lane's peak, its level is stable across macOS's own
+# perturbed renders (README.md, "Tone component"), so the measurement is held to that tone at the
+# ordinary tolerance instead of to the spread of the residue, as long as v2's whole level in it
+# stays as deep as the chaotic rule requires of macOS's. A deeper tone is residue itself and keeps
+# the spread rule.
+TONE_RESOLVED_UNDER_PEAK_DB = 80.0
 SPREAD_FORMAT = 1
 FORMAT = 2
 # Volume slider positions (the user scalar, graph `mvsc`) every tuning is gated at besides full
@@ -189,9 +198,35 @@ def rms_of(np):
     return rms
 
 
+def tone_hz(seg):
+    """The frequency of a steady stepped-sine segment (`tone_<Hz>_<dBFS>`), else None."""
+    if seg["kind"] != "steady" or not seg["name"].startswith("tone_"):
+        return None
+    try:
+        return float(seg["name"].split("_")[1])
+    except (IndexError, ValueError):
+        return None
+
+
+def tone_part(x, y, f0, np):
+    """The program tone in a settled measurement: (v2's tone vs macOS's in dB, macOS's tone RMS,
+    v2's whole RMS). The tone is the least-squares sine at the segment's own frequency."""
+    t = np.arange(len(x)) / FS
+    basis = np.stack([np.cos(2 * np.pi * f0 * t), np.sin(2 * np.pi * f0 * t)], 1)
+    def level(z):
+        c, *_ = np.linalg.lstsq(basis, np.asarray(z, dtype=np.float64), rcond=None)
+        return float(np.sqrt(np.mean(np.square(basis @ c))))
+    tx, ty = level(x), level(y)
+    if tx <= 0.0:
+        return None
+    return (float(20 * np.log10(max(ty, 1e-15) / tx)), tx,
+            float(np.sqrt(np.mean(np.square(np.asarray(y, dtype=np.float64))))))
+
+
 def measure(mac, v2, segs, np, stopband=True):
     """Every measurement of the gate program, per segment x lane: (seg, lane, [(delta dB,
-    macOS RMS)]) with the lanes' own peaks. `stopband=False` measures crossover stop bands too
+    macOS RMS, tone)]) with the lanes' own peaks; `tone` is `tone_part` for the settled half of a
+    stepped-sine segment, else None. `stopband=False` measures crossover stop bands too
     (down to FLOOR), for macOS's own spread at a slider."""
     rms = rms_of(np)
 
@@ -209,12 +244,16 @@ def measure(mac, v2, segs, np, stopband=True):
         s, n = sg["start"], sg["frames"]
         top = max(rms(mac[s + n // 2:s + n, c]) for c in range(mac.shape[1]))
         floor = max(FLOOR, top * 10 ** (-STOPBAND / 20)) if stopband else FLOOR
+        f0 = tone_hz(sg)
         for c in range(mac.shape[1]):
             x, y = mac[s:s + n, c], v2[s:s + n, c]
             d = [ddb(x[n // 2:], y[n // 2:], floor)]
+            if d[0] is not None:
+                d[0] += (tone_part(x[n // 2:], y[n // 2:], f0, np) if f0 else None,)
             if sg["kind"] == "dynamic":
                 for at in range(0, n - 479, 480):
-                    d.append(ddb(x[at:at + 480], y[at:at + 480], max(FLOOR, floor)))
+                    v = ddb(x[at:at + 480], y[at:at + 480], max(FLOOR, floor))
+                    d.append(None if v is None else v + (None,))
             d = [v for v in d if v is not None]
             if d:
                 out.append((sg["name"], c, d))
@@ -298,13 +337,28 @@ def is_chaotic(mac_level, lane_peak, spread):
 
 def cell(seg, lane, meas, lane_peak, spread=None):
     """One measured cell from its (delta dB, macOS RMS) measurements."""
-    res = [db for db, lv in meas if is_floor_residue(db, lv, lane_peak)]
-    rest = [(db, lv) for db, lv in meas if not is_floor_residue(db, lv, lane_peak)]
-    ch = [db for db, lv in rest if is_chaotic(lv, lane_peak, spread)]
-    main = [db for db, lv in rest if not is_chaotic(lv, lane_peak, spread)]
-    return {"seg": seg, "lane": lane, "louder": max(main) if main else 0.0,
-            "quieter": min(main) if main else 0.0, "floor_quieter": min(res) if res else None,
-            "chaotic": [max(ch), min(ch), spread] if ch else None, "spread": spread}
+    meas = [(m[0], m[1], m[2] if len(m) > 2 else None) for m in meas]
+    res = [db for db, lv, _ in meas if is_floor_residue(db, lv, lane_peak)]
+    rest = [(db, lv, tn) for db, lv, tn in meas if not is_floor_residue(db, lv, lane_peak)]
+    main, ch, tones = [], [], []
+    for db, lv, tn in rest:
+        if not is_chaotic(lv, lane_peak, spread):
+            main.append(db)
+        elif tn is None or tn[1] < lane_peak * 10 ** (-TONE_RESOLVED_UNDER_PEAK_DB / 20):
+            ch.append(db)
+        elif is_chaotic(tn[2], lane_peak, spread):
+            # the program tone at the ordinary tolerance; the residue around it is reported
+            main.append(tn[0])
+            tones.append([round(tn[0], 4), round(db, 3)])
+        else:
+            # v2's level rose out of the chaotic depth: the whole measurement, ordinary tolerance
+            main.append(db)
+    out = {"seg": seg, "lane": lane, "louder": max(main) if main else 0.0,
+           "quieter": min(main) if main else 0.0, "floor_quieter": min(res) if res else None,
+           "chaotic": [max(ch), min(ch), spread] if ch else None, "spread": spread}
+    if tones:
+        out["tone"] = tones[0]
+    return out
 
 
 def verdict(rows):
@@ -351,6 +405,14 @@ def verdict(rows):
         out["reason"] += (f"; {len(held)} arithmetic-chaotic cell(s) beyond the ordinary tolerance, worst "
                           f"{out['worst_chaotic_db']:+.2f} dB within macOS's own {w['chaotic'][2]:.2f} dB spread "
                           f"(lane {w['lane']}, {w['seg']})" if not bad else "")
+    tn = [r for r in rows if r.get("tone")]
+    if tn:
+        w = max(tn, key=lambda r: abs(r["tone"][1]))
+        out["tone_cells"] = len(tn)
+        out["worst_tone_residue_db"] = round(w["tone"][1], 3)
+        out["reason"] += (f"; {len(tn)} arithmetic-chaotic tone cell(s) held to the program tone, residue "
+                          f"around it worst {w['tone'][1]:+.2f} dB (tone {w['tone'][0]:+.3f} dB, lane {w['lane']}, "
+                          f"{w['seg']}): reported")
     if fl:
         w = min(fl, key=lambda r: r["floor_quieter"])
         out["floor_residue_cells"] = len(fl)
@@ -493,7 +555,7 @@ def spread(a):
                 cells, _ = measure(settled_view(base, steady, np), settled_view(r, steady, np), steady, np,
                                    stopband=False)
             for seg, c, d in cells:
-                m = max(abs(db) for db, _ in d)
+                m = max(abs(x[0]) for x in d)
                 worst[(seg, c)] = max(worst.get((seg, c), 0.0), m)
         # record only what can matter: above the smallest gate tolerance (0.05 dB), rounded up
         keep = sorted(([k[0], k[1], float(np.ceil(m * 1000) / 1000)] for k, m in worst.items() if m > 0.05),
@@ -518,7 +580,7 @@ def spread_id(path):
     import hashlib
     return {"sha256": hashlib.sha256(open(path, "rb").read()).hexdigest(),
             "chaotic_max_dbfs": CHAOTIC_MAX_DBFS, "chaotic_under_peak_db": CHAOTIC_UNDER_PEAK_DB,
-            "main_spread_cap_db": MAIN_SPREAD_CAP_DB}
+            "main_spread_cap_db": MAIN_SPREAD_CAP_DB, "tone_resolved_under_peak_db": TONE_RESOLVED_UNDER_PEAK_DB}
 
 
 def gate(a):

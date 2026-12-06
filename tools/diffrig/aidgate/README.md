@@ -136,6 +136,31 @@ So the gate measures that spread on macOS itself:
    both for every macOS release, from the same references (`attest_refs.sh` once per perturbed
    program: `GATE`-side `perturb.py`).
 
+### Tone component
+
+A chaotic cell in a stepped-sine segment holds two different things: the program's tone, as the
+chain shapes it, and the Float32 residue the units make themselves. Measured 2026-12-06 on 26B8125
+(AID49, `tone_4000_0`, woofer lanes): the cell is -67 dBFS, but about 95% of its energy is 10-1000 Hz
+residue that is not in the box's input. The 4 kHz tone in it sits at -79 dBFS. Over macOS's own 24
+perturbed renders, that tone moves by at most 0.04 dB and the residue moves by up to 2.5 dB. A spread
+that is the largest of N residue draws refuses an exchangeable N+1th draw about 1/(N+1) of the time per
+independent cell. Scored leave-one-out with this file's own `cell()`/`verdict()`, the spread rule refused
+52 of macOS's own 1488 perturbed 26B8125 renders (3.5%) and caught 15 of the 62 tunings (AID5 and AID7
+12/24, AID49 8/24, AID50 3/24).
+
+So `measure()` also fits the least-squares sine at the segment's own frequency to the settled half
+(`tone_part`). A chaotic measurement whose macOS tone sits no more than `TONE_RESOLVED_UNDER_PEAK_DB`
+(80 dB) under its lane's peak is held to that tone at the ordinary tolerance (+0.25/-1.0 dB), and the
+residue around it is reported (`tone_cells`, `worst_tone_residue_db`). That is tighter than the spread on
+everything the program put there. Two guards apply. If v2's whole level in the measurement rises out of
+the chaotic depth (-60 dBFS absolute, 40 dB under the lane's peak), the whole measurement falls back to
+the ordinary tolerance. A tone deeper than the limit keeps the spread rule. The limit comes from macOS
+itself. Over all 2676 chaotic stepped-sine cells of the 62 26B8125 tunings, a tone no more than 80 dB
+under its lane's peak moves by at most 0.047 dB across the 24 perturbed renders (749 cells), inside the
+gate's own 0.05 dB. From 80 to 90 dB under, 16% of tones move by more than 0.25 dB (up to 0.94 dB).
+More than 130 dB under, the tone is residue itself and moves by tens of dB. Dynamic segments, pink noise and the
+spread files are unchanged.
+
 `gate.py --spread spread-25G83.json` applies the same rule per AID at 0.05 dB; it prints the held
 cells (`chaotic_held`) separately and counts a measurement outside macOS's spread as over the gate.
 Exact parity stays the goal: the floor and spread rules only stop the gate from demanding more
