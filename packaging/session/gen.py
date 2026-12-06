@@ -20,6 +20,9 @@ The graph, per machine:
                                                ▲
                                   sense (ALSA) ┘
 
+- On a Mac with spatial audio (speakerguardd#355) the voicing sink takes
+  the 7.1.4 program, with the spatial renderer in front of the voicing in
+  the same filter graph: still the one speaker sink (spatial_pipewire_conf).
 - The voicing stage is the machine's voicing graph, loaded by WirePlumber's
   software-dsp in front of the protect stage. Its output stream targets the
   node named alsa_output.platform-sound.RawSpeakers, which on v2 is the
@@ -276,10 +279,21 @@ def butterworth_q(order):
     return [1.0 / (2.0 * math.sin((2 * k - 1) * math.pi / (2 * order))) for k in range(1, order // 2 + 1)]
 
 
-def voicing_conf(m, c, w):
+def voicing_conf(m, c, w, spatial=False):
     """One stereo chain, in unit-lane order, mapped to physical AUX ports
     with the same map as the protection input. Volume is handled by the
     chain control, so PipeWire must not attenuate the audio a second time.
+
+    With `spatial`, the same sink takes the 7.1.4 program instead: the
+    spatial renderer (12 channels to stereo, docs/SPATIAL-AUDIO.md) runs in
+    the same filter graph in front of the voicing, so the Mac still has one
+    speaker sink, under the same name and with the same volume control, and
+    the voicing, its output stream and everything after it are unchanged.
+    Stereo programs leave FC..TRR silent, and the renderer passes FL and FR
+    through bit-exact. The module carries a load condition on the context
+    property spatial_property(m), which only the spatial fragment
+    provisioning links (spatial_pipewire_conf) sets: the stereo module
+    loads without it, this one with it, never both.
     """
     amps = c["amps"]
     unit = w[0]
@@ -311,15 +325,27 @@ def voicing_conf(m, c, w):
             links += "".join(f' {{ output = "{a}:Out" input = "{b}:In" }}' for a, b in zip(chain, chain[1:]))
             links += f' {{ output = "{chain[-1]}:Out" input = "voicing:in_{ch}" }}'
         inputs = '"lp0s0:In" "lp1s0:In"'
+    channels, positions, condition, spatial_node, spatial_prop = 2, "[ FL FR ]", "", "", ""
+    if spatial:
+        # the renderer's stereo output takes the place of the sink's two
+        # inputs; the sink's inputs are the renderer's twelve
+        stereo = inputs.split()
+        links = "".join(f' {{ output = "spatial:out_{ch}" input = {stereo[ch]} }}' for ch in (0, 1)) + links
+        inputs = " ".join(f'"spatial:in_{i}"' for i in range(SPATIAL_CHANNELS))
+        spatial_node = f' {{ type = lv2 name = spatial plugin = "{SPATIAL_PLUGIN}" }}'
+        channels, positions = SPATIAL_CHANNELS, SPATIAL_POSITIONS
+        spatial_prop = f"\n               sgv2.spatial = true"
+    if spatial_variant(c):
+        condition = f"\n       condition = [ {{ {spatial_property(m)} = {'true' if spatial else '!true'} }} ]"
     links_line = f"\n               links = [{links} ]" if links else ""
     return f"""
     {{ name = libpipewire-module-filter-chain
-       flags = [ nofail ]
+       flags = [ nofail ]{condition}
        args = {{
            node.description = "{speakers_name(c)}"
            media.name = "{speakers_name(c)}"
            filter.graph = {{
-               nodes = [{pre_nodes} {{ type = lv2 name = voicing plugin = "https://aurora-silicon.org/lv2/sgv2#voicing-{amps}ch" }}{extra_nodes} ]{links_line}
+               nodes = [{spatial_node}{pre_nodes} {{ type = lv2 name = voicing plugin = "https://aurora-silicon.org/lv2/sgv2#voicing-{amps}ch" }}{extra_nodes} ]{links_line}
                inputs = [ {inputs} ]
                outputs = [ {outputs} ]
                capture.volumes = [ {{ control = "voicing:volume" min = 0.0 max = 1.0 scale = cubic }} ]
@@ -341,8 +367,8 @@ def voicing_conf(m, c, w):
                # takes a playing client's rate (44.1 kHz), and the amps can
                # then never start (resampling is off).
                node.force-rate = {c['rate']}
-               audio.channels = 2
-               audio.position = [ FL FR ]
+               audio.channels = {channels}
+               audio.position = {positions}
                # PipeWire's filter-graph omits softMute/softVolumes when a Props
                # update repeats the current mute or channelVolumes (e.g.
                # `wpctl set-mute 0` when already unmuted), causing audioconvert
@@ -357,7 +383,7 @@ def voicing_conf(m, c, w):
                node.loop.name = "{SPEAKER_LOOP_NAME}"
                node.loop.class = "{SPEAKER_LOOP_CLASS}"
                sgv2.stage = "voicing-pre"
-               sgv2.machine = "{m}"
+               sgv2.machine = "{m}"{spatial_prop}
            }}
            playback.props = {{
                node.name = "sgv2.voicing.{m}.out"
@@ -652,7 +678,12 @@ context.modules = [
     }}
 ]
 """
-    return text.rsplit("]", 1)[0] + voicing_conf(m, c, w) + "]\n" if enabled else text
+    if not enabled:
+        return text
+    modules = voicing_conf(m, c, w)
+    if spatial_variant(c):
+        modules += voicing_conf(m, c, w, spatial=True)
+    return text.rsplit("]", 1)[0] + modules + "]\n"
 
 
 RAW_RULES = "59-sgv2-raw.conf"
@@ -808,72 +839,52 @@ MIC_RAW_PRIORITY = 100
 MIC_PARAMS = "/run/speakerguardd/mic.bin"
 
 SPATIAL_PIPEWIRE = "sgv2-spatial-{}.conf"
-SPATIAL_PRIORITY = 900
 SPATIAL_PARAMS = "/run/speakerguardd/spatial.bin"
+SPATIAL_PLUGIN = "https://aurora-silicon.org/lv2/sgv2#spatial-12ch"
+SPATIAL_CHANNELS = 12
 SPATIAL_POSITIONS = "[ FL FR FC LFE RL RR SL SR TFL TFR TRL TRR ]"
+# The rate every spatial blob is compiled for (provisioning's spatial_step);
+# the renderer is silent at any other.
+SPATIAL_RATE = 48000
 
 
-def spatial_pipewire_conf(m, name, rate=48000, source=None, family=None):
-    """PipeWire 7.1.4 spatial sink feeding `sgv2.voicing.<m>`.
+def spatial_property(m):
+    """The PipeWire context property that selects the spatial speaker sink
+    of machine `m`: set only by the spatial fragment."""
+    return f"sgv2.spatial.{m}"
+
+
+def spatial_variant(c):
+    """Whether the speaker graph of description `c` carries the spatial
+    variant of its sink: a Mac with more than one speaker amp (the ones
+    provisioning compiles a spatial blob for, when the bundle advertises
+    spatial playback) at the rate the blob is compiled for. A mono Mac's
+    graph stays exactly as it was."""
+    return c["amps"] >= 2 and c["rate"] == SPATIAL_RATE
+
+
+def spatial_pipewire_conf(m, name, rate=SPATIAL_RATE, source=None, family=None):
+    """The spatial fragment: selects the 7.1.4 variant of `sgv2.voicing.<m>`.
 
     Written into /run/speakerguardd-graph/spatial/pipewire only when
-    provisioning compiles a valid bound spatial blob for this Mac. Sits
-    strictly upstream of the voicing and protect stages, on the dedicated
-    speaker RT data loop, at priority 900 (below the default stereo voicing
-    sink at 1000) so ordinary stereo defaults stay unchanged.
+    provisioning compiles a valid bound spatial blob for this Mac, and
+    linked for the session only while that blob is whole (spatial_ready).
+    It sets one context property; the speaker graph (pipewire_conf) loads
+    its sink with the spatial renderer in front of the voicing when the
+    property is set, and the stereo sink otherwise. So the Mac lists one
+    speaker sink, "<Mac> Speakers", either way, as macOS does: no second
+    sink, no node of its own, and nothing after the voicing changes.
     """
-    inputs = " ".join(f'"spatial:in_{i}"' for i in range(12))
     spk = speakers_name({"family": family or wiring.family_name(None, name), "name": name})
-    desc = f"{spk} (Spatial Audio)"
     return f"""# Generated by packaging/session/gen.py from {source or f'fixtures/{m}.json'}; do not edit.
-# speakerguardd v2: 7.1.4 spatial audio sink for the {spk}.
+# speakerguardd v2: 7.1.4 spatial audio for the {spk}.
+# The speaker graph (sgv2-{m}.conf) then loads "{spk}" with the spatial
+# renderer in front of the voicing: one speaker sink, 12 channels in
+# (stereo passes through bit-exact), the same name and volume.
 
-context.modules = [
-    {{   name = libpipewire-module-filter-chain
-        flags = [ nofail ]
-        args = {{
-            node.description = "{desc}"
-            media.name       = "{desc}"
-            filter.graph = {{
-                nodes = [
-                    {{ type = lv2 name = spatial plugin = "https://aurora-silicon.org/lv2/sgv2#spatial-12ch" }}
-                ]
-                inputs  = [ {inputs} ]
-                outputs = [ "spatial:out_0" "spatial:out_1" ]
-            }}
-            capture.props = {{
-                node.name          = "sgv2.spatial.{m}"
-                node.description   = "{desc}"
-                media.class        = "Audio/Sink"
-                # The sink the user sees; see the voicing sink above.
-                node.virtual       = false
-                device.icon-name   = "audio-speakers"
-                audio.rate         = {rate}
-                node.force-rate    = {rate}
-                audio.channels     = 12
-                audio.position     = {SPATIAL_POSITIONS}
-                priority.session   = {SPATIAL_PRIORITY}
-                node.loop.name     = "{SPEAKER_LOOP_NAME}"
-                node.loop.class    = "{SPEAKER_LOOP_CLASS}"
-                sgv2.stage         = "spatial"
-                sgv2.machine       = "{m}"
-            }}
-            playback.props = {{
-                node.name          = "sgv2.spatial.{m}.out"
-                target.object      = "sgv2.voicing.{m}"
-                audio.rate         = {rate}
-                audio.channels     = 2
-                audio.position     = [ FL FR ]
-                node.loop.name     = "{SPEAKER_LOOP_NAME}"
-                node.loop.class    = "{SPEAKER_LOOP_CLASS}"
-                node.passive       = true
-                stream.dont-remix  = true
-                channelmix.disable = true
-                resample.disable   = true
-            }}
-        }}
-    }}
-]
+context.properties = {{
+    {spatial_property(m)} = true
+}}
 """
 
 

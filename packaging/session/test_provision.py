@@ -154,6 +154,10 @@ class Base(unittest.TestCase):
         self.ctl({})
         self.p = prov.Paths(self.root)
         self.saved = {}
+        # graph-user migrates WirePlumber's remembered default: never the
+        # real user's state
+        self.old_state_home = os.environ.get("XDG_STATE_HOME")
+        os.environ["XDG_STATE_HOME"] = os.path.join(self.t, "state")
         # The live machine's card, seat and users are stand-ins.
         self.patch(prov, "find_card", lambda hw, want, wait, **kw: (0, want))
         self.patch(prov, "speaker_pcm", lambda idx: 1)
@@ -165,6 +169,10 @@ class Base(unittest.TestCase):
     def tearDown(self):
         for (mod, name), v in self.saved.items():
             setattr(mod, name, v)
+        if self.old_state_home is None:
+            os.environ.pop("XDG_STATE_HOME", None)
+        else:
+            os.environ["XDG_STATE_HOME"] = self.old_state_home
         shutil.rmtree(self.t)
 
     def patch(self, mod, name, value):
@@ -3392,6 +3400,77 @@ class SpatialProvisionTest(Base):
             else:
                 os.environ["XDG_CONFIG_HOME"] = old_xdg
 
+
+class SpeakerDefault(Base):
+    """speakerguardd#355: a default WirePlumber remembers on the old separate
+    spatial sink moves to the one speaker sink before WirePlumber starts."""
+
+    def state(self, text=None):
+        path = os.path.join(self.t, "state", "wireplumber", "default-nodes")
+        if text is not None:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as f:
+                f.write(text)
+            os.chmod(path, 0o600)
+        return path
+
+    def read(self):
+        with open(self.state()) as f:
+            return f.read()
+
+    def test_a_default_on_the_spatial_sink_moves_to_the_one_speaker_sink(self):
+        self.state("[default-nodes]\n"
+                   "default.configured.audio.sink=sgv2.spatial.j616\n"
+                   "default.configured.audio.source=sgv2.mic.j616\n")
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertTrue(prov.migrate_speaker_default())
+        self.assertEqual(self.read(), "[default-nodes]\n"
+                                      "default.configured.audio.sink=sgv2.voicing.j616\n"
+                                      "default.configured.audio.source=sgv2.mic.j616\n")
+        self.assertEqual(os.stat(self.state()).st_mode & 0o777, 0o600)
+        # once: nothing left to move
+        self.assertFalse(prov.migrate_speaker_default())
+
+    def test_graph_user_migrates_the_default(self):
+        self.state("[default-nodes]\ndefault.configured.audio.sink=sgv2.spatial.j413\n")
+        xdg = os.path.join(self.t, "xdg")
+        old = os.environ.get("XDG_CONFIG_HOME")
+        os.environ["XDG_CONFIG_HOME"] = xdg
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(prov.cmd_graph_user(self.args("graph-user"), self.p), 0)
+        finally:
+            if old is None:
+                os.environ.pop("XDG_CONFIG_HOME", None)
+            else:
+                os.environ["XDG_CONFIG_HOME"] = old
+        self.assertIn("default.configured.audio.sink=sgv2.voicing.j413\n", self.read())
+
+    def test_other_defaults_are_left_alone(self):
+        for text in ("[default-nodes]\ndefault.configured.audio.sink=sgv2.voicing.j616\n",
+                     "[default-nodes]\ndefault.configured.audio.sink=alsa_output.usb-headset\n",
+                     # a stream or another key that merely names the old sink
+                     "[default-nodes]\ndefault.configured.audio.sink=sgv2.spatial.j616.out\n",
+                     "[default-nodes]\ndefault.configured.audio.source=sgv2.spatial.j616\n",
+                     "[default-nodes]\nsome.other=sgv2.spatial.j616\n"):
+            self.state(text)
+            self.assertFalse(prov.migrate_speaker_default(), text)
+            self.assertEqual(self.read(), text)
+
+    def test_no_state_a_link_or_an_unreadable_file_is_harmless(self):
+        self.assertFalse(prov.migrate_speaker_default())
+        target = os.path.join(self.t, "elsewhere")
+        with open(target, "w") as f:
+            f.write("default.configured.audio.sink=sgv2.spatial.j616\n")
+        path = self.state()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        os.symlink(target, path)
+        self.assertFalse(prov.migrate_speaker_default())
+        with open(target) as f:
+            self.assertIn("sgv2.spatial.j616", f.read())
+        os.unlink(path)
+        os.makedirs(path)
+        self.assertFalse(prov.migrate_speaker_default())
 
 if __name__ == "__main__":
     unittest.main()

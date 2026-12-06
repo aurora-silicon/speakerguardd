@@ -2566,15 +2566,18 @@ class Capabilities(unittest.TestCase):
 
     def test_spatial_pipewire_conf_and_manifest_uri(self):
         conf = gen.spatial_pipewire_conf("j616", "MacBook Pro J616", 48000)
-        self.assertIn('node.description = "MacBook Pro Speakers (Spatial Audio)"', conf)
-        self.assertNotIn("J616", conf.split("node.description", 1)[1].splitlines()[0])
-        self.assertIn('plugin = "https://aurora-silicon.org/lv2/sgv2#spatial-12ch"', conf)
-        self.assertIn("audio.channels     = 12", conf)
-        self.assertIn(gen.SPATIAL_POSITIONS, conf)
-        self.assertIn('target.object      = "sgv2.voicing.j616"', conf)
-        self.assertIn(f'node.loop.name     = "{gen.SPEAKER_LOOP_NAME}"', conf)
-        self.assertIn(f'node.loop.class    = "{gen.SPEAKER_LOOP_CLASS}"', conf)
-        self.assertIn(f"priority.session   = {gen.SPATIAL_PRIORITY}", conf)
+        # the fragment only selects the spatial variant of the one speaker
+        # sink (speakerguardd#355): no node, no module of its own
+        self.assertIn(f"{gen.spatial_property('j616')} = true", conf)
+        self.assertIn('"MacBook Pro Speakers"', conf)
+        self.assertNotIn("J616", conf)
+        self.assertNotIn("(Spatial Audio)", conf)
+        self.assertNotIn("context.modules", conf)
+        self.assertNotIn("node.name", conf)
+        c, w = gen.machine("j616")
+        graph = gen.pipewire_conf("j616", c, w, voicing_pre=True)
+        self.assertIn(f'plugin = "{gen.SPATIAL_PLUGIN}"', graph)
+        self.assertEqual(gen.SPATIAL_PLUGIN, "https://aurora-silicon.org/lv2/sgv2#spatial-12ch")
         with open(os.path.join(HERE, "..", "..", "crates", "sgv2-lv2", "lv2", "sgv2.lv2", "manifest.ttl")) as f:
             self.assertIn("https://aurora-silicon.org/lv2/sgv2#spatial-12ch", f.read())
 

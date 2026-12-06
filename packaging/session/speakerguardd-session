@@ -80,7 +80,9 @@ It runs in the user's session, beside PipeWire, and does three things:
    (`$XDG_STATE_HOME/speakerguardd/voicing-<m>.json`). A new sink that
    WirePlumber restored keeps that volume; one still at the default after
    RESTORE_GRACE_S gets the stored volume, or FIRST_START_VOLUME with
-   nothing stored.
+   nothing stored. A record stored by the sink's other variant (stereo, or
+   12 channels with spatial audio in front) is carried over: mute kept,
+   every channel at its highest.
 
 It reads the graph from `pw-dump --monitor` and makes or removes links with
 `pw-link`. It never touches the amps' volume: the kernel owns it.
@@ -649,18 +651,29 @@ def voicing_volume(g, nid):
 
 
 def valid_volume_record(rec, n):
-    """A stored {channelVolumes, mute} for n channels, or None."""
-    if not isinstance(rec, dict):
+    """A stored {channelVolumes, mute} for n channels, or None.
+
+    A record stored for another channel count is the same user's volume on
+    the other variant of the one speaker sink (stereo, or 12 channels with
+    spatial audio in front, speakerguardd#355; it changes on upgrade,
+    downgrade, and whenever the spatial blob turns valid or refused). It is
+    carried over, mute kept and every channel at the record's highest, so
+    the sink comes back where the user left it, never at the first-start
+    volume."""
+    if not isinstance(rec, dict) or not isinstance(n, int) or n < 1:
         return None
     vols = rec.get("channelVolumes")
-    if not isinstance(vols, list) or len(vols) != n:
+    if not isinstance(vols, list) or not vols:
         return None
     if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and 0.0 <= v <= 1.0 for v in vols):
         return None
     mute = rec.get("mute", False)
     if not isinstance(mute, bool):
         return None
-    return {"channelVolumes": [float(v) for v in vols], "mute": mute}
+    vols = [float(v) for v in vols]
+    if len(vols) != n:
+        vols = [max(vols)] * n
+    return {"channelVolumes": vols, "mute": mute}
 
 
 def state_dir():

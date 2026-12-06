@@ -6,6 +6,7 @@
 import importlib.machinery
 import importlib.util
 import os
+import re
 import sys
 import unittest
 
@@ -380,10 +381,39 @@ class VoicingVolume(unittest.TestCase):
     def test_a_bad_record_is_ignored(self):
         g, s = self.session()
         os.makedirs(os.path.dirname(s.volume_file))
-        for rec in ({"channelVolumes": [2.0, 2.0]}, {"channelVolumes": [0.1]}, {"channelVolumes": [0.1, 0.1], "mute": 1}, []):
+        for rec in ({"channelVolumes": [2.0, 2.0]}, {"channelVolumes": []}, {"channelVolumes": [0.1, -0.1]},
+                    {"channelVolumes": [0.1, True]}, {"channelVolumes": [0.1, 0.1], "mute": 1}, []):
             with open(s.volume_file, "w") as f:
                 sgs.json.dump(rec, f)
             self.assertIsNone(s.load_volume(2), rec)
+
+    def restore_across_widths(self, stored, mute, width):
+        """The volume a new `width`-channel sink gets from a record stored
+        by the other variant of the speaker sink (speakerguardd#355)."""
+        g, s = self.session()
+        os.makedirs(os.path.dirname(s.volume_file), exist_ok=True)
+        with open(s.volume_file, "w") as f:
+            sgs.json.dump({"channelVolumes": stored, "mute": mute}, f)
+        self.sink(g, [1.0] * width, control=1.0)
+        self.assertIsNone(s.keep_voicing_volume(g, 0.0))
+        self.assertEqual(s.keep_voicing_volume(g, 1.0), "restore")
+        return self.ran[-1][4]
+
+    def test_a_stereo_record_carries_to_the_spatial_sink_and_back(self):
+        twelve = ", ".join(["0.001"] * 12)
+        # muted and below the first-start volume: stays muted and low
+        self.assertEqual(self.restore_across_widths([0.001, 0.001], True, 12),
+                         f"{{ mute: true, channelVolumes: [ {twelve} ] }}")
+        # above the first-start volume: stays where it was
+        self.assertEqual(self.restore_across_widths([0.6, 0.6], False, 12),
+                         "{ mute: false, channelVolumes: [ " + ", ".join(["0.6"] * 12) + " ] }")
+        # 12 -> 2 (blob refused, downgrade): the highest channel, mute kept
+        self.assertEqual(self.restore_across_widths([0.2] * 11 + [0.3], True, 2),
+                         "{ mute: true, channelVolumes: [ 0.3, 0.3 ] }")
+        self.assertEqual(self.restore_across_widths([0.001] * 12, False, 2),
+                         "{ mute: false, channelVolumes: [ 0.001, 0.001 ] }")
+        for rec in self.ran:
+            self.assertNotIn(str(sgs.FIRST_START_VOLUME), rec[4])
 
     def test_user_changes_are_stored(self):
         g, s = self.session()
@@ -887,7 +917,10 @@ class Generated(unittest.TestCase):
         c, w = gen.machine("j413")
         self.assertEqual(c["aid"], "AID13")
         conf = gen.pipewire_conf("j413", c, w, voicing_pre=True)
-        self.assertEqual(conf.count('"Mult" = 0.995061676'), 2)
+        # two woofer trims in each of the sink's two variants (stereo, and
+        # spatial in front of the same voicing)
+        self.assertEqual(conf.count('"Mult" = 0.995061676'), 4)
+        self.assertEqual(gen.voicing_conf("j413", c, w, spatial=True).count('"Mult" = 0.995061676'), 2)
         # The same description from another speaker gets no J413 trim.
         other = gen.pipewire_conf("j413", dict(c, aid="AID21"), w, voicing_pre=True)
         self.assertNotIn("label = linear", other)
@@ -984,10 +1017,138 @@ class Generated(unittest.TestCase):
         for m in gen.machines():
             c, w = voiced(m)
             conf = gen.pipewire_conf(m, c, w, voicing_pre=True)
-            voicing = conf.split(f'node.name = "sgv2.voicing.{m}"', 1)[1].split("}", 1)[0]
-            self.assertIn("channelmix.min-volume = 1.0", voicing, m)
-            self.assertIn("channelmix.max-volume = 1.0", voicing, m)
+            sinks = conf.split(f'node.name = "sgv2.voicing.{m}"')[1:]
+            self.assertEqual(len(sinks), 2 if gen.spatial_variant(c) else 1, m)
+            for sink in sinks:
+                voicing = sink.split("}", 1)[0]
+                self.assertIn("channelmix.min-volume = 1.0", voicing, m)
+                self.assertIn("channelmix.max-volume = 1.0", voicing, m)
 
+
+    # speakerguardd#355: one speaker sink. A Mac with spatial audio lists
+    # "<Mac> Speakers" once, with the spatial renderer in front of the
+    # voicing; the protect stage, the amps, the sense and the hold are
+    # unchanged, and a mono Mac's graph is exactly as before.
+
+    @staticmethod
+    def voicing_modules(conf):
+        """The voicing filter-chain modules of a generated speaker graph."""
+        mods = conf.split("    { name = libpipewire-module-filter-chain\n")[1:]
+        # the last one ends the context.modules list
+        return [mod.removesuffix("]\n").rstrip() for mod in mods if 'sgv2.stage = "voicing-pre"' in mod]
+
+    @staticmethod
+    def visible_sinks(text):
+        """(node.name, priority.session) of every node a desktop lists as an
+        output: media.class exactly Audio/Sink."""
+        out = []
+        for block in re.split(r"capture\.props\s*=\s*\{|args\s*=\s*\{", text)[1:]:
+            props = block.split("}", 1)[0]
+            if re.search(r'media\.class\s*=\s*"Audio/Sink"', props):
+                name = re.search(r'node\.name\s*=\s*"([^"]+)"', props).group(1)
+                prio = re.search(r"priority\.session\s*=\s*(\d+)", props)
+                out.append((name, int(prio.group(1)) if prio else None))
+        return out
+
+    def test_a_spatial_mac_has_one_speaker_sink_with_the_renderer_in_front(self):
+        seen = []
+        for m in gen.machines():
+            c, w = voiced(m)
+            if not gen.spatial_variant(c):
+                continue
+            seen.append(m)
+            conf = gen.pipewire_conf(m, c, w, voicing_pre=True)
+            stereo, spatial = self.voicing_modules(conf)
+            prop = gen.spatial_property(m)
+            # complementary load conditions on the fragment's property:
+            # exactly one of the two loads, with or without the fragment
+            self.assertIn(f"condition = [ {{ {prop} = !true }} ]", stereo)
+            self.assertIn(f"condition = [ {{ {prop} = true }} ]", spatial)
+            # each variant is the one visible speaker sink, under the same
+            # name, description and default priority as before
+            for mod in (stereo, spatial):
+                self.assertEqual(self.visible_sinks(mod), [(f"sgv2.voicing.{m}", 1000)], m)
+                self.assertIn(f'node.description = "{gen.speakers_name(c)}"', mod)
+            self.assertIn("audio.channels = 2\n", stereo)
+            self.assertIn("audio.position = [ FL FR ]", stereo)
+            self.assertIn(f"audio.channels = {gen.SPATIAL_CHANNELS}\n", spatial)
+            self.assertIn(f"audio.position = {gen.SPATIAL_POSITIONS}", spatial)
+            self.assertIn(f'{{ type = lv2 name = spatial plugin = "{gen.SPATIAL_PLUGIN}" }}', spatial)
+            self.assertNotIn("name = spatial", stereo)
+            self.assertIn("sgv2.spatial = true", spatial)
+            # the renderer feeds the voicing's two inputs (or the band limit
+            # in front of them); the sink's inputs are the renderer's 12
+            ins = re.search(r"inputs = \[ (.*?) \]", stereo).group(1).split()
+            for ch in (0, 1):
+                self.assertIn(f'{{ output = "spatial:out_{ch}" input = {ins[ch]} }}', spatial)
+            self.assertIn("inputs = [ " + " ".join(f'"spatial:in_{i}"' for i in range(12)) + " ]", spatial)
+            # everything after the renderer is the stereo sink's: the voicing
+            # plugin, its trims, its outputs, the volume control, and the
+            # output stream into the protect stage
+            for key in ("outputs = [", "capture.volumes = [", "plugin = \"https://aurora-silicon.org/lv2/sgv2#voicing-"):
+                self.assertEqual(stereo.split(key, 1)[1].split("\n", 1)[0], spatial.split(key, 1)[1].split("\n", 1)[0], (m, key))
+            self.assertEqual(stereo.split("playback.props", 1)[1], spatial.split("playback.props", 1)[1], m)
+            # and the protect stage, the amps, the sense and the hold are
+            # byte for byte the graph without the spatial variant
+            orig = gen.spatial_variant
+            try:
+                gen.spatial_variant = lambda c: False
+                plain = gen.pipewire_conf(m, c, w, voicing_pre=True)
+            finally:
+                gen.spatial_variant = orig
+            self.assertEqual(conf.split("    { name = libpipewire-module-filter-chain\n       flags = [ nofail ]\n       condition")[0],
+                             plain.split("    { name = libpipewire-module-filter-chain\n       flags = [ nofail ]\n       args")[0], m)
+            self.assertEqual(stereo.replace(f"       condition = [ {{ {prop} = !true }} ]\n", ""),
+                             self.voicing_modules(plain)[0], m)
+            # the fragment selects the variant and adds no node of its own
+            frag = gen.spatial_pipewire_conf(m, c["name"], gen.SPATIAL_RATE, family=c.get("family"))
+            self.assertIn(f"{prop} = true", frag)
+            self.assertNotIn("context.modules", frag)
+            self.assertNotIn("context.objects", frag)
+            self.assertNotIn("node.name", frag)
+            self.assertNotIn("sgv2.spatial.", conf.replace(prop, ""))
+        self.assertEqual(seen, [m for m in gen.machines() if gen.machine(m)[0]["amps"] >= 2])
+        self.assertTrue({"j316", "j413", "j616", "j700"} <= set(seen))
+
+    def test_a_mono_mac_keeps_its_one_stereo_sink_unchanged(self):
+        mono = [m for m in gen.machines() if gen.machine(m)[0]["amps"] < 2]
+        self.assertIn("j473", mono)
+        for m in mono:
+            c, w = voiced(m)
+            self.assertFalse(gen.spatial_variant(c))
+            conf = gen.pipewire_conf(m, c, w, voicing_pre=True)
+            mods = self.voicing_modules(conf)
+            self.assertEqual(len(mods), 1, m)
+            self.assertNotIn("condition", conf)
+            self.assertNotIn("spatial", conf)
+            self.assertEqual(self.visible_sinks(conf), [(f"sgv2.voicing.{m}", 1000)])
+        # a multi-amp Mac at a rate no spatial blob is compiled for keeps the
+        # stereo sink only (the renderer would be silent)
+        c, w = voiced("j616")
+        odd = dict(c, rate=44100)
+        self.assertFalse(gen.spatial_variant(odd))
+        self.assertNotIn("condition", gen.pipewire_conf("j616", odd, w, voicing_pre=True))
+
+    def test_remembered_speaker_defaults_land_on_the_one_sink(self):
+        # WirePlumber remembers a default by node.name. The one sink keeps
+        # the voicing sink's name, so a default on sgv2.voicing.<m> stays
+        # valid with or without spatial audio. No generated file names a
+        # node sgv2.spatial.<m> any more: a default remembered on it finds
+        # no node, and WirePlumber falls back to its previous default or the
+        # highest priority.session, the one speaker sink at 1000 (no other
+        # speakerguardd node is above 0 but the microphone source).
+        for m in gen.machines():
+            c, w = voiced(m)
+            texts = [gen.pipewire_conf(m, c, w, voicing_pre=True)]
+            if gen.spatial_variant(c):
+                texts.append(gen.spatial_pipewire_conf(m, c["name"], family=c.get("family")))
+            joined = "\n".join(texts)
+            self.assertNotIn(f'"sgv2.spatial.{m}"', joined)
+            self.assertNotIn(f'"sgv2.spatial.{m}.out"', joined)
+            names = {n for n, _ in self.visible_sinks(joined)}
+            self.assertEqual(names, {f"sgv2.voicing.{m}"}, m)
+        for path, text in gen.outputs():
+            self.assertNotRegex(text, r'node\.name\s*=\s*"sgv2\.spatial\.', path)
 
     def test_the_protect_input_is_internal(self):
         # A desktop that lists it, or resolves its volume keys through the

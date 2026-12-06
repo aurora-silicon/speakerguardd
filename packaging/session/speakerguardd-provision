@@ -1123,7 +1123,7 @@ def spatial_step(args, p):
             uid = conf.get("SGV2_UID") or str(pwd.getpwnam(conf["SGV2_USER"]).pw_uid)
             write_atomic(p.spatial_state, f"result=pass\nuser={conf['SGV2_USER']}\nuid={uid}\nsha256={sha}\npipewire={os.path.basename(pw_file)}\n")
             rec.update(result="pass", sha256=sha, detail="provisioned 7.1.4 spatial sink")
-            log(f"spatial: provisioned {board}: blob {sha[:12]}, sink sgv2.spatial.{key}")
+            log(f"spatial: provisioned {board}: blob {sha[:12]}, sink sgv2.voicing.{key} takes 7.1.4")
     except Exception as e:  # noqa: BLE001
         rec.update(result="refused", detail=str(e))
         spatial_clear(p)
@@ -1572,6 +1572,38 @@ def wait_switch_test(p, limit):
     log(f"the switch test is done ({time.monotonic() - t0:.1f} s)")
 
 
+# A speaker default WirePlumber remembers on the separate spatial sink that
+# speakerguardd made before speakerguardd#355 (sgv2.spatial.<m>): that node
+# is gone, the one speaker sink is sgv2.voicing.<m> with or without spatial
+# audio.
+_SPATIAL_DEFAULT = re.compile(r"(?m)^(default\.configured\.audio\.sink[^=\n]*)=sgv2\.spatial\.([A-Za-z0-9_-]+)[ \t]*$")
+
+
+def migrate_speaker_default():
+    """Point a remembered default on the old spatial sink at the one speaker
+    sink, in WirePlumber's own state file, before WirePlumber starts
+    (graph-user runs ahead of it): otherwise WirePlumber finds no node of
+    that name and falls back to whichever sink has the highest priority,
+    which need not be the speakers. Only that key's value changes; a file
+    that is absent, a link or unreadable is left alone. Never raises."""
+    base = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
+    path = os.path.join(base, "wireplumber", "default-nodes")
+    try:
+        if os.path.islink(path) or not os.path.isfile(path):
+            return False
+        with open(path) as f:
+            text = f.read()
+        new = _SPATIAL_DEFAULT.sub(r"\1=sgv2.voicing.\2", text)
+        if new == text:
+            return False
+        write_atomic(path, new, mode=stat.S_IMODE(os.stat(path).st_mode))
+    except (OSError, UnicodeError) as e:
+        log(f"remembered speaker default not migrated ({path}: {e})")
+        return False
+    log(f"{path}: the remembered speaker default is the one speaker sink now (was the separate spatial sink)")
+    return True
+
+
 def cmd_graph_user(args, p):
     """In the user's session, before PipeWire: link the graph for the seat
     user, and remove the links for every other user. Exits zero when the
@@ -1581,6 +1613,7 @@ def cmd_graph_user(args, p):
     import gen
 
     wait_switch_test(p, args.switch_test_wait)
+    migrate_speaker_default()
     conf = read_kv(p.conf)
     st = read_kv(p.graph_state)
     seat = conf.get("SGV2_UID") == str(os.getuid()) and st.get("result") == "pass"
