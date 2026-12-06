@@ -144,9 +144,10 @@ pub struct Params {
     pub render_quality: u32,
     pub overshoot_compensation: bool,
     pub algorithm: u32,
-    /// Whether automated algorithm-3 band zero uses the 25G83 selected-rate
-    /// detector producer. macOS 27 uses the host-rate producer instead.
-    /// Unknown source builds deliberately retain the established 25G83 law.
+    /// Whether an automated algorithm-3 box follows the 25G83 law: the
+    /// eight-frame pick with band zero's selected-rate producer. macOS 27
+    /// keeps the per-band cadence instead (see `cadence`). Unknown source
+    /// builds deliberately retain the established 25G83 law.
     pub selected_rate_band_zero: bool,
     pub automation_input: f64,
     pub automation_min: f64,
@@ -603,14 +604,14 @@ fn phase_peak(order: f64, frequency: f64, fs: f64) -> Section {
 
 /// Each band builds both of its peaks from one order: the saved order
 /// control (truncated) of its upper edge, or of the last edge for the top
-/// band.  Band 0's stage runs at `band_zero_rate`, the rate its detector
-/// components are picked at; the other bands run at the host rate.
-fn phase_paths(p: &Params, fs: f64, band_zero_rate: f64) -> [DetectorPath; BANDS] {
+/// band.  Each band's stage runs at `band_rates[b]`, the rate its detector
+/// components are picked at.
+fn phase_paths(p: &Params, band_rates: [f64; BANDS]) -> [DetectorPath; BANDS] {
     let mut out = [DetectorPath::EMPTY; BANDS];
     for (b, path) in out.iter_mut().enumerate() {
         let order = libm::floor(p.crossover_order[b.min(XOVERS - 1)]).clamp(2.0, 20.0);
         let ratio = phase_edge_ratio(order);
-        let rate = if b == 0 { band_zero_rate } else { fs };
+        let rate = band_rates[b];
         if b > 0 {
             path.push(phase_peak(order, p.crossover_hz[b - 1] / ratio, rate));
         }
@@ -911,8 +912,14 @@ impl GainSrc {
         Self { taps: [0.0; MAX_GAIN_SRC_TAPS], ring: [0.0; MAX_GAIN_SRC_TAPS], len: 1, cursor: 0, factor: 1, phase: 0 };
 
     fn new(factor: usize, fs: f64) -> Self {
+        Self::shortened(factor, fs, 0)
+    }
+
+    /// The same interpolator with its sine window `shorten` taps shorter
+    /// (see `band_zero_gain_lead`).
+    fn shortened(factor: usize, fs: f64, shorten: usize) -> Self {
         let factor = factor.clamp(1, 8);
-        let window_len = (libm::round(fs / 1000.0) as usize).clamp(1, 192);
+        let window_len = (libm::round(fs / 1000.0) as usize).saturating_sub(shorten).clamp(1, 192);
         let triangle_len = 2 * factor - 1;
         let len = (window_len + triangle_len - 1).min(MAX_GAIN_SRC_TAPS);
         let mut window = [0.0f32; 192];
@@ -1013,7 +1020,13 @@ enum Cadence {
 /// magnitude reproduces the unit's steady tone gains above 300 Hz exactly.
 fn cadence(p: &Params) -> Cadence {
     let picks = p.algorithm >= 3 || p.render_quality >= 2;
-    if picks && p.threshold_automation.iter().any(|curve| curve.count != 0) {
+    // macOS 27's units keep the per-band cadence for an automated
+    // algorithm-3 box (black-box, 26B8125, threshold automation, release
+    // 5/20/80 ms: with the eight-frame pick the gain recovered up to 5.8 dB
+    // early after a burst; with [1, 2, 4, 4] and the per-band windows it
+    // follows within 0.02 dB RMS). Algorithms 0-2 were not measured there.
+    let eight = p.selected_rate_band_zero || p.algorithm < 3;
+    if picks && eight && p.threshold_automation.iter().any(|curve| curve.count != 0) {
         Cadence::PickEight
     } else if picks {
         Cadence::Pick
@@ -1077,6 +1090,56 @@ fn band_zero_factor(p: &Params, fs: f64) -> usize {
     libm::floor(fs / (separation * edge)).max(1.0) as usize
 }
 
+/// Algorithm 0 applies the same stop-band image budget to every bounded
+/// lower band (`b < XOVERS`), not only band zero.
+fn band_rate_factors(p: &Params, fs: f64) -> [usize; BANDS] {
+    let mut factors = [1; BANDS];
+    factors[0] = band_zero_factor(p, fs);
+    if p.algorithm != 0 {
+        return factors;
+    }
+    let budget = if p.render_quality == 1 { 50.0 } else { 40.0 };
+    for (b, factor) in factors.iter_mut().enumerate().take(XOVERS).skip(1) {
+        if p.band[b].mode != BandMode::Active {
+            continue;
+        }
+        let half_order = libm::floor(p.crossover_order[b].clamp(2.0, 20.0)) * 0.5;
+        let mut edge = p.crossover_hz[b];
+        if b + 1 < XOVERS {
+            edge = edge.min(p.crossover_hz[b + 1] / 1.25);
+        }
+        let separation = 2.0 * libm::pow(2.0, budget / (6.0 * half_order));
+        *factor = libm::floor(fs / (separation * edge)).max(1.0) as usize;
+    }
+    factors
+}
+
+/// How many taps band 0's gain interpolator window is shorter on an
+/// automated algorithm-3 box whose detectors keep the per-band cadence (the
+/// macOS 27 units, see `cadence`). Those units still budget band 0 at the
+/// reduced rate the automated pick selects (`band_zero_factor`'s automated
+/// branch: 100 dB at quality 1, 65 dB otherwise) and apply each reduced-rate
+/// gain over its whole group, so band 0's gain leads by about half a group.
+/// The interpolator reproduces that lead when its one-millisecond window
+/// loses `factor - 1` taps. Black-box (26B8125 units, MBC alone, 125 Hz
+/// steps from -40 dBFS to full scale at eight phases, band-0 edges
+/// 100-400 Hz x orders 6-12): the gain after the step then follows the
+/// unit within 0.20 dB in every 4 ms window (up to 1.29 dB louder with the
+/// full window); steady tones are unchanged. Every other box keeps the full
+/// window.
+fn band_zero_gain_lead(p: &Params, fs: f64) -> usize {
+    let automated = p.threshold_automation.iter().any(|curve| curve.count != 0);
+    if cadence(p) != Cadence::Pick || !automated || p.algorithm < 3 || p.band[0].mode != BandMode::Active {
+        return 0;
+    }
+    let half_order = (effective_order(p.crossover_order[0]) / 2) as f64;
+    let edge = p.crossover_hz[0].min(p.crossover_hz[1] / 1.25).min(p.crossover_hz[2] / (1.25 * 1.25));
+    let budget = if p.render_quality == 1 { 100.0 } else { 65.0 };
+    let separation = 2.0 * libm::pow(2.0, budget / (6.0 * half_order));
+    let factor = libm::floor(fs / (separation * edge)).max(1.0) as usize;
+    factor - 1
+}
+
 impl SlidingMax {
     const EMPTY: Self =
         Self { value: [0.0; MAX_DETECTOR_WINDOW], index: [0; MAX_DETECTOR_WINDOW], head: 0, len: 0, next: 0 };
@@ -1130,8 +1193,8 @@ pub struct Run {
     detector_max: [SlidingMax; BANDS],
     audio_quadrature: [QuadratureEnvelope; MAX_CHANNELS],
     mode4_gain: [Mode4Gain; BANDS],
-    band_zero_factor: usize,
-    band_zero_phase: usize,
+    band_factor: [usize; BANDS],
+    band_phase: [usize; BANDS],
     analytic_pick: bool,
     /// On the host-rate threshold-automation path, band 0's gain is computed
     /// from the previous eight-frame sub-block's pick. Black-box (installed
@@ -1179,7 +1242,7 @@ impl Run {
         // four arms. At the fixed eight-frame cadence this is 11/13/25
         // updates at 44.1/48/96 kHz before any outer band-rate reduction.
         // The eight-frame automation pick shares that window too. Black-box
-        // (installed unit, a box with threshold automation): with the
+        // (installed 25G83 unit, a box with threshold automation): with the
         // per-band 10/8/2/1 ms windows, low tones at full scale compressed
         // up to 0.33 dB too far and steps down released up to 1 dB late.
         let window_ms = match cadence(q) {
@@ -1197,19 +1260,25 @@ impl Run {
                 0.0
             }
         });
-        let band_zero_factor = band_zero_factor(q, fs);
-        let band_zero_rate = fs / band_zero_factor as f64;
-        if band_zero_factor > 1 {
-            detector_window[0] =
-                ((libm::round(window_ms[0] * band_zero_rate / (1000.0 * detector_factor[0] as f64)) as usize) | 1)
-                    .clamp(1, MAX_DETECTOR_WINDOW);
-            release[0] = if q.release_s > 0.0 {
-                libm::exp(-(detector_factor[0] as f64) / (q.release_s * band_zero_rate))
-            } else {
-                0.0
-            };
+        let band_factor = band_rate_factors(q, fs);
+        let band_rate = core::array::from_fn::<f64, BANDS, _>(|b| fs / band_factor[b] as f64);
+        for b in 0..BANDS {
+            if band_factor[b] > 1 {
+                detector_window[b] =
+                    ((libm::round(window_ms[b] * band_rate[b] / (1000.0 * detector_factor[b] as f64)) as usize) | 1)
+                        .clamp(1, MAX_DETECTOR_WINDOW);
+                release[b] = if q.release_s > 0.0 {
+                    libm::exp(-(detector_factor[b] as f64) / (q.release_s * band_rate[b]))
+                } else {
+                    0.0
+                };
+            }
         }
         let half_stage = half_stages(q, fs);
+        let mut phase_rates = band_rate;
+        if cadence(q) != Cadence::AnalyticPick {
+            phase_rates[0] = band_rate[0] / phase_band_zero_factor(q) as f64;
+        }
         let mut run = Run {
             half_stage,
             half_synthesis_path: half_synthesis_paths(q, fs, &half_stage),
@@ -1238,14 +1307,18 @@ impl Run {
             detector_phase: [0; BANDS],
             detector_max: [SlidingMax::EMPTY; BANDS],
             audio_quadrature: [QuadratureEnvelope::default(); MAX_CHANNELS],
-            mode4_gain: core::array::from_fn(|b| Mode4Gain::new(if b == 0 { band_zero_rate } else { fs })),
-            band_zero_factor,
-            band_zero_phase: 0,
+            mode4_gain: core::array::from_fn(|b| Mode4Gain::new(band_rate[b])),
+            band_factor,
+            band_phase: [0; BANDS],
             analytic_pick: cadence(q) == Cadence::AnalyticPick,
-            band_zero_pick_lag: cadence(q) == Cadence::PickEight && !(q.algorithm >= 3 && band_zero_factor > 1),
+            band_zero_pick_lag: cadence(q) == Cadence::PickEight && !(q.algorithm >= 3 && band_factor[0] > 1),
             band_zero_previous_pick: 0.0,
             gain_src: core::array::from_fn(|b| {
-                GainSrc::new(detector_factor[b], if b == 0 { band_zero_rate } else { fs })
+                if b == 0 {
+                    GainSrc::shortened(detector_factor[0], band_rate[0], band_zero_gain_lead(q, fs))
+                } else {
+                    GainSrc::new(detector_factor[b], band_rate[b])
+                }
             }),
             half_analysis_low_a: [[[[0.0; 2]; MAX_FILTERS]; XOVERS]; MAX_CHANNELS],
             half_analysis_high_a: [[[[0.0; 2]; MAX_FILTERS]; XOVERS]; MAX_CHANNELS],
@@ -1253,17 +1326,7 @@ impl Run {
             half_analysis_high_b: [[[[0.0; 2]; MAX_FILTERS]; XOVERS]; MAX_CHANNELS],
             half_synthesis_state: [[[[0.0; 2]; MAX_FILTERS]; BANDS]; MAX_CHANNELS],
             detector_state: [[[[0.0; 2]; MAX_DETECTOR_FILTERS]; BANDS]; MAX_CHANNELS],
-            phase_path: phase_paths(
-                q,
-                fs,
-                if cadence(q) == Cadence::AnalyticPick {
-                    band_zero_rate
-                } else if band_zero_factor > 1 {
-                    band_zero_rate / phase_band_zero_factor(q) as f64
-                } else {
-                    fs / phase_band_zero_factor(q) as f64
-                },
-            ),
+            phase_path: phase_paths(q, phase_rates),
             phase_state: [[[[[0.0; 2]; MAX_DETECTOR_FILTERS]; BANDS]; MAX_CHANNELS]; 2],
             phase_band_zero_factor: phase_band_zero_factor(q),
             phase_band_zero_phase: 0,
@@ -1288,7 +1351,7 @@ impl Run {
         for gain in &mut self.mode4_gain {
             gain.reset();
         }
-        self.band_zero_phase = 0;
+        self.band_phase = [0; BANDS];
         self.half_analysis_low_a = [[[[0.0; 2]; MAX_FILTERS]; XOVERS]; MAX_CHANNELS];
         self.half_analysis_high_a = [[[[0.0; 2]; MAX_FILTERS]; XOVERS]; MAX_CHANNELS];
         self.half_analysis_low_b = [[[[0.0; 2]; MAX_FILTERS]; XOVERS]; MAX_CHANNELS];
@@ -1391,7 +1454,7 @@ impl Run {
             base[b] = (magnitude * scale) as f32 as f64;
             // The real-waveform detectors pick |stage(band waveform)|; the
             // analytic detector compensates its two components in `process`.
-            let phase_stage_sample = b != 0 || (phase_band_zero_sample && self.band_zero_factor <= 1);
+            let phase_stage_sample = self.band_factor[b] <= 1 && (b != 0 || phase_band_zero_sample);
             if self.overshoot_compensation && !self.analytic_pick && phase_stage_sample {
                 let phase = self.phase_stage(0, c, b, v);
                 overshoot[b] = (phase.abs() * scale) as f32 as f64;
@@ -1470,7 +1533,7 @@ impl Run {
         let mut bands_a = [[0.0; BANDS]; MAX_CHANNELS];
         let mut bands_b = [[0.0; BANDS]; MAX_CHANNELS];
         for i in 0..frames {
-            let band_zero_sample = self.band_zero_phase == 0;
+            let band_sample: [bool; BANDS] = core::array::from_fn(|b| self.band_phase[b] == 0);
             let phase_band_zero_sample = self.phase_band_zero_phase == 0;
             let mut detector = [0.0f64; BANDS];
             let mut overshoot = [0.0f64; BANDS];
@@ -1509,16 +1572,20 @@ impl Run {
                     );
                 }
                 let (mut detected, mut overshoot_arm) = self.detect(c, input, phase_band_zero_sample);
-                if self.band_zero_factor > 1 && band_zero_sample && !self.analytic_pick {
-                    detected[0] = (bands_a[c][0].abs() * self.detector_bandwidth[0]) as f32 as f64;
-                    if self.overshoot_compensation && phase_band_zero_sample {
-                        let phase = self.phase_stage(0, c, 0, bands_a[c][0]);
-                        overshoot_arm[0] = (phase.abs() * self.detector_bandwidth[0]) as f32 as f64;
+                if !self.analytic_pick {
+                    for b in 0..BANDS {
+                        if self.band_factor[b] > 1 && band_sample[b] {
+                            detected[b] = (bands_a[c][b].abs() * self.detector_bandwidth[b]) as f32 as f64;
+                            if self.overshoot_compensation && (b != 0 || phase_band_zero_sample) {
+                                let phase = self.phase_stage(0, c, b, bands_a[c][b]);
+                                overshoot_arm[b] = (phase.abs() * self.detector_bandwidth[b]) as f32 as f64;
+                            }
+                        }
                     }
                 }
                 if self.overshoot_compensation && self.analytic_pick {
                     for b in 0..BANDS {
-                        if b == 0 && self.band_zero_factor > 1 && !band_zero_sample {
+                        if self.band_factor[b] > 1 && !band_sample[b] {
                             continue;
                         }
                         let a = self.phase_stage(0, c, b, bands_a[c][b]) as f32;
@@ -1541,7 +1608,7 @@ impl Run {
             }
             let mut gain = [0.0; BANDS];
             for (b, mut p) in detector.into_iter().enumerate() {
-                if b == 0 && self.band_zero_factor > 1 && !band_zero_sample {
+                if self.band_factor[b] > 1 && !band_sample[b] {
                     continue;
                 }
                 if self.overshoot_compensation {
@@ -1572,48 +1639,35 @@ impl Run {
                     self.detector_phase[b] = 0;
                 }
             }
-            let mode4: [Mode4Mix; BANDS] = if self.analytic_pick {
-                core::array::from_fn(|b| {
-                    if b == 0 && self.band_zero_factor > 1 && !band_zero_sample {
-                        Mode4Mix::default()
-                    } else {
-                        self.mode4_gain[b].step(gain[b])
-                    }
-                })
-            } else {
-                core::array::from_fn(|b| {
-                    if b == 0 && self.band_zero_factor > 1 && !band_zero_sample {
-                        Mode4Mix::default()
-                    } else {
-                        self.mode4_gain[b].step(gain[b])
-                    }
-                })
-            };
+            let mode4: [Mode4Mix; BANDS] = core::array::from_fn(|b| {
+                if self.band_factor[b] > 1 && !band_sample[b] {
+                    Mode4Mix::default()
+                } else {
+                    self.mode4_gain[b].step(gain[b])
+                }
+            });
             for c in 0..n {
                 let mut processed = [0.0; BANDS];
                 for b in 0..BANDS {
                     processed[b] = if self.analytic_pick {
-                        let output = if b == 0 && self.band_zero_factor > 1 && !band_zero_sample {
+                        let output = if self.band_factor[b] > 1 && !band_sample[b] {
                             0.0
                         } else if b + 1 == BANDS {
                             mode4[b].apply_real(bands_a[c][b], bands_b[c][b])
                         } else {
                             mode4[b].apply(bands_a[c][b], bands_b[c][b])
                         };
-                        let scale =
-                            if b == 0 && self.band_zero_factor > 1 { self.band_zero_factor as f64 } else { 1.0 };
+                        let scale = if self.band_factor[b] > 1 { self.band_factor[b] as f64 } else { 1.0 };
                         Self::saturate(self.band[b].saturation, output) * scale
-                    } else {
-                        if b == 0 && self.band_zero_factor > 1 {
-                            if band_zero_sample {
-                                Self::band_output(self.band[b].saturation, mode4[b].real_gain(), bands_a[c][b])
-                                    * self.band_zero_factor as f64
-                            } else {
-                                0.0
-                            }
-                        } else {
+                    } else if self.band_factor[b] > 1 {
+                        if band_sample[b] {
                             Self::band_output(self.band[b].saturation, mode4[b].real_gain(), bands_a[c][b])
+                                * self.band_factor[b] as f64
+                        } else {
+                            0.0
                         }
+                    } else {
+                        Self::band_output(self.band[b].saturation, mode4[b].real_gain(), bands_a[c][b])
                     };
                 }
                 let mut y =
@@ -1634,11 +1688,13 @@ impl Run {
             if self.env.iter().any(|v| !v.is_finite()) {
                 self.env = [0.0; BANDS];
             }
-            self.band_zero_phase += 1;
-            if self.band_zero_phase == self.band_zero_factor {
-                self.band_zero_phase = 0;
+            for b in 0..BANDS {
+                self.band_phase[b] += 1;
+                if self.band_phase[b] == self.band_factor[b] {
+                    self.band_phase[b] = 0;
+                }
             }
-            if self.analytic_pick || self.band_zero_factor == 1 || band_zero_sample {
+            if self.analytic_pick || self.band_factor[0] == 1 || band_sample[0] {
                 self.phase_band_zero_phase += 1;
                 if self.phase_band_zero_phase == self.phase_band_zero_factor {
                     self.phase_band_zero_phase = 0;
@@ -1906,21 +1962,21 @@ mod tests {
         // Keep only the small observable state on the debug test stack.
         let cadence = |p: &Params, fs: f64| {
             let run = alloc::boxed::Box::new(Run::new(p, fs, 1));
-            (run.detector_factor, run.detector_window, run.release, run.band_zero_factor, run.analytic_pick)
+            (run.detector_factor, run.detector_window, run.release, run.band_factor, run.analytic_pick)
         };
         let p0 = params();
-        let (factor, window, release, band_zero_factor, _) = cadence(&p0, 48_000.0);
+        let (factor, window, release, band_factor, _) = cadence(&p0, 48_000.0);
         assert_eq!(factor, [8; BANDS]);
-        assert_eq!(band_zero_factor, 11);
+        assert_eq!(band_factor, [11, 1, 1, 1]);
         assert_eq!(window, [1, 13, 13, 13]);
         for b in 0..BANDS {
-            let rate = if b == 0 { 48_000.0 / band_zero_factor as f64 } else { 48_000.0 };
+            let rate = 48_000.0 / band_factor[b] as f64;
             let embedded_fs = rate / factor[b] as f64;
             assert!((release[b] - libm::exp(-1.0 / (p0.release_s * embedded_fs))).abs() < 1e-12);
         }
-        let (_, window, _, band_zero_factor, _) = cadence(&p0, 96_000.0);
-        assert_eq!(band_zero_factor, 23);
-        assert_eq!(window, [1, 25, 25, 25]);
+        let (_, window, _, band_factor, _) = cadence(&p0, 96_000.0);
+        assert_eq!(band_factor, [23, 3, 1, 1]);
+        assert_eq!(window, [1, 9, 25, 25]);
 
         let mut p = params();
         p.algorithm = 3;
@@ -1943,6 +1999,17 @@ mod tests {
         // updates.
         assert_eq!(window, [1, 13, 13, 13]);
         assert!(!analytic_pick);
+        // macOS 27, algorithm 3: automation keeps the per-band cadence.
+        let mut automated27 = automated;
+        automated27.algorithm = 3;
+        automated27.render_quality = 1;
+        automated27.selected_rate_band_zero = false;
+        let (factor, window, _, band_factor, _) = cadence(&automated27, 48_000.0);
+        assert_eq!((factor, window, band_factor), ([1, 2, 4, 4], [481, 193, 25, 13], [1; BANDS]));
+        assert!(!alloc::boxed::Box::new(Run::new(&automated27, 48_000.0, 1)).band_zero_pick_lag);
+        // The 25G83 law keeps the eight-frame pick and its 2 ms window.
+        automated27.selected_rate_band_zero = true;
+        assert_eq!(cadence(&automated27, 48_000.0).0, [8; BANDS]);
         assert!(alloc::boxed::Box::new(Run::new(&automated, 48_000.0, 1)).band_zero_pick_lag);
         assert!(!alloc::boxed::Box::new(Run::new(&p, 48_000.0, 1)).band_zero_pick_lag);
 
@@ -1979,6 +2046,67 @@ mod tests {
         assert_eq!(band_zero_factor(&p, 48_000.0), 11);
         p.algorithm = 2;
         assert_eq!(band_zero_factor(&p, 48_000.0), 1);
+    }
+
+    #[test]
+    fn algorithm_zero_reduces_higher_bounded_bands_by_the_same_budget() {
+        let mut p = params();
+        p.algorithm = 0;
+        p.render_quality = 1;
+        p.crossover_hz = [260.0, 1050.0, 5850.0];
+        p.crossover_order = [4.0, 6.0, 4.0];
+        assert_eq!(band_rate_factors(&p, 48_000.0), [5, 3, 1, 1]);
+
+        p.band[1].mode = BandMode::Pass;
+        assert_eq!(band_rate_factors(&p, 48_000.0), [5, 1, 1, 1]);
+
+        p.band[1].mode = BandMode::Active;
+        p.render_quality = 0;
+        p.crossover_hz = [260.0, 1050.0, 2000.0];
+        p.crossover_order = [4.0, 6.0, 6.0];
+        assert_eq!(band_rate_factors(&p, 48_000.0), [9, 4, 2, 1]);
+
+        p.algorithm = 1;
+        assert_eq!(band_rate_factors(&p, 48_000.0), [1, 1, 1, 1]);
+    }
+
+    #[test]
+    fn band_zero_gain_lead_only_on_automated_per_band_cadence() {
+        let mut p = params();
+        p.algorithm = 3;
+        p.render_quality = 1;
+        p.selected_rate_band_zero = false;
+        p.crossover_hz = [150.0, 975.0, 9000.0];
+        // No threshold automation: full window.
+        assert_eq!(band_zero_gain_lead(&p, 48_000.0), 0);
+        p.threshold_automation[0].count = 2;
+        p.threshold_automation[0].points[..2].copy_from_slice(&[
+            AutomationPoint { input: -64.0, value: -30.0 },
+            AutomationPoint { input: 0.0, value: -20.0 },
+        ]);
+        // The automated pick's budget: factors 3/8/15/23 at orders 6/8/10/12.
+        for (order, lead) in [(6.0, 2), (8.0, 7), (9.0, 14), (10.0, 14), (12.0, 22)] {
+            p.crossover_order[0] = order;
+            assert_eq!(band_zero_gain_lead(&p, 48_000.0), lead, "order {order}");
+        }
+        // A shallow edge needs no reduced rate, so no lead.
+        p.crossover_order[0] = 4.0;
+        p.crossover_hz[0] = 400.0;
+        assert_eq!(band_zero_gain_lead(&p, 48_000.0), 0);
+        p.crossover_order[0] = 10.0;
+        p.crossover_hz[0] = 150.0;
+        // The eight-frame automated pick (25G83 units) and algorithms 0-2 keep the full window.
+        p.selected_rate_band_zero = true;
+        assert_eq!(band_zero_gain_lead(&p, 48_000.0), 0);
+        p.selected_rate_band_zero = false;
+        p.algorithm = 2;
+        assert_eq!(band_zero_gain_lead(&p, 48_000.0), 0);
+        // A zero lead is the ordinary interpolator.
+        let a = GainSrc::new(1, 48_000.0);
+        let b = GainSrc::shortened(1, 48_000.0, 0);
+        assert_eq!(a.len, b.len);
+        assert_eq!(a.taps[..a.len], b.taps[..b.len]);
+        assert_eq!(GainSrc::shortened(1, 48_000.0, 14).len, 34);
     }
 
     #[test]
@@ -2046,9 +2174,11 @@ mod tests {
             assert_eq!(Run::new(&p, 48_000.0, 1).band_zero_pick_lag, expected == 1, "order {order}");
         }
 
+        // macOS 27 keeps the per-band cadence: no band-zero reduction and
+        // no eight-frame pick lag.
         p.selected_rate_band_zero = false;
         assert_eq!(band_zero_factor(&p, 48_000.0), 1);
-        assert!(Run::new(&p, 48_000.0, 1).band_zero_pick_lag);
+        assert!(!Run::new(&p, 48_000.0, 1).band_zero_pick_lag);
         p.selected_rate_band_zero = true;
 
         p.render_quality = 2;
@@ -2212,12 +2342,14 @@ mod tests {
         assert!(lift(1, 260.0) > lift(1, 550.0));
         assert!(lift(3, 9000.0) > lift(3, 16_000.0));
 
-        // A band takes both of its peaks from the order of its upper edge.
+        // A band takes both of its peaks from the order of its upper edge,
+        // designed at that band's actual detector rate.
         let mut q = p;
         q.crossover_order = [4.0, 8.0, 4.0];
         let mixed = Run::new(&q, 48_000.0, 1);
+        assert_eq!(mixed.band_factor[1], 5);
         let r = phase_edge_ratio(8.0);
-        let expected = phase_peak(8.0, q.crossover_hz[0] / r, 48_000.0);
+        let expected = phase_peak(8.0, q.crossover_hz[0] / r, 48_000.0 / mixed.band_factor[1] as f64);
         let got = mixed.phase_path[1].section[0];
         assert_eq!([got.b0, got.a1, got.a2], [expected.b0, expected.a1, expected.a2]);
 

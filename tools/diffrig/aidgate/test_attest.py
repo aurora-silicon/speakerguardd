@@ -107,6 +107,51 @@ class Verdicts(unittest.TestCase):
         self.assertEqual(v["verdict"], "pass", v)
         self.assertNotIn("chaotic_cells", v)
 
+    def test_chaotic_tone_cell_is_held_to_its_program_tone(self):
+        # (delta dB, macOS RMS, (tone dB, macOS tone RMS, v2 RMS)); synthetic numbers only
+        peak = 0.5                          # -6 dBFS lane peak
+        deep = 10 ** (-67 / 20)             # the cell: -67 dBFS, mostly residue
+        tone = 10 ** (-79 / 20)             # its program tone: 73 dB under the peak, resolved
+        lost = 10 ** (-140 / 20)            # a tone 134 dB under the peak: residue itself
+        ok = {"seg": "pink_-30", "lane": 0, "louder": 0.01, "quieter": -0.01, "floor_quieter": None,
+              "chaotic": None}
+        # residue 2.3 dB louder, outside a 1.9 dB spread, but the tone matches: passes, reported
+        c = attest.cell("tone_4000_0", 0, [(2.30, deep, (0.02, tone, deep * 1.3))], peak, 1.9)
+        v = attest.verdict([ok, c])
+        self.assertEqual(v["verdict"], "pass", v)
+        self.assertEqual(v["tone_cells"], 1)
+        self.assertIsNone(c["chaotic"])
+        # the tone itself off by more than the ordinary tolerance: refused, louder or quieter
+        for t in (0.30, -1.20):
+            v = attest.verdict([ok, attest.cell("tone_4000_0", 0, [(0.10, deep, (t, tone, deep))], peak, 1.9)])
+            self.assertEqual(v["verdict"], "refused", (t, v))
+        # v2's whole level climbs out of the chaotic depth: the whole measurement, ordinary tolerance
+        loud = 10 ** (-55 / 20)
+        v = attest.verdict([ok, attest.cell("tone_4000_0", 0, [(12.0, deep, (0.0, tone, loud))], peak, 1.9)])
+        self.assertEqual(v["verdict"], "refused", v)
+        # a tone too deep to resolve keeps the spread rule
+        v = attest.verdict([ok, attest.cell("tone_4000_0", 0, [(2.30, deep, (0.0, lost, deep))], peak, 1.9)])
+        self.assertEqual(v["verdict"], "refused", v)
+        v = attest.verdict([ok, attest.cell("tone_4000_0", 0, [(1.80, deep, (9.0, lost, deep))], peak, 1.9)])
+        self.assertEqual(v["verdict"], "pass", v)
+        # a main-band cell is unaffected by its tone
+        main = 10 ** (-20 / 20)
+        v = attest.verdict([ok, attest.cell("tone_4000_0", 0, [(0.30, main, (0.0, main, main))], peak, None)])
+        self.assertEqual(v["verdict"], "refused", v)
+
+    def test_tone_part_measures_the_segment_frequency(self):
+        import numpy as np
+        t = np.arange(24000) / attest.FS
+        x = 0.01 * np.sin(2 * np.pi * 4000 * t) + 0.05 * np.sin(2 * np.pi * 60 * t)
+        y = 0.0102 * np.sin(2 * np.pi * 4000 * t + 0.3) + 0.08 * np.sin(2 * np.pi * 61 * t)
+        db, tx, ry = attest.tone_part(x, y, 4000.0, np)
+        self.assertAlmostEqual(db, 20 * np.log10(1.02), places=3)
+        self.assertAlmostEqual(tx, 0.01 / np.sqrt(2), places=5)
+        self.assertGreater(ry, 0.05)
+        self.assertEqual(attest.tone_hz({"name": "tone_31.5_-12", "kind": "steady"}), 31.5)
+        self.assertIsNone(attest.tone_hz({"name": "pink_-30", "kind": "steady"}))
+        self.assertIsNone(attest.tone_hz({"name": "step_down_2000", "kind": "dynamic"}))
+
     def test_nothing_measured_is_refused(self):
         self.assertEqual(attest.verdict([])["verdict"], "refused")
 

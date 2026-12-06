@@ -158,3 +158,23 @@ fn xtc_startup_and_reset_do_not_allocate() {
     run.reset();
     assert_eq!(allocs(), before, "XTC allocated while selecting the restored filter");
 }
+
+#[test]
+fn spatial_engine_process_and_reset_do_not_allocate() {
+    use sgv2_core::spatial::{Engine, Params, CHANNELS, CH_FL, CH_FR, CH_SL};
+    let mut engine = Engine::new(Params::standard(48_000)).unwrap();
+    for frames in [1usize, 7, 31, 512, 1024] {
+        let mut ins_buf: [Vec<f32>; CHANNELS] = std::array::from_fn(|_| vec![0.0; frames]);
+        ins_buf[CH_FL].fill(0.25);
+        ins_buf[CH_FR].fill(-0.25);
+        ins_buf[CH_SL].fill(0.1);
+        let ins: [&[f32]; CHANNELS] = std::array::from_fn(|c| ins_buf[c].as_slice());
+        let (mut l, mut r) = (vec![0.0; frames], vec![0.0; frames]);
+        let before = allocs();
+        engine.process(&ins, &mut [&mut l[..], &mut r[..]], frames);
+        assert_eq!(allocs(), before, "spatial engine allocated at {frames} frames");
+    }
+    let before = allocs();
+    engine.reset();
+    assert_eq!(allocs(), before, "spatial engine allocated in reset");
+}

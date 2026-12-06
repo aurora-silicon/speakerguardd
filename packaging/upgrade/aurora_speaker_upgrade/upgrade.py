@@ -1,11 +1,9 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 The Aurora Silicon Contributors
-"""aurora-speaker-upgrade: move this Mac's speakers from the legacy
-protection (speakersafetyd, speakerguardd 0.1) to speakerguardd v2, with
-this Mac's own tuning, and back.
+"""aurora-speaker-upgrade: put this Mac's speakers on speakerguardd v2,
+with this Mac's own tuning.
 
     aurora-speaker-upgrade [run] [--ipsw URL] [--no-switch]
-    aurora-speaker-upgrade --revert [--purge]
     aurora-speaker-upgrade --check [--json FILE]                (dry run: /run only, nothing stored or switched)
     aurora-speaker-upgrade status
     aurora-speaker-upgrade collect --out DIR                   (no switch; for checks)
@@ -16,23 +14,32 @@ this Mac's own tuning, and back.
    safety stack's), read by HTTP ranges (ipsw.py). Never from an installed
    macOS, an older bundle or another build; no restore image, no bundle.
    Only this unit's own values come from the Mac (unit.py: the ADT, the
-   boot chain's speaker ID, and the speaker ID and lsm2 readback of this
-   unit's installer bundle when they fit). Nothing is guessed.
+   boot chain's speaker ID, and this unit's installer speaker ID fallback
+   when the boot chain lacks one). Short lsm2 presets are filled on Linux
+   directly from the pinned restore image's AudioDSP component. Nothing is
+   guessed.
 2. It is stored root-only in /var/lib/aurora-speaker-upgrade (0700), never
    packaged or sent anywhere.
 3. speakerguardd v2 compiles it and its self-check proves it, silently.
 4. Only on a pass, the kernel's speaker protection interface switches to v2.
-   The legacy stack stays installed; any failure leaves (or puts) it in
-   charge, and `--revert` goes back to it.
+   Any failure switches nothing and starts no older speaker daemon.
+
+speakerguardd v2 is the only speaker protection. This tool never starts,
+enables or hands the speakers to an older daemon (speakersafetyd,
+speakerguardd 0.1), and never writes the kernel's interface back to the
+volume lock ("Speaker Volume Unlock"). `--revert` (and `--purge`) are gone:
+there is nothing to go back to. They are refused with that reason, and
+nothing changes.
 """
 import argparse
 import contextlib
+import errno
 import fcntl
-import glob
 import hashlib
 import json
 import logging
 import os
+import pwd
 import re
 import shlex
 import shutil
@@ -40,8 +47,9 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 
-from . import collect, ipsw, unit
+from . import collect, fill_provider, ipsw, lsm2_schema, unit
 from .asahi_firmware import aea_ro, apfs_ro
 from .asahi_firmware import audio_tuning
 
@@ -49,20 +57,17 @@ log = logging.getLogger("aurora-speaker-upgrade")
 
 STORE = "/var/lib/aurora-speaker-upgrade"
 LOCK = "/run/aurora-speaker-upgrade.lock"
+SEAT_PENDING = "/run/aurora-speaker-upgrade/seat-pending"
+EXIT_NO_SEAT = 2
 PROVISION_CONF = "/etc/speakerguardd/provision.conf"
 PARAMS = "/var/lib/speakerguardd/params.bin"
 V2_CONF = "/etc/speakerguardd/speakerguardd.conf"
 STATE_V2 = "/var/lib/speakerguardd"
 LIBEXEC = ("/usr/libexec/speakerguardd-v2", "/usr/libexec/speakerguardd")
 INTERFACE_CTL = "Speaker Protection Interface"
-IF_V2, IF_LEGACY = "Speaker Protection", "Speaker Volume Unlock"
+IF_V2, IF_UNLOCK = "Speaker Protection", "Speaker Volume Unlock"
 V2_UNITS = ("speakerguardd-v2.service", "speakerguardd.service")
 GRANT_WAIT_S = 30
-# After a revert restarts the seat user's PipeWire, the older daemon starts
-# once the speaker card's PCMs have kept their state this long
-# (at most PCM_SETTLE_S).
-PCM_SETTLE_S = 10
-PCM_QUIET_S = 1.5
 # The seat user's audio session stops before the kernel's speaker interface
 # switches and starts after it (speakerguardd-provision session-stop,
 # session-start). A session left running across the switch keeps starting
@@ -85,14 +90,32 @@ GATE = "/usr/share/speakerguardd/gate.json"
 MARK = "# aurora-speaker-upgrade: the bundle collected for this Mac"
 
 EXIT_OK, EXIT_REFUSED, EXIT_RETRY, EXIT_ERROR = 0, 1, 2, 3
+# What a refusal leaves: never an older speaker daemon.
+NO_SWITCH = ("nothing switched; no older speaker daemon is started (where speakerguardd v2 does not run, the kernel's "
+             "own limit holds the speakers)")
+REVERT_GONE = ("--revert was removed: speakerguardd v2 is the only speaker protection, so there is no older one to go "
+               "back to. Nothing changed. To stop v2 now: systemctl stop speakerguardd-v2 (speakerguardd upstream); "
+               "the kernel's own limit then holds the speakers")
 
 
 class Refused(Exception):
-    """Stay on (or go back to) the legacy stack."""
+    """No switch; no older speaker daemon is started."""
 
 
 class Retry(Exception):
     """Cannot run now; nothing changed."""
+
+
+class Unreachable(Retry):
+    """The pinned restore image could not be read now (no network yet, DNS,
+    a timeout, a server error): a boot run waits a while for it."""
+
+
+class NoSeatUser(Retry):
+    """No regular user exists or has logged in on seat0 yet (first-run setup
+    wizard or a multi-user Mac before the first login). The boot unit leaves
+    the speakers at the floor without writing refused.json and retries on the
+    first seat0 login."""
 
 
 def say(msg):
@@ -170,43 +193,83 @@ def from_ipsw(identity, a, spid, known, scratch):
     # Reaching Apple is not an answer: no network (a laptop whose Wi-Fi
     # connects only after login), a timeout or a server error is Retry, which
     # leaves no refusal record, so the next boot tries again.
+    provider = getattr(a, "fill_provider", None)
     try:
         vol, rng, build, url = ipsw.open_system(identity.board, url=a.ipsw)
     except ipsw.IpswUnavailable as e:
-        raise Retry(f"the pinned restore image cannot be read now: {e}") from None
+        raise Unreachable(f"the pinned restore image cannot be read now: {e}") from None
     except ipsw.IpswError as e:
         raise collect.CollectError(str(e)) from None
     say(f"macOS {build} restore image ({url.rsplit('/', 1)[-1]}), by ranges")
     st = tempfile.mkdtemp(prefix="stage-", dir=scratch)
     try:
         collect.stage(vol, identity.acoustic, st)
-    except (aea_ro.AeaUnavailable, OSError) as e:
-        raise Retry(f"the pinned restore image cannot be read now: {e}") from None
+    except aea_ro.AeaUnavailable as e:
+        raise Unreachable(f"the pinned restore image cannot be read now: {e}") from None
+    except OSError as e:
+        if local_failure(e):
+            raise Retry(f"staging the restore image's files failed on this Mac: {e}") from None
+        raise Unreachable(f"the pinned restore image cannot be read now: {e}") from None
     except (aea_ro.AeaError, apfs_ro.ApfsError) as e:
         raise collect.CollectError(f"macOS {build} restore image: {e}") from None
     b, sysbuild = collect.collect(st, identity, spid, known)
     if sysbuild != build:
         raise collect.CollectError(f"the restore image's System volume is macOS {sysbuild}, not {build}")
+    component = collect.component_sha256(st)
+    prov = {"source": url.rsplit("/", 1)[-1], "macos_build": sysbuild}
+    if collect.lsm2_fill.needs_fill(b):
+        try:
+            derived = fill_provider.derive(b, collect.audiodsp_path(st), component, provider=provider)
+        except fill_provider.FillError as e:
+            raise collect.CollectError(f"Linux lsm2 fill derivation failed: {e}") from None
+        if derived is not None:
+            b = collect.attach_fill(b, derived, component)
+            active = fill_provider.default_provider() if provider is None else provider
+            prov["lsm2_fill_from"] = getattr(active, "name", "ipsw")
     say(f"{rng.fetched >> 20} MiB fetched from Apple")
-    return b, {"source": url.rsplit("/", 1)[-1], "macos_build": sysbuild}, collect.component_sha256(st)
+    return b, prov, component
 
 
-def with_fill(identity, b, component, dirs):
-    """b with this unit's lsm2 readback when its short presets need one
-    (collect.attach_fill decides whether it fits); refuses without one."""
+def require_fill(b, fill_from=None):
+    """Verify short lsm2 presets carry their IPSW-derived fill; refuse without
+    reading any macOS or installer readback."""
     m = json.loads(b[audio_tuning.MANIFEST])
     if not collect.lsm2_fill.needs_fill(b) or m.get("lsm2_param_fill") is not None:
-        return b, None
-    reasons = []
-    for d, fill in unit.installer_fill(identity, m.get("aid"), dirs):
+        return b, fill_from
+    raise Refused(f"{m.get('aid')} has short lsm2 presets and no IPSW lsm2 parameter fill was derived "
+                  f"from the pinned macOS {m.get('macos_build')} restore image. The speakers stay as they are")
+
+
+# A write or open failing on this Mac (the staging directory on /run is full,
+# read-only or not ours) is no network outage: retrying it for minutes only
+# repeats it.
+LOCAL_ERRNOS = frozenset({errno.ENOSPC, errno.EDQUOT, errno.EROFS, errno.EACCES, errno.EPERM,
+                          errno.EMFILE, errno.ENFILE, errno.ENOMEM})
+
+
+def local_failure(e):
+    """Whether an OSError from staging is this Mac's own (not the network)."""
+    return not isinstance(e, urllib.error.URLError) and e.errno in LOCAL_ERRNOS
+
+
+def acquire_waiting(identity, a, wait, sleep=time.sleep, clock=time.monotonic):
+    """acquire(), starting a new attempt every 5 s while the pinned restore
+    image cannot be reached, as long as the attempt starts within `wait`
+    seconds (the last attempt itself is bounded by the reader's HTTP
+    timeouts, not by `wait`). Anything else (a refusal, a
+    retry for another reason) is passed on at once."""
+    deadline = clock() + wait
+    while True:
         try:
-            return collect.attach_fill(b, fill, component), d
-        except collect.CollectError as e:
-            reasons.append(f"{d}: {e}")
-    raise Refused(f"{m.get('aid')} has short lsm2 presets, which need the parameter readback the installer "
-                  f"takes on this Mac's macOS {m.get('macos_build')} from the same files; "
-                  + ("; ".join(reasons) if reasons else "this unit's installer bundle has none")
-                  + ". The speakers stay as they are")
+            return acquire(identity, a)
+        except Unreachable:
+            if clock() + 5 > deadline:
+                raise
+            sleep(5)
+            if clock() > deadline:
+                # A late wake (a suspend, a loaded boot) starts no attempt
+                # after the budget.
+                raise
 
 
 def acquire(identity, a):
@@ -228,7 +291,7 @@ def acquire(identity, a):
     if dropped:
         say(f"the bundle carries {', '.join(dropped)}, which this speakerguardd does not read yet; "
             "it is stored without it")
-    b, fill_from = with_fill(identity, b, component, a.installer_dirs)
+    b, fill_from = require_fill(b, fill_from=prov.get("lsm2_fill_from"))
     m = json.loads(b[audio_tuning.MANIFEST])
     if m.get("unit_id") != identity.unit:
         raise Refused("the bundle does not name this unit")
@@ -338,12 +401,81 @@ def playback_proof(acoustic, paths=None):
     return []
 
 
+def mark_seat_pending(path=None):
+    """Record that this boot's upgrade deferred until the first seat0 login.
+    Lives in /run (root-only 0700/0600) so it clears automatically on reboot."""
+    path = path or SEAT_PENDING
+    d = os.path.dirname(path)
+    if d:
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        os.chmod(d, 0o700)
+    tmp = path + ".new"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(time.strftime("%Y-%m-%dT%H:%M:%S%z") + "\n")
+    os.rename(tmp, path)
+
+
+def clear_seat_pending(path=None):
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(path or SEAT_PENDING)
+
+
+def _uid_range(path="/etc/login.defs"):
+    lo, hi = 1000, 60000
+    try:
+        with open(path) as f:
+            for line in f:
+                p = line.split()
+                if len(p) >= 2 and p[0] in ("UID_MIN", "UID_MAX") and p[1].isdigit():
+                    if p[0] == "UID_MIN":
+                        lo = int(p[1])
+                    else:
+                        hi = int(p[1])
+    except OSError:
+        pass
+    return lo, hi
+
+
+def seat0_user(etc="/etc"):
+    """The regular user of seat0's active session, or None (no session, a
+    greeter, no logind). Matches speakerguardd-provision's seat0_user()."""
+    try:
+        sid = subprocess.run(
+            ["loginctl", "show-seat", "seat0", "--property=ActiveSession", "--value"],
+            capture_output=True, text=True, timeout=10,
+        ).stdout.strip()
+        if not sid:
+            return None
+        out = subprocess.run(
+            ["loginctl", "show-session", sid, "--property=Name", "--property=Class"],
+            capture_output=True, text=True, timeout=10,
+        ).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    props = dict(l.split("=", 1) for l in out.splitlines() if "=" in l)
+    if props.get("Class") != "user":
+        return None
+    try:
+        pw = pwd.getpwnam(props.get("Name", ""))
+    except (KeyError, TypeError):
+        return None
+    lo, hi = _uid_range(os.path.join(etc, "login.defs"))
+    if not (lo <= pw.pw_uid <= hi) or os.path.basename(pw.pw_shell or "") in ("nologin", "false"):
+        return None
+    return pw.pw_name
+
+
 def provision(store, a):
     p = tool("speakerguardd-provision")
     if not p:
         raise Refused("speakerguardd v2 is not installed (no speakerguardd-provision)")
     r = run_v2([p, "run"] + (["--force"] if a.force else []))
     sys.stderr.write(r.stderr[-2000:])
+    if r.returncode == EXIT_NO_SEAT or (r.returncode != 0 and "no seat user:" in r.stderr):
+        raise NoSeatUser(
+            "no seat user yet (the first login on seat0 retries this switch): "
+            "the speakers stay at the kernel's floor until then")
     if r.returncode != 0:
         raise Refused(f"speakerguardd v2 could not compile this Mac's tuning (exit {r.returncode})")
 
@@ -375,9 +507,9 @@ def selfcheck(a, mode=None):
         sys.stderr.write(r.stderr[-3000:])
         if r.returncode != 0:
             raise Refused(f"the silent hardware self-check failed on this kernel (exit {r.returncode}): "
-                          "the legacy protection keeps the speakers")
+                          f"{NO_SWITCH}")
         # The boot did not prepare v2 on a Mac that was not switched yet (the
-        # gate kept the older daemons), and a revert removed the graph:
+        # gate started nothing), and a refusal may have removed the graph:
         # generate it from the record just made and bring the session onto
         # it (as speakerguardd-selfcheck.service's ExecStartPost does at
         # boot), so verify's graph step sees it. The session stopped before
@@ -398,7 +530,7 @@ def selfcheck(a, mode=None):
         return
     if code == 2:
         raise Retry("the self-check cannot run now (a session holds the speakers, or no card): try again later")
-    raise Refused(f"the speaker self-check refused this Mac (exit {code}): the legacy protection keeps the speakers")
+    raise Refused(f"the speaker self-check refused this Mac (exit {code}): {NO_SWITCH}")
 
 
 # --- the kernel interlock (SGUP-KI) -------------------------------------------
@@ -420,13 +552,71 @@ def interface_mode():
         if _has(card, IF_V2):
             return "v2-only", card
     for card in cards:
-        if _has(card, IF_LEGACY):
+        if _has(card, IF_UNLOCK):
             return "legacy-only", card
     return "none", None
 
 
+# How long a boot run waits for the speaker card. The unit is ordered after
+# sound.target, but the card's driver can bind a second after that (J413: the
+# card registered 1 s after the run on a fresh boot), and a run that finds no
+# card waits for the next boot.
+CARD_WAIT_S = 120
+# How long a boot run keeps starting new attempts at the pinned restore
+# image (a retry-start budget: an attempt started inside it runs to the end
+# under the reader's own HTTP timeouts). On a fresh J413 boot
+# network-online.target was reached before DNS answered, and the run gave up
+# until the next boot.
+NET_WAIT_S = 180
+
+
+
+def card_identity(card):
+    """The card's ALSA id (/proc/asound/cardN/id, e.g. AppleJ413), or None
+    when card N is gone. With the number it tells a reprobed or renumbered
+    card from the one a run started on."""
+    try:
+        with open(f"/proc/asound/card{card}/id") as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def same_speaker_card(mode, card, ident):
+    """Retry unless the kernel still serves `mode` on the same card number
+    with the same ALSA id. Called after the restore image fetch, which can
+    take minutes at boot, before anything changes provisioning or the
+    protection switch."""
+    now_mode, now_card = interface_mode()
+    now_ident = card_identity(now_card) if now_card is not None else None
+    if not ident or not now_ident or (now_mode, now_card) != (mode, card) or now_ident != ident:
+        raise Retry(f"the speaker card changed during the fetch (was {mode} on card {card} {ident}, now "
+                    f"{now_mode} on card {now_card} {now_ident}): "
+                    "nothing changed, try again")
+
+
+def wait_interface_mode(wait, dt=None, sleep=time.sleep, clock=time.monotonic):
+    """interface_mode(), waiting up to `wait` seconds for the speaker card
+    while the device tree describes one. A tree with no speaker card is a
+    retry at once with the reason: this kernel's device tree lacks the
+    speaker nodes, so nothing can register until a kernel/DTB update that
+    has them."""
+    deadline = clock() + wait
+    while True:
+        mode, card = interface_mode()
+        if mode != "none":
+            return mode, card
+        if unit.dt_speaker_card(dt) is False:
+            raise Retry("the device tree describes no speaker card (no enabled apple,macaudio node with a "
+                        "Speaker link): this kernel's device tree lacks the speaker amp nodes; the speakers "
+                        "stay at the kernel's own limit until a kernel and boot update that carries them")
+        if clock() >= deadline:
+            raise Retry(f"no speaker card yet (waited {wait:.0f} s)")
+        sleep(0.5)
+
+
 def interface_get(card):
-    """The kernel's current speaker protection interface (IF_V2, IF_LEGACY)
+    """The kernel's current speaker protection interface (IF_V2, IF_UNLOCK)
     on a dual kernel, or None when it cannot be read."""
     r = run(["amixer", "-c", card, "cget", f"name={INTERFACE_CTL}"])
     items = dict(re.findall(r"Item #(\d+) '([^']*)'", r.stdout))
@@ -473,7 +663,11 @@ def v2_unit():
     return V2_UNITS[0]
 
 
-def legacy_units():
+def older_units():
+    """The older speaker daemons' units, where a distribution still has them
+    (speakersafetyd, speakerguardd 0.1). Only ever stopped, never started:
+    on a dual kernel one of them may hold the volume lock and the sense PCM
+    the switch needs."""
     v2 = v2_unit()
     return [u for u in ("speakersafetyd.service", "speakerguardd.service") if u != v2]
 
@@ -521,7 +715,7 @@ def session_stop():
     the speaker interface switches. A unit that will not stop even after
     SIGKILL refuses the switch."""
     if _session("session-stop", SESSION_STOP_LIMIT_S) is False:
-        raise Refused("the seat user's audio session did not stop: the legacy protection keeps the speakers")
+        raise Refused(f"the seat user's audio session did not stop: {NO_SWITCH}")
 
 
 def session_start():
@@ -531,68 +725,10 @@ def session_start():
     _session("session-start", SESSION_START_LIMIT_S)
 
 
-def legacy_wanted():
-    """The older daemons the packaged udev rules start for this Mac's
-    speaker sense PCMs (SYSTEMD_WANTS), exactly as a boot would: speakersafetyd
-    on most Macs, speakerguardd 0.1 where its own rules ask for it (the
-    J700). Never a unit nothing asks for."""
-    want = []
-    for dev in sorted(glob.glob("/dev/snd/pcmC*D*c")):
-        r = run(["udevadm", "info", "--query=property", dev])
-        for line in r.stdout.splitlines():
-            if line.startswith("SYSTEMD_WANTS="):
-                for u in line.split("=", 1)[1].split():
-                    u = u if u.endswith(".service") else u + ".service"
-                    if u in legacy_units() and u not in want:
-                        want.append(u)
-    return want
-
-
-def pcm_states(card):
-    """The state of each substream of the speaker card, playback and
-    capture (the sense PCM), from /proc/asound (closed, SETUP, PREPARED,
-    RUNNING, ...)."""
-    out = {}
-    for f in sorted(glob.glob(f"/proc/asound/{card}/pcm*[pc]/sub*/status")):
-        t = read_text(f) or ""
-        m = re.search(r"(?m)^state:\s*(\S+)", t)
-        out[f] = m.group(1) if m else t.strip()
-    return out
-
-
-def pcm_settle(card, wait=PCM_SETTLE_S, quiet=PCM_QUIET_S):
-    """Waits until the speaker card's PCMs keep their state for
-    `quiet` seconds, at most `wait`. False on a timeout; the caller goes on."""
-    end = time.monotonic() + wait
-    last, since = None, time.monotonic()
-    while True:
-        cur, now = pcm_states(card), time.monotonic()
-        if cur != last:
-            last, since = cur, now
-        elif now - since >= quiet:
-            return True
-        if now >= end:
-            return False
-        time.sleep(0.1)
-
-
-def legacy_start():
-    """Puts the legacy daemon back, the one the packaged udev rules start
-    for the speaker sense PCM; nothing else (on a Mac that is not a J700,
-    speakerguardd 0.1 is installed but not wanted, and fails 78/CONFIG)."""
-    run(["udevadm", "trigger", "--subsystem-match=sound", "--action=change"])
-    run(["udevadm", "settle", "--timeout=10"])
-    units = legacy_wanted()
-    if not units and systemctl("cat", "speakersafetyd.service").returncode == 0:
-        # rules without SYSTEMD_WANTS on the PCM: the distributions' default
-        units = ["speakersafetyd.service"]
-    for u in units:
-        systemctl("reset-failed", u)
-        systemctl("start", "--no-block", u)
-
-
-def legacy_stop():
-    for u in legacy_units():
+def older_stop():
+    """Stops any older speaker daemon that still runs; nothing starts one
+    again."""
+    for u in older_units():
         systemctl("stop", u)
 
 
@@ -629,9 +765,8 @@ def cmd_check(a):
     """A dry run: collect, compile and self-check this Mac's tuning in the
     /run scratch only. Nothing is stored and no configuration is written.
     On a dual kernel, where no hardware record of this kernel exists before
-    a switch, the silent switch test runs into the private root: the older
-    daemon is paused and the interface lent to the test for a few seconds,
-    then both are put back. When speakerguardd v2 already owns the speakers
+    a switch, the silent switch test runs into the private root, with the
+    interface lent to it for a few seconds (check_hardware). When speakerguardd v2 already owns the speakers
     in this boot, the test does not run and the check cannot run (2): a dry
     run never takes the speakers from v2. Exit codes are the self-check's: 0 pass,
     1 refused, 2 cannot run, 3 error."""
@@ -700,9 +835,8 @@ def cmd_check(a):
         if mode == "dual" and "--switch-interface" in h.stdout + h.stderr:
             # No hardware record of this kernel exists before a switch: make
             # one in the private root, the way 'run' does. The silent switch
-            # test needs the speakers for a few seconds: the older daemon is
-            # paused and the interface lent to the test, then both are put
-            # back; nothing is stored outside /run.
+            # test needs the speakers for a few seconds (the interface is lent
+            # to it); nothing is stored outside /run.
             res, detail = check_hardware(sc_tool, card, params, state, conf)
             step("hardware switch test", res, detail)
             if res != "pass":
@@ -741,12 +875,14 @@ def cmd_check(a):
 
 def check_hardware(sc_tool, card, params, state, conf):
     """--check on a dual kernel: the silent switch test into the private
-    state, with the speakers lent to it and given back. ('pass'|'refused'|
-    'cannot-run', detail)."""
-    before = interface_get(card) or IF_LEGACY
-    paused = [u for u in legacy_units() if systemctl("is-active", "-q", u).returncode == 0]
-    for u in paused:
-        systemctl("stop", u)
+    state, with the speakers lent to it. An older speaker daemon that still
+    runs is stopped and stays stopped. The interface goes back to v2's lease
+    only when that is where the test found it; from the volume lock the
+    kernel returns by itself 30 s after the test's lease closes (this tool
+    never writes "Speaker Volume Unlock"). ('pass'|'refused'|'cannot-run',
+    detail)."""
+    before = interface_get(card)
+    older_stop()
     stopped = False
     try:
         session_stop()
@@ -754,14 +890,11 @@ def check_hardware(sc_tool, card, params, state, conf):
         r = run([sc_tool, "run", "--switch-interface", "--force", "--params", params, "--state", state,
                  "--", *v2_tuning_args(conf)])
     finally:
-        # Back to the interface it found, not always the legacy one.
-        with contextlib.suppress(Refused):
-            interface_set(card, before)
+        if before == IF_V2:
+            with contextlib.suppress(Refused):
+                interface_set(card, IF_V2)
         if stopped:
             session_start()
-        for u in paused:
-            systemctl("reset-failed", u)
-            systemctl("start", "--no-block", u)
     if r.returncode == 0:
         return "pass", "silent switch test passed on this kernel (private record)"
     tail = r.stderr.strip()[-800:]
@@ -785,14 +918,12 @@ def _cmd_run(a):
     identity = collect.Identity(a.adt)
     if not identity.matches_dt():
         raise Refused("the Linux device tree and the ADT name different units")
-    mode, card = interface_mode()
-    if mode == "none":
-        raise Retry("no speaker card yet")
+    mode, card = wait_interface_mode(CARD_WAIT_S if getattr(a, "at_boot", False) else 0)
     state = store.state()
     have = store.read_bundle()
     m = json.loads(have[audio_tuning.MANIFEST]) if have else {}
     switched_here = bool(state.get("switched") and have and m.get("unit_id") == identity.unit)
-    if switched_here:
+    if switched_here and not getattr(a, "force", False):
         if (mode != "dual" or read_text(store.interface) == "v2\n") \
                 and (getattr(a, "at_boot", False) or v2_owns_speakers(mode, card)):
             say(f"nothing to do: speakerguardd v2 owns the speakers with {m.get('aid')} from macOS "
@@ -806,13 +937,17 @@ def _cmd_run(a):
             say("switched on record, but speakerguardd v2 does not hold the speakers in this boot: switching again")
     if getattr(a, "at_boot", False) and not switched_here and not playback_proof(identity.acoustic):
         # The boot unit moves a speaker only once protected playback on it
-        # is on record; until then the speakers stay as they are (the legacy
-        # protection, or what the installer set up) and nothing is collected.
+        # is on record; until then the speakers stay as they are (what the
+        # installer set up, or the kernel's own limit) and nothing is collected.
         say(f"AID{identity.acoustic}: no protected playback row (loud step, thermal ramp) is on record "
             "for this speaker yet, so the boot unit leaves the speakers as they are "
             "('aurora-speaker-upgrade run' switches by hand)")
         return EXIT_OK
-    b, prov = acquire(identity, a)
+    ident = card_identity(card)
+    if not ident:
+        raise Retry(f"cannot read the speaker card's ALSA id (card {card}): nothing changed, try again")
+    b, prov = acquire_waiting(identity, a, NET_WAIT_S if getattr(a, "at_boot", False) else 0)
+    same_speaker_card(mode, card, ident)
     store.ensure()
     if not have or digest(have) != digest(b):
         store.put_bundle(b)
@@ -822,32 +957,48 @@ def _cmd_run(a):
     state.update(prov, digest=digest(b), collected=time.strftime("%Y-%m-%dT%H:%M:%S%z"), switched=False)
     store.save(state)
     if a.no_switch:
-        say("collected; --no-switch: the legacy protection keeps the speakers")
+        say("collected; --no-switch: nothing switched")
         return EXIT_OK
     if mode == "legacy-only":
-        raise Refused("this kernel has only the legacy speaker interface, so no switch is possible: the "
-                      "legacy protection keeps the speakers (the bundle is stored; run again on a newer kernel)")
-    write_file(PROVISION_CONF, provision_conf_with(read_text(PROVISION_CONF), store.bundle))
-    since = time.strftime("%Y-%m-%d %H:%M:%S")
-    try:
-        if mode == "dual":
-            legacy_stop()
-        provision(store, a)
-        if mode == "dual":
-            # No session may run across the switch: it would keep starting
-            # the speaker PCM the lease refuses. It starts again on v2's
-            # graph once the self-check made it (selfcheck), or on the
-            # distribution's on a rollback (back_to_legacy).
-            session_stop()
-            # The self-check takes a v2 lease itself: v2 must own the
-            # interface while it runs; the kernel falls back to legacy (from
-            # the floor) 30 s after the last owner closes, and speakerguardd's
-            # ExecStartPre switches it again when the supervisor starts.
-            interface_set(card, IF_V2)
-        selfcheck(a, mode)
-    except (Refused, Retry):
-        back_to_legacy(store, state, mode, card)
-        raise
+        raise Refused("this kernel has no v2 speaker interface, so no switch is possible: no speaker daemon runs "
+                      "and the kernel's own limit holds the speakers (the bundle is stored; run again on a newer kernel)")
+    for attempt in range(2):
+        write_file(PROVISION_CONF, provision_conf_with(read_text(PROVISION_CONF), store.bundle))
+        since = time.strftime("%Y-%m-%d %H:%M:%S")
+        try:
+            if mode == "dual":
+                older_stop()
+            provision(store, a)
+            if mode == "dual":
+                # No session may run across the switch: it would keep starting
+                # the speaker PCM the lease refuses. It starts again on v2's
+                # graph once the self-check made it (selfcheck), or on the
+                # distribution's when the switch does not go through (back_to_floor).
+                session_stop()
+                # The self-check takes a v2 lease itself: v2 must own the
+                # interface while it runs; the kernel falls back to its volume
+                # lock (from the floor) 30 s after the last owner closes, and
+                # speakerguardd's ExecStartPre switches it again when the
+                # supervisor starts.
+                interface_set(card, IF_V2)
+            selfcheck(a, mode)
+            break
+        except NoSeatUser:
+            back_to_floor(store, state, mode, card)
+            if getattr(a, "at_boot", False):
+                mark_seat_pending(getattr(a, "seat_pending", None))
+                # Reconcile after publishing seat-pending: a first login that
+                # landed between provision() and mark_seat_pending() may have
+                # already fired speakerguardd-seat.service before the marker
+                # existed, so check active seat0 once and retry immediately.
+                if attempt == 0 and seat0_user():
+                    say("seat0 user logged in while deferring; retrying now")
+                    continue
+            raise
+        except (Refused, Retry):
+            back_to_floor(store, state, mode, card)
+            clear_seat_pending(getattr(a, "seat_pending", None))
+            raise
     write_file(store.interface, "v2\n", 0o600)
     state["switched"] = True
     store.save(state)
@@ -855,24 +1006,39 @@ def _cmd_run(a):
     systemctl("reset-failed", v2_unit())
     r = systemctl("restart", v2_unit())
     if r.returncode != 0 or not wait_v2_granted(since):
-        back_to_legacy(store, state, mode, card)
-        raise Refused("speakerguardd v2 did not take the speakers within "
-                      f"{GRANT_WAIT_S} s: back on the legacy protection")
+        back_to_floor(store, state, mode, card)
+        clear_seat_pending(getattr(a, "seat_pending", None))
+        raise Refused(f"speakerguardd v2 did not take the speakers within {GRANT_WAIT_S} s: {NO_SWITCH}")
+    clear_seat_pending(getattr(a, "seat_pending", None))
     say(f"done: speakerguardd v2 owns the speakers ({prov.get('aid')}, macOS {prov.get('macos_build')}, "
-        f"{prov.get('source')}); the legacy stack stays installed (aurora-speaker-upgrade --revert)")
+        f"{prov.get('source')})")
     return EXIT_OK
 
 
-def refusal_key(identity):
-    """What a refusal depends on: this unit, the running kernel, and the code
-    and data that judged it (this tool, v2's provisioning and self-check, the
-    parity attestation, the gate data with its playback rows). A new kernel,
-    a v2 update, a new attestation or a new playback row makes the boot unit
-    try again; nothing else does."""
+def refusal_key(identity, installer_dirs=collect.INSTALLER_BUNDLES, store_bundle=None):
+    """Bind a refusal to the running audio stack, installed tuning manifests, and what judged it."""
     h = hashlib.sha256()
     h.update(f"{identity.unit}\0{os.uname().release}\0".encode())
-    for p in [os.path.abspath(__file__), tool("speakerguardd-provision"), tool("speakerguardd-selfcheck"), *PARITY, GATE,
-              ipsw.CATALOG]:
+    # Stage 2 can replace the live speaker DTB without changing uname.
+    # Bind only the audio stack, so unrelated per-boot DT data does not
+    # invalidate a standing refusal.
+    selfcheck_tool = tool("speakerguardd-selfcheck")
+    if selfcheck_tool:
+        try:
+            result = run([selfcheck_tool, "audio-fingerprint"], timeout=10)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        else:
+            fingerprint = result.stdout.strip()
+            if result.returncode == 0 and re.fullmatch(r"[0-9a-f]{16}", fingerprint):
+                h.update(f"audio\0{fingerprint}\0".encode())
+    paths = [os.path.abspath(__file__), os.path.abspath(collect.__file__),
+             os.path.abspath(fill_provider.__file__), os.path.abspath(lsm2_schema.__file__),
+             tool("speakerguardd-provision"), selfcheck_tool, *PARITY, GATE, ipsw.CATALOG]
+    paths.extend(os.path.join(d, audio_tuning.MANIFEST) for d in (installer_dirs or ()))
+    if store_bundle:
+        paths.append(os.path.join(store_bundle, audio_tuning.MANIFEST))
+    for p in paths:
         try:
             with open(p or "", "rb") as f:
                 h.update(hashlib.sha256(f.read()).digest())
@@ -883,15 +1049,15 @@ def refusal_key(identity):
 
 def cmd_run(a):
     """run, plus the boot unit's refusal record: a Mac the self-check (or the
-    collection) refused is not tried again at every boot, which would stop
-    and restart the legacy protection each time for the same answer (a new
+    collection) refused is not tried again at every boot, which would fetch,
+    compile and self-check again each time for the same answer (a new
     pin of restore images counts as new data). The record lives in the
     store and is keyed by refusal_key(); `run` by hand
     always tries again."""
     store = Store(a.store)
     identity = collect.Identity(a.adt)
     record = os.path.join(store.root, "refused.json")
-    key = refusal_key(identity)
+    key = refusal_key(identity, getattr(a, "installer_dirs", collect.INSTALLER_BUNDLES), store.bundle)
     if getattr(a, "at_boot", False):
         try:
             with open(record) as f:
@@ -900,11 +1066,12 @@ def cmd_run(a):
             old = {}
         if old.get("key") == key:
             say(f"refused before for this kernel and this speakerguardd ({old.get('when')}): {old.get('reason')}; "
-                "the legacy protection keeps the speakers (run 'aurora-speaker-upgrade run' to try again)")
+                "nothing switched (run 'aurora-speaker-upgrade run' to try again)")
             return EXIT_OK
     try:
         code = _cmd_run(a)
     except (Refused, collect.CollectError) as e:
+        clear_seat_pending(getattr(a, "seat_pending", None))
         with contextlib.suppress(Exception):
             store.ensure()
             fd = os.open(record, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
@@ -914,6 +1081,7 @@ def cmd_run(a):
                 f.write("\n")
         raise
     if code == EXIT_OK:
+        clear_seat_pending(getattr(a, "seat_pending", None))
         with contextlib.suppress(FileNotFoundError):
             os.unlink(record)
     return code
@@ -927,7 +1095,12 @@ def v2_owns_speakers(mode, card):
     return mode != "dual" or interface_get(card) == IF_V2
 
 
-def back_to_legacy(store, state, mode, card):
+def back_to_floor(store, state, mode, card):
+    """A switch that did not go through: the setting and provisioning's
+    pointer to the bundle go, and on a dual kernel v2 lets the speakers go.
+    No speaker daemon takes over and the interface is not written: the
+    kernel returns to its volume lock by itself 30 s after the last lease
+    closes, at its own limit."""
     with contextlib.suppress(FileNotFoundError):
         os.unlink(store.interface)
     before = state.get("provision_conf_before")
@@ -940,51 +1113,20 @@ def back_to_legacy(store, state, mode, card):
     store.save(state)
     if mode == "dual":
         # The session first (it would keep starting the speaker PCM once v2
-        # releases it), then v2, then the interface; the session starts
-        # again on the distribution's graph. After a session_stop on the
-        # way up this stops nothing and starts what ran before.
+        # releases it), then v2; the session starts again on the
+        # distribution's graph. After a session_stop on the way up this
+        # stops nothing and starts what ran before.
         with contextlib.suppress(Refused):
             session_stop()
         systemctl("stop", v2_unit())
-        with contextlib.suppress(Refused):
-            interface_set(card, IF_LEGACY)
         graph_deactivate()
         session_start()
-        # speakersafetyd reads the sense PCM's rate range and then opens it
-        # at the lowest rate; when the restarted session's WirePlumber opened
-        # the speaker PCM at 48 kHz in between, the open failed on the I2S
-        # rate symmetry (EINVAL) and the daemon panicked and restarted. Wait
-        # for the session to finish opening the speaker first; its ALSA
-        # monitor can also hold the sense PCM for a moment while it starts
-        # (EBUSY), so every PCM of the card counts. (Starting the
-        # daemon before the restart does not work: v2's graph still holds
-        # the sense PCM, EBUSY.)
-        if card:
-            pcm_settle(card)
-        legacy_start()
     else:
-        # A fleet kernel (v2 interface only): the stack that ran before
-        # (speakerguardd v2 with the installer's bundle, or nothing) again.
+        # A fleet kernel (v2 interface only): speakerguardd v2 as it ran
+        # before (with the installer's bundle, where that qualifies), or
+        # nothing.
         if starts_at_boot(v2_unit()):
             systemctl("restart", v2_unit())
-
-
-def cmd_revert(a):
-    store = Store(a.store)
-    state = store.state()
-    if not state and not os.path.exists(store.root):
-        say("nothing to revert: this Mac was never upgraded")
-        return EXIT_OK
-    mode, card = interface_mode()
-    back_to_legacy(store, state, mode, card)
-    if a.purge:
-        collect.rmtree(store.root)
-        say(f"reverted; {store.root} removed")
-    else:
-        state.pop("provision_conf_before", None)
-        store.save(state)
-        say("reverted: the legacy protection owns the speakers (the collected bundle is kept; --purge removes it)")
-    return EXIT_OK
 
 
 def cmd_status(a):
@@ -996,8 +1138,9 @@ def cmd_status(a):
     fill_needed = bool(b) and collect.lsm2_fill.needs_fill(b) and m.get("lsm2_param_fill") is None
     print(json.dumps({"lsm2_fill": "needed, not present" if fill_needed
                       else "present" if m.get("lsm2_param_fill") is not None else "not required",
-                      "lsm2_fill_next": "the installer's readback on this Mac's macOS, from the pinned build"
+                      "lsm2_fill_next": "run 'sudo aurora-speaker-upgrade run --force' to derive the fill from the pinned restore image"
                       if fill_needed else None,
+                      "lsm2_fill_source": st.get("lsm2_fill_from"),
                       "kernel_interface": mode, "switched": bool(st.get("switched")),
                       "setting": (read_text(store.interface) or "").strip() or None,
                       "source": st.get("source"), "aid": m.get("aid"), "macos_build": m.get("macos_build"),
@@ -1040,11 +1183,12 @@ def main(argv=None):
     ap = argparse.ArgumentParser(prog="aurora-speaker-upgrade", description=__doc__.split("\n\n")[0])
     ap.add_argument("cmd", nargs="?", default="run",
                     choices=["run", "check", "collect", "status", "interface-apply", "revert"])
-    ap.add_argument("--revert", action="store_true", help="go back to the legacy protection")
+    # Gone (no older protection to go back to); refused with the reason.
+    ap.add_argument("--revert", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--check", action="store_true",
                     help="dry run: collect, compile and self-check in /run only; nothing stored or switched")
     ap.add_argument("--json", help="--check: write the result here")
-    ap.add_argument("--purge", action="store_true", help="with --revert: remove the stored bundle")
+    ap.add_argument("--purge", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--ipsw", help="read the pinned restore image from this address (a mirror); "
                     "its build must still be a pinned one")
     ap.add_argument("--no-switch", action="store_true", help="collect and store only")
@@ -1053,18 +1197,20 @@ def main(argv=None):
     ap.add_argument("--force", action="store_true", help="recompile even if bound")
     ap.add_argument("--out", help="collect: the directory to write the bundle to (must not exist)")
     ap.add_argument("--store", default=STORE)
-    ap.add_argument("--adt", help="the ADT (default: the boot chain's 'adt' MTD partition)")
+    ap.add_argument("--adt", help="the ADT (default: /sys/firmware/apple/adt or the 'adt' MTD partition)")
     ap.add_argument("--installer-dir", action="append", dest="installer_dirs")
     ap.add_argument("--chosen", default=collect.CHOSEN_SPID)
     ap.add_argument("--scratch", default=None)
+    ap.add_argument("--seat-pending", default=SEAT_PENDING, help=argparse.SUPPRESS)
     ap.add_argument("-v", "--verbose", action="store_true")
     ap.add_argument(ACK_FLAG, dest="i_understand_preview", action="store_true",
                     help=argparse.SUPPRESS)
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO if a.verbose else logging.WARNING,
                         format="aurora-speaker-upgrade: %(message)s")
-    if a.revert:
-        a.cmd = "revert"
+    if a.revert or a.purge or a.cmd == "revert":
+        say(f"REFUSED: {REVERT_GONE}")
+        return EXIT_REFUSED
     if a.check:
         a.cmd = "check"
     a.installer_dirs = a.installer_dirs or list(collect.INSTALLER_BUNDLES)
@@ -1077,14 +1223,20 @@ def main(argv=None):
         ap.error("collect needs --out")
     os.umask(0o077)
     cmds = {"run": cmd_run, "check": cmd_check, "collect": cmd_collect, "status": cmd_status,
-            "interface-apply": cmd_interface_apply, "revert": cmd_revert}
+            "interface-apply": cmd_interface_apply}
     try:
         if a.cmd in ("status", "interface-apply"):
             # Never behind the lock: status only reads, and interface-apply
             # only repeats the gate's switch; neither waits for a run.
             return cmds[a.cmd](a)
         with locked():
-            return cmds[a.cmd](a)
+            try:
+                return cmds[a.cmd](a)
+            finally:
+                # Only the lock holder owns the scratch directory: a run
+                # refused at the lock leaves the running one's files alone.
+                if a.cmd in ("run", "collect", "check"):
+                    collect.rmtree(a.scratch)
     except Refused as e:
         say(f"REFUSED: {e}")
         return EXIT_REFUSED
@@ -1097,6 +1249,3 @@ def main(argv=None):
     except Exception as e:
         say(f"internal error ({type(e).__name__}): {e}; nothing switched")
         return EXIT_ERROR
-    finally:
-        if a.cmd in ("run", "collect", "check"):
-            collect.rmtree(a.scratch)

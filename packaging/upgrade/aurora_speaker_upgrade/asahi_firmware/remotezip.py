@@ -8,8 +8,10 @@ megabytes out of a 19 GB IPSW without downloading it.
     remotezip.py URL list
 """
 import http.client
+import re
 import struct
 import sys
+import urllib.error
 import urllib.request
 import zlib
 
@@ -24,6 +26,48 @@ class RemoteZipUnavailable(RemoteZipError):
     """A range could not be transferred completely."""
 
 
+def _header(headers, name):
+    if headers is None:
+        return None
+    val = headers.get(name)
+    if val is not None:
+        return val
+    low = name.lower()
+    for k, v in headers.items():
+        if k.lower() == low:
+            return v
+    return None
+
+
+def _accepts_bytes(header):
+    """Return True if Accept-Ranges advertises bytes, False if it excludes
+    bytes (e.g. 'none'), or None if the header is absent/empty."""
+    if not header:
+        return None
+    units = {u.strip().lower() for u in header.split(",") if u.strip()}
+    if not units:
+        return None
+    return "none" not in units and "bytes" in units
+
+
+_CONTENT_RANGE_RE = re.compile(r"bytes ([0-9]+)-([0-9]+)/([0-9]+)\Z", re.ASCII | re.IGNORECASE)
+
+
+def _content_range_matches(header, lo, hi, total):
+    """Return True if Content-Range (RFC 9110 §14.4) numerically matches
+    bytes lo-hi/total with valid non-negative ASCII decimal fields."""
+    if not isinstance(header, str):
+        return False
+    m = _CONTENT_RANGE_RE.match(header.strip(" \t"))
+    if m is None:
+        return False
+    try:
+        start, end, length = (int(g) for g in m.groups())
+    except ValueError:
+        return False
+    return 0 <= start <= end < length and (start, end, length) == (lo, hi, total)
+
+
 class RemoteFile:
     """A read-only, range-fetched file with a small block cache."""
 
@@ -31,25 +75,78 @@ class RemoteFile:
 
     def __init__(self, url, timeout=60):
         self.url, self.timeout = url, timeout
-        req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": UA})
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            self.size = int(r.headers["Content-Length"])
-            if r.headers.get("Accept-Ranges", "") != "bytes":
-                raise RemoteZipError("the server does not serve byte ranges")
         self.cache = {}
         self.fetched = 0
+        req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": UA})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            cl = _header(r.headers, "Content-Length")
+            if cl is None:
+                raise RemoteZipError("missing Content-Length")
+            try:
+                self.size = int(cl)
+            except ValueError as e:
+                raise RemoteZipError("invalid Content-Length") from e
+            if self.size < 0:
+                raise RemoteZipError("invalid Content-Length")
+            accepts = _accepts_bytes(_header(r.headers, "Accept-Ranges"))
+        if accepts is False:
+            raise RemoteZipError("the server does not serve byte ranges")
+        if accepts is None:
+            self._probe_ranges()
+
+    def _probe_ranges(self):
+        if self.size <= 0:
+            raise RemoteZipError("the server does not serve byte ranges")
+        req = urllib.request.Request(
+            self.url,
+            headers={"User-Agent": UA, "Range": "bytes=0-0", "Accept-Encoding": "identity"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as r:
+                status = getattr(r, "status", None)
+                headers = getattr(r, "headers", None)
+                cr = _header(headers, "Content-Range")
+                ce = (_header(headers, "Content-Encoding") or "identity").strip().lower()
+                if status != 206 or not _content_range_matches(cr, 0, 0, self.size) or ce != "identity":
+                    raise RemoteZipError("the server does not serve byte ranges")
+                data = r.read(2)
+        except urllib.error.HTTPError as e:
+            if e.code == 416:
+                e.close()
+                raise RemoteZipError("the server does not serve byte ranges") from e
+            raise
+        except http.client.IncompleteRead as e:
+            raise RemoteZipUnavailable(f"range probe failed: {e}") from e
+        if len(data) == 0:
+            raise RemoteZipUnavailable("short range response")
+        if len(data) != 1:
+            raise RemoteZipError("the server does not serve byte ranges")
+        self.fetched += 1
 
     def _block(self, i):
         if i not in self.cache:
             lo = i * self.BLOCK
             hi = min(self.size, lo + self.BLOCK) - 1
-            req = urllib.request.Request(self.url, headers={"User-Agent": UA, "Range": f"bytes={lo}-{hi}"})
+            want = hi - lo + 1
+            req = urllib.request.Request(
+                self.url,
+                headers={"User-Agent": UA, "Range": f"bytes={lo}-{hi}", "Accept-Encoding": "identity"},
+            )
             for attempt in range(4):
                 try:
                     with urllib.request.urlopen(req, timeout=self.timeout) as r:
-                        data = r.read()
-                    if len(data) != hi - lo + 1:
+                        status = getattr(r, "status", None)
+                        if status is not None:
+                            headers = getattr(r, "headers", None)
+                            cr = _header(headers, "Content-Range")
+                            ce = (_header(headers, "Content-Encoding") or "identity").strip().lower()
+                            if status != 206 or not _content_range_matches(cr, lo, hi, self.size) or ce != "identity":
+                                raise RemoteZipError("the server does not serve byte ranges")
+                        data = r.read(want + 1)
+                    if len(data) < want:
                         raise RemoteZipUnavailable("short range response")
+                    if len(data) != want:
+                        raise RemoteZipError("the server does not serve byte ranges")
                     break
                 except (OSError, http.client.IncompleteRead, RemoteZipUnavailable) as e:
                     if attempt == 3:

@@ -6,7 +6,11 @@
 //! ```text
 //! aurora-speaker-tuning dump     [--json] [--speaker-id N] [SOURCE]
 //! aurora-speaker-tuning validate [--json] [--speaker-id N] [SOURCE]
+//! aurora-speaker-tuning mechanisms [--json] [--speaker-id N] [SOURCE]
+//!       (list every protection mechanism the engine payload cannot represent: exit 0 none, 1 refused)
 //! aurora-speaker-tuning compile  [--speaker-id N] [--board B [--unit-id U | --unit-id-file F]] [--development] [--voicing-pre] [--prestage identity|tuning] [SOURCE | --bundle PATH] -o BLOB
+//! aurora-speaker-tuning mic-compile [--board B [--unit-id U | --unit-id-file F]] [--development] [--allow-partial] [--report JSON] [SOURCE | --bundle PATH] -o BLOB
+//!       (the built-in microphone chain, `mic`: exit 0 written, 1 refused)
 //! aurora-speaker-tuning identify [--json] [SOURCE]   (the bundle's identity, for provisioning)
 //! aurora-speaker-tuning blob     BLOB [BLOB]     (decode; with two, diff field by field)
 //! aurora-speaker-tuning units    [--json]
@@ -24,9 +28,10 @@
 //! exits 0 when there are no errors, 1 when there are, 2 on usage errors.
 //!
 //! The speaker ID is `--speaker-id`, else the manifest's, else the device
-//! tree's `/chosen/asahi,speaker-id`.  `compile` binds the blob to a board:
-//! `--board` (compiling for another Mac), else this Mac's device tree; the
-//! device tree's speaker ID is read only without `--board`.  `compile`
+//! tree's `/chosen/aurora,speaker-id` (or `asahi,speaker-id`).  `compile`
+//! binds the blob to a board: `--board` (compiling for another Mac), else
+//! this Mac's device tree; the device tree's speaker ID is read only without
+//! `--board`.  `compile`
 //! refuses an unverified source (`--tunings-root`) unless `--development`.
 //! The unit is this Mac's device tree's (`serial-number`), or with
 //! `--board` the `--unit-id` given (the bundle's own, to compile offline
@@ -48,6 +53,7 @@
 use aurora_speaker_tuning::bundle::Bundle;
 use aurora_speaker_tuning::compile::{self, Provenance};
 use aurora_speaker_tuning::machine::{self, Machine};
+use aurora_speaker_tuning::mechanisms;
 use aurora_speaker_tuning::tuning::{Options, Tuning};
 use aurora_speaker_tuning::{plist, units, Diagnostics, Severity};
 use std::path::PathBuf;
@@ -70,12 +76,17 @@ struct Args {
     attestations: Option<PathBuf>,
     key_only: bool,
     buzzkill_matrix: Option<PathBuf>,
+    allow_partial: bool,
+    report: Option<PathBuf>,
+    rate: u32,
 }
 
 fn usage() -> ! {
     eprintln!(
-        "usage: aurora-speaker-tuning {{dump|validate}} [--json] [--speaker-id N] [PATH | --tunings-root DIR --aid N]\n       \
+        "usage: aurora-speaker-tuning {{dump|validate|mechanisms}} [--json] [--speaker-id N] [PATH | --tunings-root DIR --aid N]\n       \
          aurora-speaker-tuning compile [--speaker-id N] [--board B [--unit-id U | --unit-id-file F]] [--development] [--voicing-pre] [--prestage identity|tuning] [--bundle PATH | --tunings-root DIR --aid N] -o BLOB\n       \
+         aurora-speaker-tuning mic-compile [--board B [--unit-id U | --unit-id-file F]] [--development] [--allow-partial] [--report JSON] [--bundle PATH | --tunings-root DIR --aid N] -o BLOB\n       \
+         aurora-speaker-tuning spatial-compile [--board B [--unit-id U | --unit-id-file F]] [--development] [--rate HZ] [--report JSON] [--bundle PATH | --tunings-root DIR --aid N] -o BLOB\n       \
          aurora-speaker-tuning plan [--speaker-id N] [PATH | --tunings-root DIR --aid N]\n       \
          aurora-speaker-tuning identify [--json] [PATH | --tunings-root DIR --aid N]\n       \
          aurora-speaker-tuning blob BLOB [BLOB]\n       \
@@ -91,9 +102,12 @@ fn parse_args() -> Args {
     let cmd = match it.next().as_deref() {
         Some("dump" | "show") => "dump",
         Some("validate" | "verify") => "validate",
+        Some("mechanisms") => "mechanisms",
         Some("units") => "units",
         Some("plist") => "plist",
         Some("compile") => "compile",
+        Some("mic-compile") => "mic-compile",
+        Some("spatial-compile") => "spatial-compile",
         Some("blob") => "blob",
         Some("identify") => "identify",
         Some("plan") => "plan",
@@ -118,6 +132,9 @@ fn parse_args() -> Args {
         attestations: None,
         key_only: false,
         buzzkill_matrix: None,
+        allow_partial: false,
+        report: None,
+        rate: 48_000,
     };
     while let Some(x) = it.next() {
         match x.as_str() {
@@ -146,6 +163,9 @@ fn parse_args() -> Args {
                 a.unit_id = Some(id);
             }
             "--development" => a.development = true,
+            "--allow-partial" => a.allow_partial = true,
+            "--report" => a.report = Some(it.next().map(PathBuf::from).unwrap_or_else(|| usage())),
+            "--rate" => a.rate = it.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| usage()),
             "--attestations" => a.attestations = Some(it.next().map(PathBuf::from).unwrap_or_else(|| usage())),
             "--key-only" => a.key_only = true,
             "--voicing-pre" => a.voicing_pre = true,
@@ -156,7 +176,7 @@ fn parse_args() -> Args {
                     _ => usage(),
                 };
             }
-            "-o" | "--output" => a.out = Some(it.next().map(PathBuf::from).unwrap_or_else(|| usage())),
+            "-o" | "--out" | "--output" => a.out = Some(it.next().map(PathBuf::from).unwrap_or_else(|| usage())),
             p if !p.starts_with('-') && a.path.is_none() => a.path = Some(PathBuf::from(p)),
             p if !p.starts_with('-') && a.path2.is_none() => a.path2 = Some(PathBuf::from(p)),
             _ => usage(),
@@ -167,7 +187,15 @@ fn parse_args() -> Args {
     if (a.voicing_pre || a.prestage != compile::PreStageMode::default()) && a.cmd != "compile" {
         usage();
     }
-    if a.unit_id.is_some() && (a.board.is_none() || a.cmd != "compile") {
+    if a.allow_partial && a.cmd != "mic-compile" {
+        usage();
+    }
+    if a.report.is_some() && !matches!(a.cmd.as_str(), "mic-compile" | "spatial-compile") {
+        usage();
+    }
+    if a.unit_id.is_some()
+        && (a.board.is_none() || !matches!(a.cmd.as_str(), "compile" | "mic-compile" | "spatial-compile"))
+    {
         usage();
     }
     a
@@ -525,7 +553,7 @@ fn main() {
     let bundle = match (&a.tunings_root, a.aid, &a.path) {
         (Some(root), Some(aid), None) => Bundle::from_tunings_root(root, aid),
         (None, None, Some(p)) => Bundle::open(p),
-        (None, None, None) => Bundle::discover(),
+        (None, None, None) => default_bundle(),
         _ => usage(),
     };
     if a.cmd == "identify" {
@@ -534,6 +562,12 @@ fn main() {
     }
     if a.cmd == "voicing-check" {
         voicing_check(bundle, &a);
+    }
+    if a.cmd == "mic-compile" {
+        mic_compile(bundle, &a);
+    }
+    if a.cmd == "spatial-compile" {
+        spatial_compile(bundle, &a);
     }
     let mut diags = Diagnostics::default();
     let dt = std::path::Path::new(machine::DEVICE_TREE);
@@ -583,7 +617,28 @@ fn main() {
                             if c.calibration { "unit calibration in use" } else { "no unit calibration" }
                         );
                     }
-                    Err(e) => diags.from_error("compile", &e),
+                    Err(e) => {
+                        mechanisms::emit_diagnostics(&t, &mut diags);
+                        diags.from_error("compile", &e);
+                    }
+                }
+            } else if a.cmd == "mechanisms" {
+                match mechanisms::report(&t) {
+                    Ok(r) => {
+                        if a.json {
+                            println!("{}", serde_json::to_string_pretty(&r).unwrap());
+                        } else if r.mechanisms.is_empty() {
+                            println!("supported ({:?}): all requested protection mechanisms are representable", r.unit);
+                        } else {
+                            for m in &r.mechanisms {
+                                println!("unsupported ({:?}): {m}", r.unit);
+                            }
+                        }
+                        if !r.mechanisms.is_empty() {
+                            exit(1);
+                        }
+                    }
+                    Err(e) => diags.from_error("mechanisms", &e),
                 }
             } else if a.cmd == "plan" {
                 match aurora_speaker_tuning::voicing::topology::plan(&t) {
@@ -710,4 +765,133 @@ fn voicing_check(bundle: aurora_speaker_tuning::Result<Bundle>, a: &Args) -> ! {
         }
     }
     exit(if pass { 0 } else { 1 })
+}
+
+/// `mic-compile`: the built-in microphone chain ([`aurora_speaker_tuning::mic`]).
+/// Writes the blob (and the report, when asked) and exits 0, or exits 1
+/// with the refusals and no blob.
+fn mic_compile(bundle: aurora_speaker_tuning::Result<Bundle>, a: &Args) -> ! {
+    use aurora_speaker_tuning::mic;
+    let out = a.out.clone().unwrap_or_else(|| usage());
+    let mut diags = Diagnostics::default();
+    let dt = std::path::Path::new(machine::DEVICE_TREE);
+    let m = match (&a.board, &a.unit_id) {
+        (Some(b), Some(u)) => Machine::with_unit(b, u),
+        (Some(b), None) => Machine::new(b),
+        (None, _) => Machine::from_device_tree(dt),
+    };
+    let opts = mic::Options { allow_partial: a.allow_partial, ..Default::default() };
+    let res = bundle.and_then(|b| m.and_then(|m| mic::compile_blob(&b, &m, &opts, a.development, &mut diags)));
+    let (blob, report) = match res {
+        Ok(x) => x,
+        Err(e) => {
+            diags.from_error("mic-compile", &e);
+            print_diags(&diags);
+            exit(1)
+        }
+    };
+    if let Some(p) = &a.report {
+        if let Err(e) = write_atomic(p, serde_json::to_string_pretty(&report).unwrap().as_bytes()) {
+            eprintln!("{}: {e}", p.display());
+            exit(1);
+        }
+    }
+    for s in &report.stages {
+        eprintln!("{:<28} {:<16} {:<5} {:?}: {}", s.name, s.kind, s.domain, s.status, s.detail);
+    }
+    print_diags(&diags);
+    match blob {
+        Some(b) => {
+            if let Err(e) = write_atomic(&out, &b) {
+                eprintln!("{}: {e}", out.display());
+                exit(1);
+            }
+            eprintln!(
+                "wrote {} ({} bytes): {} microphones, {} Hz, latency {} frames{}",
+                out.display(),
+                b.len(),
+                report.mics,
+                report.sample_rate,
+                report.latency_frames,
+                if report.partial { ", PARTIAL (uncharacterised stages carried as identity)" } else { "" }
+            );
+            exit(0)
+        }
+        None => {
+            for r in &report.refusals {
+                eprintln!("refused: {r}");
+            }
+            exit(1)
+        }
+    }
+}
+
+/// `spatial-compile`: built-in speaker spatial playback configuration
+/// ([`aurora_speaker_tuning::spatial`]). Exits 0 when written, 4 when the
+/// bundle does not advertise spatial playback (e.g. mono desktops), 1 on error.
+fn spatial_compile(bundle: aurora_speaker_tuning::Result<Bundle>, a: &Args) -> ! {
+    use aurora_speaker_tuning::spatial;
+    let out = a.out.clone().unwrap_or_else(|| usage());
+    let mut diags = Diagnostics::default();
+    let dt = std::path::Path::new(machine::DEVICE_TREE);
+    let m = match (&a.board, &a.unit_id) {
+        (Some(b), Some(u)) => Machine::with_unit(b, u),
+        (Some(b), None) => Machine::new(b),
+        (None, _) => Machine::from_device_tree(dt),
+    };
+    let res = bundle.and_then(|b| m.and_then(|m| spatial::compile_blob(&b, &m, a.rate, a.development, &mut diags)));
+    let (blob, report) = match res {
+        Ok(x) => x,
+        Err(e) => {
+            diags.from_error("spatial-compile", &e);
+            print_diags(&diags);
+            exit(1)
+        }
+    };
+    if let Some(p) = &a.report {
+        if let Err(e) = write_atomic(p, serde_json::to_string_pretty(&report).unwrap().as_bytes()) {
+            eprintln!("{}: {e}", p.display());
+            exit(1);
+        }
+    }
+    print_diags(&diags);
+    match blob {
+        Some(b) => {
+            if let Err(e) = write_atomic(&out, &b) {
+                eprintln!("{}: {e}", out.display());
+                exit(1);
+            }
+            eprintln!(
+                "wrote {} ({} bytes): {}, {} Hz, {} channel override(s)",
+                out.display(),
+                b.len(),
+                report.aid,
+                report.sample_rate,
+                report.overridden_channels
+            );
+            exit(0)
+        }
+        None => {
+            eprintln!("spatial-compile: {}: {}", report.aid, report.detail);
+            exit(4)
+        }
+    }
+}
+
+/// The runtime tree the vendor-firmware unit unpacks from the ESP at boot.
+/// Arch (and any distro that does not copy vendor firmware into
+/// /lib/firmware) has the installer's bundle only here; the upgrader
+/// already searches it (aurora_speaker_upgrade/unit.py INSTALLER_BUNDLES).
+const RUNTIME_VENDOR_DIR: &str = "/run/aurora-firmware/vendorfw/apple/audio-tuning";
+
+/// The default search, in the upgrader's order: /lib/firmware, then the
+/// runtime vendor firmware tree, then the ESP archive (Bundle::discover).
+fn default_bundle() -> aurora_speaker_tuning::Result<Bundle> {
+    let lib = std::path::Path::new(aurora_speaker_tuning::VENDOR_DIR);
+    let run = std::path::Path::new(RUNTIME_VENDOR_DIR);
+    let name = aurora_speaker_tuning::manifest::NAME;
+    if !lib.join(name).exists() && run.join(name).exists() {
+        return Bundle::from_dir(run);
+    }
+    Bundle::discover()
 }

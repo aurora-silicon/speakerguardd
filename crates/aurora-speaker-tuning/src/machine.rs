@@ -25,9 +25,10 @@
 //! GPIO 52/53 on the J616s).  The installer records it in the bundle
 //! manifest (`speaker_id`).  Linux has no passive reader of the straps:
 //! requesting the GPIO lines could change their ownership.  The independent
-//! route is a boot-time export by the loader as `/chosen/asahi,speaker-id`
-//! (one big-endian u32): aura reads the straps the ADT names and exports it
-//! (`kboot_audio.c`); [`speaker_id`] reads it when present.  An explicit
+//! route is a boot-time export by the loader as `/chosen/aurora,speaker-id`
+//! (earlier aura builds: `asahi,speaker-id`; one big-endian u32): aura reads
+//! the straps the ADT names and exports it (`kboot_audio.c`); [`speaker_id`]
+//! reads it when present.  An explicit
 //! override wins; otherwise the manifest's and the device tree's IDs are
 //! used, either alone, and when both are present they must agree or the
 //! bundle is refused ([`crate::tuning::Tuning::load`]).  This is the strap
@@ -52,7 +53,10 @@ use std::path::Path;
 /// The live device tree.
 pub const DEVICE_TREE: &str = "/proc/device-tree";
 /// The loader's speaker-ID export, under `chosen`.
-pub const SPEAKER_ID_PROPERTY: &str = "asahi,speaker-id";
+pub const SPEAKER_ID_PROPERTY: &str = "aurora,speaker-id";
+/// The same export under the name every aura so far writes.
+/// LEGACY-ASAHI(2027-02-28): read when `aurora,speaker-id` is absent.
+pub const LEGACY_SPEAKER_ID_PROPERTY: &str = "asahi,speaker-id";
 
 /// The machine a blob is compiled for.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -166,18 +170,25 @@ pub fn board_from_compatible(raw: &[u8]) -> Option<String> {
     s.strip_prefix("apple,").filter(|b| !b.is_empty()).map(str::to_owned)
 }
 
-/// The speaker ID the loader exported into the device tree, if any.  A
-/// malformed property is an error, never a guess.
+/// The speaker ID the loader exported into the device tree, if any:
+/// `aurora,speaker-id`, else the legacy `asahi,speaker-id`.  A malformed
+/// property is an error, never a guess.
 pub fn speaker_id(root: &Path) -> Result<Option<u32>> {
-    let p = root.join("chosen").join(SPEAKER_ID_PROPERTY);
-    match std::fs::read(&p) {
-        Ok(b) => match <[u8; 4]>::try_from(b.as_slice()) {
-            Ok(w) => Ok(Some(u32::from_be_bytes(w))),
-            Err(_) => Err(Error::format("device tree", format!("{SPEAKER_ID_PROPERTY} is {} bytes, not 4", b.len()))),
-        },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(Error::Io { path: p.display().to_string(), message: e.to_string() }),
+    // LEGACY-ASAHI(2027-02-28): drop the second name.
+    for name in [SPEAKER_ID_PROPERTY, LEGACY_SPEAKER_ID_PROPERTY] {
+        let p = root.join("chosen").join(name);
+        match std::fs::read(&p) {
+            Ok(b) => {
+                return match <[u8; 4]>::try_from(b.as_slice()) {
+                    Ok(w) => Ok(Some(u32::from_be_bytes(w))),
+                    Err(_) => Err(Error::format("device tree", format!("{name} is {} bytes, not 4", b.len()))),
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(Error::Io { path: p.display().to_string(), message: e.to_string() }),
+        }
     }
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -196,6 +207,13 @@ mod tests {
         assert_eq!(speaker_id(&d).unwrap(), Some(3));
         std::fs::write(d.join("chosen").join(SPEAKER_ID_PROPERTY), [0, 3]).unwrap();
         assert!(speaker_id(&d).is_err());
+        // The legacy name alone is read; the new name wins over it.
+        std::fs::remove_file(d.join("chosen").join(SPEAKER_ID_PROPERTY)).unwrap();
+        std::fs::write(d.join("chosen").join(LEGACY_SPEAKER_ID_PROPERTY), 5u32.to_be_bytes()).unwrap();
+        assert_eq!(speaker_id(&d).unwrap(), Some(5));
+        std::fs::write(d.join("chosen").join(SPEAKER_ID_PROPERTY), 3u32.to_be_bytes()).unwrap();
+        assert_eq!(speaker_id(&d).unwrap(), Some(3));
+        std::fs::remove_file(d.join("chosen").join(LEGACY_SPEAKER_ID_PROPERTY)).unwrap();
         // The unit: absent, a serial number, a malformed one.
         assert_eq!(Machine::from_device_tree(&d).unwrap().unit, Unit::Unknown);
         std::fs::write(d.join(SERIAL_NUMBER), b"TESTSERIAL0\0").unwrap();

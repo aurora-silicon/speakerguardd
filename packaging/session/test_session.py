@@ -191,6 +191,52 @@ class Checks(unittest.TestCase):
         self.assertEqual(s.wanted(g), list(zip(p["pout"], p["spk"])))
 
 
+class MachineFromReport(unittest.TestCase):
+    """The helper's channel counts are the graph's: the self-check's machine
+    description, not the record's sense map (an ATSP unit takes no sense)."""
+
+    def _machine(self, m, report):
+        import json
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "selfcheck.json")
+            with open(path, "w") as f:
+                json.dump(report, f)
+            return sgs.machine(type("A", (), {"selfcheck": path, "machine": m})())
+
+    def _report(self, m):
+        c, w = gen.machine(m)
+        # the record's sense count is the wiring's sense map (its sense ports)
+        rec = {"key": m, "result": "pass", "card": c["card"], "amps": c["amps"], "sense": len(w[1])}
+        return c, w, {"record": rec, "machine": c}
+
+    def test_every_machine_links_its_amps_on_the_generated_graph(self):
+        for m in MACHINES:
+            c, _, report = self._report(m)
+            got = self._machine(m, report)
+            self.assertEqual((got["amps"], got["sense"]), (c["amps"], c["sense"]), m)
+            g, p, _ = build(m, linked=False)
+            s = sgs.Session(m, dict(c, **got))
+            s.cli = None
+            self.assertEqual(s.wanted(g)[:c["amps"]], list(zip(p["pout"], p["spk"])), m)
+
+    def test_the_j473_sense_map_is_not_a_sense_node(self):
+        c, w, report = self._report("j473")
+        self.assertEqual((len(w[1]), c["sense"]), (2, 0))
+        self.assertEqual(self._machine("j473", report)["sense"], 0)
+        g, p, _ = build("j473", linked=False)
+        s = sgs.Session("j473", dict(c, **self._machine("j473", report)))
+        s.cli = None
+        self.assertEqual(s.wanted(g), list(zip(p["pout"], p["spk"])))
+
+    def test_a_report_without_a_machine_description_or_for_another_machine_exits(self):
+        c, _, report = self._report("j473")
+        with self.assertRaises(SystemExit):
+            self._machine("j473", {"record": report["record"]})
+        with self.assertRaises(SystemExit):
+            self._machine("j473", dict(report, machine=dict(c, key="j413")))
+
+
 class AmpsUnity(unittest.TestCase):
     def _run(self, props):
         g, _, s = build("j316")
@@ -929,6 +975,19 @@ class Generated(unittest.TestCase):
             self.assertNotIn("graph.json", wp_new)
             self.assertIn("node.disabled = true", wp_new)
 
+    def test_voicing_sink_pins_channelmix_gain_to_unity(self):
+        # PipeWire's filter-graph omits softMute/softVolumes when a Props
+        # update repeats the current mute or channelVolumes, causing
+        # audioconvert to clear have_soft_volume and apply channelVolumes a
+        # second time ahead of voicing:volume (#335). Every generated voicing
+        # sink must pin channelmix.{min,max}-volume = 1.0 in capture.props.
+        for m in gen.machines():
+            c, w = voiced(m)
+            conf = gen.pipewire_conf(m, c, w, voicing_pre=True)
+            voicing = conf.split(f'node.name = "sgv2.voicing.{m}"', 1)[1].split("}", 1)[0]
+            self.assertIn("channelmix.min-volume = 1.0", voicing, m)
+            self.assertIn("channelmix.max-volume = 1.0", voicing, m)
+
 
     def test_the_protect_input_is_internal(self):
         # A desktop that lists it, or resolves its volume keys through the
@@ -1000,6 +1059,38 @@ class Generated(unittest.TestCase):
                 self.assertNotIn("node.link-group", hold)
                 self.assertNotIn("api.alsa", hold)
 
+    def test_the_speaker_graph_runs_on_a_dedicated_rt_data_loop(self):
+        # Full-duplex calls run the built-in microphone filter-chain on
+        # data-loop.0 alongside the 512-frame speaker protection graph.
+        # Isolating every node of the speaker graph onto a dedicated RT loop
+        # (class sgv2.speakers) keeps non-speaker nodes on data-loop.0
+        # (class data.rt) from blocking the speaker period deadline.
+        for m in gen.machines():
+            c, w = voiced(m)
+            n = gen.names(m)
+            for pre in (False, True):
+                text = gen.pipewire_conf(m, c, w, voicing_pre=pre)
+                self.assertIn("context.data-loops = [", text)
+                self.assertIn("loop.class   = data.rt", text)
+                self.assertIn("thread.name  = data-loop.0", text)
+                self.assertIn(f"loop.class   = {gen.SPEAKER_LOOP_CLASS}", text)
+                self.assertIn(f"thread.name  = {gen.SPEAKER_LOOP_NAME}", text)
+                node_names = [n["speaker"], n["hold"], n["protect"], n["protect_out"]]
+                if c["sense"]:
+                    node_names.append(n["sense"])
+                if pre:
+                    node_names.extend([f"sgv2.voicing.{m}", f"sgv2.voicing.{m}.out"])
+                for node in node_names:
+                    block = text.split(f'"{node}"', 1)[1].split("}", 1)[0]
+                    self.assertIn(f'"{gen.SPEAKER_LOOP_NAME}"', block, (m, pre, node))
+                    self.assertIn(f'"{gen.SPEAKER_LOOP_CLASS}"', block, (m, pre, node))
+            d = gen.mic_machine(m)
+            if d is not None:
+                mic = gen.mic_pipewire_conf(d)
+                self.assertNotIn("context.data-loops", mic, m)
+                self.assertNotIn(gen.SPEAKER_LOOP_NAME, mic, m)
+                self.assertNotIn(gen.SPEAKER_LOOP_CLASS, mic, m)
+
     def test_generated_files_are_current(self):
         import subprocess
         import sys
@@ -1050,6 +1141,426 @@ class Report(unittest.TestCase):
 
     def test_an_unwritable_directory_reports_failure(self):
         self.assertFalse(sgs.write_report("/nonexistent-dir/session", True, True))
+
+
+class IdleWatch(unittest.TestCase):
+    def test_hold_watch_wakes_on_created_dir_hold_file_and_helper_restart(self):
+        import select
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as d:
+            sleep_hold = os.path.join(d, "speakerguardd-sleep", "hold")
+            selfcheck = os.path.join(d, "speakerguardd-selfcheck", "active")
+            helper_dir = os.path.join(d, "helper")
+            os.mkdir(helper_dir, 0o750)
+            report = os.path.join(helper_dir, "session")
+            w = sgs.HoldWatch((sleep_hold, selfcheck), report)
+            self.addCleanup(w.close)
+            if not w.active:
+                self.skipTest("inotify unavailable")
+            # Unrelated file in parent dir does not trigger a hit.
+            with open(os.path.join(d, "unrelated"), "w") as f:
+                f.write("x")
+            r, _, _ = select.select([w.fd], [], [], 0.2)
+            self.assertEqual(r, [w.fd])
+            self.assertFalse(w.drain())
+            # Creating the sleep directory and hold file wakes immediately.
+            os.mkdir(os.path.dirname(sleep_hold))
+            r, _, _ = select.select([w.fd], [], [], 0.2)
+            self.assertEqual(r, [w.fd])
+            self.assertTrue(w.drain())
+            # A subsequent hold write inside the now-watched dir wakes too.
+            with open(sleep_hold, "w") as f:
+                f.write("since_ns=1\n")
+            r, _, _ = select.select([w.fd], [], [], 0.2)
+            self.assertEqual(r, [w.fd])
+            self.assertTrue(w.drain())
+            # Writing our own report inside helper_dir must NOT count as a
+            # supervisor-restart hit (fchmod on .session.<pid> has a child name).
+            self.assertTrue(sgs.write_report(report, True, True))
+            r, _, _ = select.select([w.fd], [], [], 0.05)
+            if r:
+                self.assertFalse(w.drain())
+            # Supervisor restart (chmod on helper_dir) or deleted report DOES wake.
+            os.chmod(helper_dir, 0o750)
+            r, _, _ = select.select([w.fd], [], [], 0.2)
+            self.assertEqual(r, [w.fd])
+            self.assertTrue(w.drain())
+            os.unlink(report)
+            r, _, _ = select.select([w.fd], [], [], 0.2)
+            self.assertEqual(r, [w.fd])
+            self.assertTrue(w.drain())
+            # Renaming the idle report away must also wake the watch.
+            self.assertTrue(sgs.write_report(report, True, True))
+            r, _, _ = select.select([w.fd], [], [], 0.05)
+            if r:
+                w.drain()
+            os.rename(report, report + ".old")
+            r, _, _ = select.select([w.fd], [], [], 0.2)
+            self.assertEqual(r, [w.fd])
+            self.assertTrue(w.drain())
+
+    def test_hold_watch_degrades_when_target_dir_watch_fails_or_replaces(self):
+        import select
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as d:
+            sleep_dir = os.path.join(d, "speakerguardd-sleep")
+            os.mkdir(sleep_dir)
+            sleep_hold = os.path.join(sleep_dir, "hold")
+            selfcheck = os.path.join(d, "speakerguardd-selfcheck", "active")
+            helper_dir = os.path.join(d, "rt", "1000", "helper")
+            os.makedirs(helper_dir)
+            report = os.path.join(helper_dir, "session")
+            w = sgs.HoldWatch((sleep_hold, selfcheck), report)
+            self.addCleanup(w.close)
+            if not w.active:
+                self.skipTest("inotify unavailable")
+            # Replacing an ancestor above helper_dir wakes and rebinds.
+            rt_dir = os.path.join(d, "rt")
+            rt_old = os.path.join(d, "rt.old")
+            os.rename(rt_dir, rt_old)
+            r, _, _ = select.select([w.fd], [], [], 0.2)
+            self.assertEqual(r, [w.fd])
+            self.assertTrue(w.drain())
+            os.makedirs(helper_dir)
+            w.sync()
+            self.assertTrue(w.active)
+            # If watching an existing target dir fails, active must be False so
+            # the helper falls back to the 250 ms cadence.
+            w._drop(sleep_dir)
+            orig_add = w._libc.inotify_add_watch
+            try:
+                w._libc.inotify_add_watch = lambda fd, path, mask: -1 if path == os.fsencode(sleep_dir) else orig_add(fd, path, mask)
+                w.sync()
+                self.assertFalse(w.active)
+            finally:
+                w._libc.inotify_add_watch = orig_add
+            w.sync()
+            self.assertTrue(w.active)
+            # Queue overflow must rebuild the inotify fd from scratch so
+            # lost kernel watches are re-established.
+            old_fd = w.fd
+            os.close(old_fd)
+            rfd, wfd = os.pipe()
+            os.set_blocking(rfd, False)
+            w.fd = rfd
+            try:
+                os.write(wfd, sgs._IN_EVENT_HDR.pack(-1, sgs._IN_Q_OVERFLOW, 0, 0))
+                self.assertTrue(w.drain())
+            finally:
+                os.close(wfd)
+            self.assertIsNotNone(w.fd)
+            self.assertTrue(w.active)
+            # Writing sleep_hold now wakes the rebuilt inotify fd (the old pipe
+            # fd could never observe filesystem events).
+            with open(sleep_hold, "w") as f:
+                f.write("since_ns=2\n")
+            r, _, _ = select.select([w.fd], [], [], 0.2)
+            self.assertEqual(r, [w.fd])
+            self.assertTrue(w.drain())
+            # A symlinked hold directory cannot be treated as absent: active
+            # must drop to False so the 250 ms fallback stays in effect.
+            real_sleep = os.path.join(d, "real-sleep")
+            os.rename(sleep_dir, real_sleep)
+            os.symlink(real_sleep, sleep_dir)
+            w.sync()
+            self.assertFalse(w.active)
+
+    def test_quiet_requires_no_hold_no_pending_and_settled_voicing_volume(self):
+        g, _, s = build("j616", linked=False)
+        self.assertTrue(s.is_quiet(g, False, False, False, False, hold_active=False))
+        self.assertFalse(s.is_quiet(g, False, False, False, False, hold_active=True))
+        s.vs_id, s.vs_settled = 42, False
+        self.assertFalse(s.is_quiet(g, False, False, False, False, hold_active=False))
+        s.vs_settled = True
+        self.assertTrue(s.is_quiet(g, False, False, False, False, hold_active=False))
+        s.pending[("x", 1)] = object()
+        self.assertFalse(s.is_quiet(g, False, False, False, False, hold_active=False))
+        s.pending.clear()
+        s.unlink_sent[99] = 1.0
+        self.assertFalse(s.is_quiet(g, False, False, False, False, hold_active=False))
+
+    def test_report_needed_skips_unchanged_settled_idle_reports(self):
+        key = (True, True, "0123456789abcdef", False, False)
+        self.assertTrue(sgs.report_needed(False, key, key, True))
+        self.assertFalse(sgs.report_needed(True, key, key, True))
+        self.assertTrue(sgs.report_needed(True, key, key, False))
+        self.assertTrue(sgs.report_needed(True, (False, True, "0123456789abcdef", False, False), key, True))
+        self.assertTrue(sgs.report_needed(True, key, key, True, force=True))
+
+    def test_spatial_filter_chain_upstream_of_voicing_walks_to_client(self):
+        g, _, s = build("j616", linked=True)
+        v_out = g.node_id("effect_output.j616-convolver")
+        g.objs[v_out]["info"]["props"]["node.link-group"] = "fc.voicing"
+        v_in = g.node("sgv2.voicing.j616", state="running", group="fc.voicing")
+        v_in_p = g.port(v_in, "in", "FL")
+        sp_in = g.node("sgv2.spatial.j616", state="running", group="fc.spatial")
+        sp_out = g.node("sgv2.spatial.j616.out", state="running", group="fc.spatial")
+        sp_in_p = g.port(sp_in, "in", "FL")
+        sp_out_p = g.port(sp_out, "out", "FL")
+        g.link(sp_out_p, v_in_p)
+        self.assertEqual(s.clients(g), set())
+        self.assertFalse(s.playing(g))
+        self.assertEqual(s.check(g), (True, True))
+        client = g.node("mpv", state="running")
+        g.link(g.port(client, "out", "FL"), sp_in_p)
+        self.assertEqual(s.clients(g), {client})
+        self.assertTrue(s.playing(g))
+        self.assertEqual(s.check(g), (True, True))
+
+
+
+def ctl_id(name, iface=0, numid=1, index=0):
+    """A control id as SNDRV_CTL_IOCTL_ELEM_LIST returns it, unpacked."""
+    import struct
+
+    return struct.unpack(sgs._ID_FMT, struct.pack(sgs._ID_FMT, numid, iface, 0, 0, name.encode(), index))
+
+
+class FakeChild:
+    def __init__(self, argv, **kw):
+        self.argv = argv
+        self.kw = kw
+        self.returncode = None
+        self.terminated = False
+
+    def poll(self):
+        return self.returncode
+
+    def terminate(self):
+        self.terminated = True
+        self.returncode = -15
+
+    def wait(self, timeout=None):
+        return self.returncode
+
+    def kill(self):
+        self.returncode = -9
+
+
+class FakePopen:
+    def __init__(self):
+        self.children = []
+        self.fail = False
+
+    def __call__(self, argv, **kw):
+        if self.fail:
+            raise FileNotFoundError(argv[0])
+        c = FakeChild(argv, **kw)
+        self.children.append(c)
+        return c
+
+    def running(self):
+        return [c for c in self.children if c.returncode is None]
+
+
+class MicJackFollow(unittest.TestCase):
+    """The built-in microphone's watcher (speakerguardd-session mic): the
+    processed source's chain runs while the card's "Internal Mic Jack"
+    reads connected (lid open), stops while it reads disconnected (lid
+    closed), and runs always on a card without that control (speakerguardd#352)."""
+
+    def test_the_jack_is_the_cards_internal_mic_jack(self):
+        jack = ctl_id("Internal Mic Jack", numid=7)
+        ids = [ctl_id("Speaker Protection", iface=2, numid=1), ctl_id("Headphone Jack", numid=2), jack,
+               # the same name on another interface is no jack
+               ctl_id("Internal Mic Jack", iface=2, numid=9)]
+        self.assertEqual(sgs.mic_jack_id(ids), jack)
+        # none, or two that cannot be told apart: no jack (the chain runs)
+        self.assertIsNone(sgs.mic_jack_id(ids[:2]))
+        self.assertIsNone(sgs.mic_jack_id([]))
+        self.assertIsNone(sgs.mic_jack_id([jack, ctl_id("Internal Mic Jack", numid=8, index=1)]))
+        self.assertIsNone(sgs.mic_jack_id([ctl_id("Internal Mic Jack Switch")]))
+
+    def test_the_chain_runs_unless_the_jack_reads_disconnected(self):
+        self.assertTrue(sgs.mic_want(True))
+        self.assertTrue(sgs.mic_want(None))
+        self.assertFalse(sgs.mic_want(False))
+
+    def test_the_chain_follows_the_lid(self):
+        pop = FakePopen()
+        chain = sgs.MicChain(["pipewire", "-c", "/run/x.chain.conf"], popen=pop)
+        t = 100.0
+        # lid closed at start: no chain, so no "<Mac> Microphone"
+        self.assertIsNone(chain.step(sgs.mic_want(False), t))
+        self.assertEqual(pop.children, [])
+        # opened: the chain starts at once, once
+        for _ in range(3):
+            self.assertIsNone(chain.step(sgs.mic_want(True), t))
+        self.assertEqual(len(pop.children), 1)
+        self.assertEqual(pop.children[0].argv, ["pipewire", "-c", "/run/x.chain.conf"])
+        self.assertIs(pop.children[0].kw["preexec_fn"], sgs._die_with_parent)
+        # closed: stopped
+        t += 30
+        chain.step(sgs.mic_want(False), t)
+        self.assertTrue(pop.children[0].terminated)
+        self.assertEqual(pop.running(), [])
+        self.assertIsNone(chain.proc)
+        # opened again, at once: a new chain
+        self.assertIsNone(chain.step(sgs.mic_want(True), t + 0.01))
+        self.assertEqual(len(pop.running()), 1)
+        self.assertEqual(len(pop.children), 2)
+
+    def test_a_chain_that_exits_is_started_again_with_a_growing_delay(self):
+        pop = FakePopen()
+        chain = sgs.MicChain(["pipewire"], popen=pop)
+        t = 0.0
+        chain.step(True, t)
+        delays = []
+        for _ in range(7):
+            pop.children[-1].returncode = 1
+            due = chain.step(True, t + 0.1)
+            delays.append(due)
+            self.assertEqual(pop.running(), [])
+            t += 0.1 + due + 1e-6
+            self.assertIsNone(chain.step(True, t))
+            self.assertEqual(len(pop.running()), 1)
+        self.assertEqual([round(d, 6) for d in delays], [1.0, 2.0, 4.0, 8.0, 16.0, 30.0, 30.0])
+        # one that ran long enough starts again after the first delay
+        pop.children[-1].returncode = 1
+        self.assertAlmostEqual(chain.step(True, t + sgs.MIC_RESTART_RESET_S), sgs.MIC_RESTART_S)
+        # and one that exits while the lid is closed is not started again
+        # until it opens, then at once
+        chain.step(True, t + 100)
+        pop.children[-1].returncode = 0
+        n = len(pop.children)
+        self.assertIsNone(chain.step(False, t + 100.5))
+        self.assertEqual(len(pop.children), n)
+        self.assertIsNone(chain.step(True, t + 100.6))
+        self.assertEqual(len(pop.children), n + 1)
+
+    def test_a_chain_that_cannot_start_is_tried_again(self):
+        pop = FakePopen()
+        pop.fail = True
+        chain = sgs.MicChain(["pipewire"], popen=pop)
+        self.assertEqual(chain.step(True, 0.0), sgs.MIC_RESTART_S)
+        pop.fail = False
+        self.assertAlmostEqual(chain.step(True, 0.5), 0.5)
+        self.assertEqual(pop.children, [])
+        self.assertIsNone(chain.step(True, 1.0))
+        self.assertEqual(len(pop.running()), 1)
+
+    def test_a_card_that_is_not_there_has_no_jack(self):
+        jack = sgs.MicJack("NoSuchCard-sgv2-test")
+        self.assertIsNone(jack.fd)
+        self.assertIsNone(jack.connected())
+        self.assertFalse(jack.events)
+        self.assertTrue(sgs.mic_want(jack.connected()))
+
+    def test_the_jack_is_listed_and_read_by_its_id(self):
+        import ctypes
+        import struct
+
+        ids = [ctl_id("Speaker Protection", iface=2, numid=3), ctl_id("Internal Mic Jack", numid=11)]
+        state = {"value": 1}
+        calls = []
+
+        def ioctl(fd, req, buf, *a):
+            calls.append(req)
+            if req == sgs._ELEM_LIST:
+                self.assertEqual(len(buf), sgs._LIST_SIZE)
+                offset, space, used, count, pids = struct.unpack_from("IIIIQ", buf, 0)
+                n = min(space, len(ids))
+                for i in range(n):
+                    raw = struct.pack(sgs._ID_FMT, *ids[i])
+                    ctypes.memmove(pids + i * sgs._ID_SIZE, raw, len(raw))
+                struct.pack_into("II", buf, 8, n, len(ids))
+                return 0
+            if req == sgs._ELEM_READ:
+                self.assertEqual(struct.unpack_from(sgs._ID_FMT, buf, 0)[0], 11)
+                struct.pack_into("q", buf, 72, state["value"])
+                return 0
+            if req == sgs._SUBSCRIBE_EVENTS:
+                return 0
+            raise AssertionError(req)
+
+        jack = sgs.MicJack.__new__(sgs.MicJack)
+        jack.fd = os.open(os.devnull, os.O_RDONLY)
+        orig = sgs.fcntl.ioctl
+        sgs.fcntl.ioctl = ioctl
+        try:
+            jack.id = sgs.mic_jack_id(jack._ids())
+            self.assertEqual(jack.id[0], 11)
+            self.assertIs(jack.connected(), True)
+            state["value"] = 0
+            self.assertIs(jack.connected(), False)
+        finally:
+            sgs.fcntl.ioctl = orig
+            jack.close()
+        self.assertIsNone(jack.connected())
+
+    def test_a_card_that_goes_away_closes_the_control(self):
+        import errno
+        # end of file: the descriptor stays readable for ever, so drain closes it
+        r, w = os.pipe()
+        os.close(w)
+        jack = sgs.MicJack.__new__(sgs.MicJack)
+        jack.fd, jack.events, jack.id = r, True, ctl_id("Internal Mic Jack", numid=11)
+        jack.drain()
+        self.assertIsNone(jack.fd)
+        self.assertFalse(jack.events)
+        self.assertIsNone(jack.connected())
+        self.assertTrue(sgs.mic_want(jack.connected()))
+        # a read error (ENODEV after an unbind) closes it too
+        jack = sgs.MicJack.__new__(sgs.MicJack)
+        jack.fd, jack.events = os.open(os.devnull, os.O_RDONLY), True
+        orig = sgs.os.read
+        def gone(fd, n):
+            raise OSError(errno.ENODEV, "No such device")
+        sgs.os.read = gone
+        try:
+            jack.drain()
+        finally:
+            sgs.os.read = orig
+        self.assertIsNone(jack.fd)
+        self.assertFalse(jack.events)
+        # nothing queued (EAGAIN) keeps the control
+        r, w = os.pipe()
+        os.set_blocking(r, False)
+        jack = sgs.MicJack.__new__(sgs.MicJack)
+        jack.fd, jack.events = r, True
+        try:
+            jack.drain()
+            self.assertEqual(jack.fd, r)
+            self.assertTrue(jack.events)
+        finally:
+            jack.close()
+            os.close(w)
+
+    def test_an_unreadable_jack_after_unbind_closes_the_control(self):
+        import errno
+        jack = sgs.MicJack.__new__(sgs.MicJack)
+        jack.fd, jack.events = os.open(os.devnull, os.O_RDONLY), True
+        jack.id = ctl_id("Internal Mic Jack", numid=11)
+        orig = sgs.fcntl.ioctl
+        def gone(*a):
+            raise OSError(errno.ENODEV, "No such device")
+        sgs.fcntl.ioctl = gone
+        try:
+            self.assertIsNone(jack.connected())
+        finally:
+            sgs.fcntl.ioctl = orig
+        self.assertIsNone(jack.fd)
+        self.assertFalse(jack.events)
+
+    def test_an_invalid_descriptor_still_leaves_the_watcher_on_its_timer(self):
+        # a descriptor the OS already invalidated: reads, ioctls and close all report EBADF
+        for method in ("connected", "drain"):
+            r, w = os.pipe()
+            os.close(w)
+            os.close(r)
+            jack = sgs.MicJack.__new__(sgs.MicJack)
+            jack.fd, jack.events, jack.id = r, True, ctl_id("Internal Mic Jack", numid=11)
+            getattr(jack, method)()
+            self.assertIsNone(jack.fd, method)
+            self.assertFalse(jack.events, method)
+            self.assertIsNone(jack.connected())
+
+    def test_the_ioctl_sizes_are_the_kernels(self):
+        # include/uapi/sound/asound.h on a 64-bit kernel
+        self.assertEqual(sgs._ELEM_LIST, 0xC0505510)
+        self.assertEqual(__import__("struct").calcsize(sgs._ID_FMT), sgs._ID_SIZE)
 
 
 if __name__ == "__main__":

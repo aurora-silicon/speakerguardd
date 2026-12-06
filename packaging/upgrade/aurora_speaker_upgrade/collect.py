@@ -53,15 +53,16 @@ INVALID_SPEAKER_ID = unit.INVALID_SPEAKER_ID
 
 def selects_by_speaker_id(database_entry):
     """Whether this AID's database entry selects anything by `spid`."""
-    def walk(n):
-        if isinstance(n, dict):
-            if n.get("Selector") == "spid":
+    stack = [plistlib.loads(database_entry)]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            if node.get("Selector") == "spid":
                 return True
-            return any(walk(v) for v in n.values())
-        if isinstance(n, list):
-            return any(walk(v) for v in n)
-        return False
-    return walk(plistlib.loads(database_entry))
+            stack.extend(node.values())
+        elif isinstance(node, list):
+            stack.extend(node)
+    return False
 
 
 # --- staging ------------------------------------------------------------------
@@ -208,41 +209,6 @@ def collect(staged, identity, speaker_id, speaker_id_known):
     return c.bundle, build
 
 
-# The BuzzKill unit (`aufx/buzk`), as the tuning's strips and graphs name an
-# Audio Unit: a dictionary whose `type` and `subtype` are FourCCs, either as
-# integers or as four-character strings.
-BUZZ_UNIT = ("aufx", "buzk")
-
-
-def _fourcc(v):
-    if isinstance(v, int) and 0 <= v <= 0xFFFFFFFF:
-        return v.to_bytes(4, "big").decode("latin-1")
-    return v if isinstance(v, str) else None
-
-
-def has_buzz_unit(bundle):
-    """Whether any property list of the bundle names a BuzzKill unit: its
-    graph then needs the BuzzKill quadrature matrix to compile."""
-    def walk(n):
-        if isinstance(n, dict):
-            if (_fourcc(n.get("type")), _fourcc(n.get("subtype"))) == BUZZ_UNIT:
-                return True
-            return any(walk(v) for v in n.values())
-        if isinstance(n, list):
-            return any(walk(v) for v in n)
-        return False
-    for rel, data in bundle.items():
-        if rel == audio_tuning.MANIFEST or not data.startswith((b"bplist", b"<?xml", b"<plist")):
-            continue
-        try:
-            doc = plistlib.loads(data)
-        except Exception:
-            continue
-        if walk(doc):
-            return True
-    return False
-
-
 # Manifest records a newer installer writes that this speakerguardd does
 # not read yet, and the file each one names. Its tuning reader parses a
 # schema-2 manifest strictly: one key it does not know refuses the whole
@@ -275,23 +241,27 @@ def for_this_reader(bundle):
     return out, dropped
 
 
+def audiodsp_path(staged):
+    """Path to the staged AudioDSP component inside `staged`."""
+    return os.path.join(staged, lsm2_lattice.AUDIODSP)
+
+
 def component_sha256(staged):
     """SHA-256 of the staged AudioDSP component (the restore image's)."""
     import hashlib
-    with open(os.path.join(staged, lsm2_lattice.AUDIODSP), "rb") as f:
+    with open(audiodsp_path(staged), "rb") as f:
         return hashlib.sha256(f.read()).hexdigest()
 
 
 def attach_fill(bundle, fill, component):
-    """The bundle with this unit's lsm2 parameter readback, or a reason it
+    """The bundle with this unit's lsm2 parameter fill, or a reason it
     does not fit (CollectError).
 
-    The readback runs Apple's AudioUnit, which only a running macOS can do,
-    so it cannot come from the restore image. It is taken only when it was
-    read from exactly this bundle: the same AID, build and unit, a
-    configuration digest over byte-identical strips, propstrips and property
-    lists, and the same AudioDSP component (SHA-256) as the restore image's.
-    The tuning itself always stays the restore image's."""
+    The fill is taken only when it matches this exact bundle: the same AID,
+    build and unit, a configuration digest over byte-identical strips,
+    propstrips and property lists, and the same AudioDSP component (SHA-256)
+    as the restore image's. The tuning itself always stays the restore
+    image's."""
     m = json.loads(bundle[audio_tuning.MANIFEST])
     aid, build, own = m.get("aid"), m.get("macos_build"), m.get("unit_id")
     try:

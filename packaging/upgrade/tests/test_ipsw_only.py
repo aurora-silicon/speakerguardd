@@ -3,6 +3,7 @@
 unit.py reads the Mac. Synthetic data only, no network, no hardware."""
 import contextlib
 import http.client
+import http.server
 import io
 import json
 import os
@@ -11,8 +12,11 @@ import plistlib
 import struct
 import sys
 import tempfile
+import threading
 import types
 import unittest
+import urllib.error
+import zipfile
 from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
@@ -42,7 +46,7 @@ class Pin(unittest.TestCase):
         release, images = ipsw.pin(paths=[str(pathlib.Path(__file__).resolve().parents[1]
                                               / "share" / "restore-images.json")])
         self.assertEqual(release, "27.2")
-        self.assertEqual([b for b, _ in images], ["26B123", "26B8125"])
+        self.assertEqual([b for b, _ in images], ["26B123", "26B131", "26B7124", "26B8125"])
         self.assertTrue(all(u.startswith("https://updates.cdn-apple.com/") for _, u in images))
 
     def test_malformed_or_missing_pin_refuses(self):
@@ -66,6 +70,26 @@ class Pin(unittest.TestCase):
         with self.assertRaises(ipsw.IpswError) as e:
             ipsw.find("j999", PIN, open_zip=oz)
         self.assertIn("carries board j999", str(e.exception))
+
+    def test_preferred_build_orders_matching_pinned_image_first(self):
+        pin3 = ("27.2", [
+            ("26B123", "https://example.invalid/123.ipsw"),
+            ("26B131", "https://example.invalid/131.ipsw", "27.2.1"),
+            ("26B8125", "https://example.invalid/8125.ipsw"),
+        ])
+        oz = zips({
+            "https://example.invalid/123.ipsw": manifest("26B123", ["j713"], version="27.2"),
+            "https://example.invalid/131.ipsw": manifest("26B131", ["j713"], version="27.2.1"),
+            "https://example.invalid/8125.ipsw": manifest("26B8125", ["k114c"], version="27.2"),
+        })
+        self.assertEqual(ipsw.find("j713", pin3, open_zip=oz)[0], "26B123")
+        self.assertEqual(ipsw.find("j713", pin3, open_zip=oz, preferred_build="26B131")[0], "26B131")
+        # Unpinned preferred_build is ignored and never overrides the pin.
+        self.assertEqual(ipsw.find("j713", pin3, open_zip=oz, preferred_build="26B999")[0], "26B123")
+        # Per-entry version mismatch still refuses.
+        bad = zips({"https://example.invalid/131.ipsw": manifest("26B131", ["j713"], version="27.2")})
+        with self.assertRaises(ipsw.IpswError):
+            ipsw.find("j713", pin3, open_zip=bad, preferred_build="26B131")
 
     def test_an_image_that_is_not_its_pinned_build_refuses(self):
         oz = zips({"https://example.invalid/a.ipsw": manifest("26B131", ["j473"]),
@@ -141,8 +165,10 @@ class OfflineAtBoot(unittest.TestCase):
                                       scratch=os.path.join(d, "scratch"), ipsw=None, no_switch=False)
             with mock.patch.object(up.collect, "Identity", return_value=ident), \
                     mock.patch.object(up, "interface_mode", return_value=("v2-only", "card")), \
+                    mock.patch.object(up, "card_identity", return_value="card"), \
                     mock.patch.object(up, "playback_proof", return_value=True), \
                     mock.patch.object(up, "speaker_id_source", return_value=(None, False, "none")), \
+                    mock.patch.object(up, "NET_WAIT_S", 0), \
                     mock.patch.object(up.Store, "ensure", lambda self: os.makedirs(self.root, exist_ok=True)), \
                     mock.patch.object(up, "say"):
                 try:
@@ -196,8 +222,10 @@ class NoMachineRoutes(unittest.TestCase):
     def test_the_installed_macos_readers_are_gone(self):
         for name in ("system_volumes", "apfs_partitions", "preboot_build", "installer_bundle", "build_key"):
             self.assertFalse(hasattr(collect, name), name)
-        for name in ("route0", "route1", "route2", "route3", "build_hint", "GUIDE"):
+        for name in ("route0", "route1", "route2", "route3", "build_hint", "GUIDE", "with_fill"):
             self.assertFalse(hasattr(up, name), name)
+        for name in ("installer_fill", "installer_fill_build"):
+            self.assertFalse(hasattr(unit, name), name)
 
     def test_the_old_route_options_are_refused(self):
         for argv in (["--route", "1"], ["--collection", "x.tar.gz"], ["--macos-build", "26B131"],
@@ -267,7 +295,7 @@ class ReadbackBinding(unittest.TestCase):
         with self.assertRaises(collect.CollectError):
             collect.attach_fill(b, fill_for(b, self.C, unit_id="v" * 64), self.C)
 
-    def test_acquire_takes_this_units_installer_readback(self):
+    def test_acquire_refuses_short_bundle_without_ipsw_fill_even_with_installer_dir(self):
         b = short_bundle()
         fill = fill_for(b, self.C)
         with tempfile.TemporaryDirectory() as d:
@@ -282,11 +310,6 @@ class ReadbackBinding(unittest.TestCase):
             with mock.patch.object(up, "speaker_id_source", return_value=(None, False, "none")), \
                     mock.patch.object(up, "from_ipsw", return_value=(b, {"source": "ipsw"}, self.C)), \
                     mock.patch.object(up, "say"):
-                out, prov = up.acquire(ident, a)
-                self.assertEqual(prov["lsm2_fill_from"], inst)
-                self.assertIn(lsm2_fill.NAME, out)
-                # another unit's installer bundle is never read
-                ident.unit = "w" * 64
                 with self.assertRaises(up.Refused):
                     up.acquire(ident, a)
 
@@ -317,6 +340,202 @@ class UnitAllowList(unittest.TestCase):
             for needle in ("/proc/device-tree", "/lib/firmware/vendor", "lsblk", "preboot_build",
                            "/dev/nvme", "system_volumes("):
                 self.assertFalse(needle in text, f"{p.name} reads {needle}")
+
+
+class _MockResponse:
+    def __init__(self, status=200, headers=None, body=b"", forbid_read=False):
+        self.status = status
+        self.headers = headers or {}
+        self._buf = io.BytesIO(body)
+        self._forbid_read = forbid_read
+        self.closed = False
+
+    def read(self, n=-1):
+        if self._forbid_read:
+            raise AssertionError("body read must not happen on non-206 response")
+        return self._buf.read(n)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.closed = True
+
+
+class RemoteZipRangeProbe(unittest.TestCase):
+    URL = "https://updates.cdn-apple.com/2026FallFCS/example/UniversalMac_27.2_26B123_Restore.ipsw"
+
+    def test_missing_accept_ranges_probes_and_reads_manifest_over_http(self):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("BuildManifest.plist", manifest("26B123", ["j704"]), compress_type=zipfile.ZIP_STORED)
+        data = buf.getvalue()
+        requests_seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_HEAD(self):
+                requests_seen.append(("HEAD", self.headers.get("Range")))
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+
+            def do_GET(self):
+                rng = self.headers.get("Range")
+                requests_seen.append(("GET", rng))
+                lo, hi = (int(x) for x in rng.removeprefix("bytes=").split("-"))
+                chunk = data[lo:hi + 1]
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {lo}-{hi}/{len(data)}")
+                self.send_header("Content-Length", str(len(chunk)))
+                self.end_headers()
+                self.wfile.write(chunk)
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{server.server_address[1]}/UniversalMac_27.2_26B123_Restore.ipsw"
+            pin = ("27.2", [("26B123", url)])
+            build, got_url, member = ipsw.find("j704", pin)
+            self.assertEqual((build, got_url, member), ("26B123", url, "26B123-j704.dmg.aea"))
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+        self.assertEqual(requests_seen[:2], [("HEAD", None), ("GET", "bytes=0-0")])
+
+    def test_missing_accept_ranges_rejects_200_without_reading_body(self):
+        probe_resp = _MockResponse(200, {"Content-Length": "400"}, b"x" * 400, forbid_read=True)
+
+        def open_url(request, **kwargs):
+            if request.get_method() == "HEAD":
+                return _MockResponse(200, {"Content-Length": "400"})
+            return probe_resp
+
+        with mock.patch.object(ipsw.remotezip.urllib.request, "urlopen", side_effect=open_url):
+            with self.assertRaisesRegex(ipsw.remotezip.RemoteZipError, "does not serve byte ranges"):
+                ipsw.remotezip.RemoteFile(self.URL)
+        self.assertTrue(probe_resp.closed)
+
+    def test_accept_ranges_none_rejects_without_probing(self):
+        calls = []
+
+        def open_url(request, **kwargs):
+            calls.append(request.get_method())
+            if request.get_method() == "HEAD":
+                return _MockResponse(200, {"Content-Length": "400", "Accept-Ranges": "none"})
+            return _MockResponse(200, {"Content-Length": "400"}, b"x" * 400, forbid_read=True)
+
+        with mock.patch.object(ipsw.remotezip.urllib.request, "urlopen", side_effect=open_url):
+            with self.assertRaisesRegex(ipsw.remotezip.RemoteZipError, "does not serve byte ranges"):
+                ipsw.remotezip.RemoteFile(self.URL)
+        self.assertEqual(calls, ["HEAD"])
+
+    def test_missing_accept_ranges_rejects_invalid_content_range_or_encoding(self):
+        cases = [
+            ("missing_cr", _MockResponse(206, {"Content-Length": "1"}, b"a")),
+            ("wrong_span", _MockResponse(206, {"Content-Range": "bytes 0-99/400"}, b"a")),
+            ("wrong_total", _MockResponse(206, {"Content-Range": "bytes 0-0/999"}, b"a")),
+            ("star_total", _MockResponse(206, {"Content-Range": "bytes 0-0/*"}, b"a")),
+            ("gzip", _MockResponse(206, {"Content-Range": "bytes 0-0/400", "Content-Encoding": "gzip"}, b"a")),
+            ("oversized", _MockResponse(206, {"Content-Range": "bytes 0-0/400"}, b"ab")),
+        ]
+        for label, probe_resp in cases:
+            with self.subTest(label=label):
+                def open_url(request, **kwargs):
+                    if request.get_method() == "HEAD":
+                        return _MockResponse(200, {"Content-Length": "400"})
+                    return probe_resp
+
+                with mock.patch.object(ipsw.remotezip.urllib.request, "urlopen", side_effect=open_url):
+                    with self.assertRaisesRegex(ipsw.remotezip.RemoteZipError, "does not serve byte ranges"):
+                        ipsw.remotezip.RemoteFile(self.URL)
+                self.assertTrue(probe_resp.closed)
+
+    def test_probe_transient_failure_retries_at_boot_without_refusal_record(self):
+        boot = OfflineAtBoot()
+        for label, exc in (
+            ("incomplete", http.client.IncompleteRead(b"", 1)),
+            ("http_503", urllib.error.HTTPError(self.URL, 503, "Service Unavailable", {}, io.BytesIO())),
+            ("short_body", None),
+        ):
+            with self.subTest(label=label):
+                def open_url(request, **kwargs):
+                    if request.get_method() == "HEAD":
+                        return _MockResponse(200, {"Content-Length": "400"})
+                    if exc is not None:
+                        raise exc
+                    return _MockResponse(206, {"Content-Range": "bytes 0-0/400"}, b"")
+
+                try:
+                    with mock.patch.object(ipsw, "pin", return_value=PIN), \
+                            mock.patch.object(ipsw.remotezip.urllib.request, "urlopen", side_effect=open_url):
+                        self.assertEqual(boot.run_boot(), ("retry", False))
+                finally:
+                    if isinstance(exc, urllib.error.HTTPError):
+                        exc.close()
+
+    def test_content_range_leading_zeros_accepted_over_loopback_and_bounds_enforced(self):
+        payload = b"ABCD"
+        for send_accept_ranges in (False, True):
+            with self.subTest(send_accept_ranges=send_accept_ranges):
+                class Handler(http.server.BaseHTTPRequestHandler):
+                    protocol_version = "HTTP/1.1"
+
+                    def log_message(self, fmt, *args):
+                        pass
+
+                    def do_HEAD(self):
+                        self.send_response(200)
+                        self.send_header("Content-Length", "0004")
+                        if send_accept_ranges:
+                            self.send_header("Accept-Ranges", "bytes")
+                        self.end_headers()
+
+                    def do_GET(self):
+                        rng = self.headers.get("Range")
+                        lo, hi = (int(x) for x in rng.removeprefix("bytes=").split("-"))
+                        chunk = payload[lo:hi + 1]
+                        self.send_response(206)
+                        self.send_header("Content-Range", f"bytes {lo:04d}-{hi:04d}/{len(payload):04d}")
+                        self.send_header("Content-Length", str(len(chunk)))
+                        self.end_headers()
+                        self.wfile.write(chunk)
+
+                server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+                thread = threading.Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                try:
+                    url = f"http://127.0.0.1:{server.server_address[1]}/four.bin"
+                    rf = ipsw.remotezip.RemoteFile(url)
+                    self.assertEqual(rf.size, 4)
+                    self.assertEqual(rf.pread(4, 0), payload)
+                finally:
+                    server.shutdown()
+                    server.server_close()
+                    thread.join(timeout=5)
+
+        for label, probe_resp in (
+            ("leading_zero_wrong_span", _MockResponse(206, {"Content-Range": "bytes 0000-0001/0016"}, b"a")),
+            ("leading_zero_end_ge_total", _MockResponse(206, {"Content-Range": "bytes 0000-0016/0016"}, b"a")),
+            ("non_digit", _MockResponse(206, {"Content-Range": "bytes a-0/0016"}, b"a")),
+            ("leading_zero_oversized_body", _MockResponse(206, {"Content-Range": "bytes 0000-0000/0016"}, b"ab")),
+        ):
+            with self.subTest(label=label):
+                def open_url(request, **kwargs):
+                    if request.get_method() == "HEAD":
+                        return _MockResponse(200, {"Content-Length": "16"})
+                    return probe_resp
+
+                with mock.patch.object(ipsw.remotezip.urllib.request, "urlopen", side_effect=open_url):
+                    with self.assertRaisesRegex(ipsw.remotezip.RemoteZipError, "does not serve byte ranges"):
+                        ipsw.remotezip.RemoteFile(self.URL)
+                self.assertTrue(probe_resp.closed)
 
 
 if __name__ == "__main__":

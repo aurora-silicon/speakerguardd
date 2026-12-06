@@ -1058,7 +1058,7 @@ fn static_lsid_lanes_may_use_their_tuning_bank() {
 }
 
 #[test]
-fn static_lsid_admittance_inductance_must_not_raise_the_modeled_power() {
+fn static_lsid_admittance_inductance_never_lowers_the_modeled_power() {
     let branch = |r2: f32, le: f32, l2: f32| {
         move |m: &mut BTreeMap<u32, f32>| {
             for ty in 0..3 {
@@ -1072,21 +1072,76 @@ fn static_lsid_admittance_inductance_must_not_raise_the_modeled_power() {
             }
         }
     };
-    // A resistive-inductive branch only adds impedance at every frequency.
+    // A resistive-inductive branch only adds impedance at every frequency:
+    // the current model runs as it stands.
     let (plain, guarded) = static_case("c-lsid-lr2", branch(0.2, 60e-6, 35e-6));
-    let (_, d) = released(&guarded);
+    let (unit, d) = released(&guarded);
     assert!(d.items.iter().any(|i| i.code == "lsm2-lr2-bounded"));
+    assert!(unit.params().ch[..4].iter().all(|c| c.admittance_bound == 1.0));
     assert!(refusal(&plain).contains("LR2 inductance"));
     // A large L2 behind a tiny R2 lowers |Z| just above the resonance, where
-    // the motional part is capacitive: the model without it would under-read.
+    // the motional part is capacitive: the model without it would under-read,
+    // so the current model is scaled until it no longer does.
     let (_, guarded) = static_case("c-lsid-lr2-up", branch(1e-5, 1e-6, 0.2));
-    assert!(refusal(&guarded).contains("admittance inductance would raise the modeled power"));
+    let (unit, _) = released(&guarded);
+    let c = unit.params().ch[0];
+    assert!(c.admittance_bound > 1.0, "{}", c.admittance_bound);
+    // the bound holds against the full model on a dense grid
+    let (rdc, bl, m, rms, k) = (c.rdc as f64, c.bl as f64, c.mms_kg as f64, c.rms as f64, c.kms as f64);
+    let (r2, le, l2) = (1e-5f32 as f64, 1e-6f32 as f64, 0.2f32 as f64);
+    for j in 0..20_000 {
+        let f = 10f64.powf(4.38 * j as f64 / 19_999.0);
+        let w = 2.0 * std::f64::consts::PI * f;
+        let s = num_complex_free::C(0.0, w);
+        let base = num_complex_free::C(rdc, 0.0)
+            + num_complex_free::C(bl * bl, 0.0)
+                / (num_complex_free::C(rms, 0.0) + s * m + num_complex_free::C(k, 0.0) / s);
+        let full = base + s * le + (s * (r2 * l2)) / (s * l2 + r2);
+        let (yb, yf) = (base.recip().0, full.recip().0);
+        assert!(yf <= yb * c.admittance_bound as f64 * (1.0 + 1e-9), "f {f}: {yf} > {} x {yb}", c.admittance_bound);
+    }
     // A negative field is never bounded.
     let (_, guarded) = static_case("c-lsid-lr2-neg", branch(-0.1, 60e-6, 35e-6));
-    assert!(refusal(&guarded).contains("admittance inductance"));
+    assert!(refusal(&guarded).contains("admittance inductance is not a passive"));
     // Other managers' inductance is not modelled at all: refused.
     let (_, guarded) = static_case("c-lsid-lr2-disp", |m| {
         m.insert(id::model(id::MANAGER_DISPLACEMENT, 0, id::M_ENABLE_LR2), 1.0);
     });
     assert!(refusal(&guarded).contains("displacement LR2 inductance"));
+}
+
+/// Just enough complex arithmetic for the admittance checks.
+mod num_complex_free {
+    #[derive(Clone, Copy)]
+    pub struct C(pub f64, pub f64);
+    impl std::ops::Add for C {
+        type Output = C;
+        fn add(self, o: C) -> C {
+            C(self.0 + o.0, self.1 + o.1)
+        }
+    }
+    impl std::ops::Add<f64> for C {
+        type Output = C;
+        fn add(self, o: f64) -> C {
+            C(self.0 + o, self.1)
+        }
+    }
+    impl std::ops::Mul<f64> for C {
+        type Output = C;
+        fn mul(self, o: f64) -> C {
+            C(self.0 * o, self.1 * o)
+        }
+    }
+    impl std::ops::Div for C {
+        type Output = C;
+        fn div(self, o: C) -> C {
+            let n = o.0 * o.0 + o.1 * o.1;
+            C((self.0 * o.0 + self.1 * o.1) / n, (self.1 * o.0 - self.0 * o.1) / n)
+        }
+    }
+    impl C {
+        pub fn recip(self) -> C {
+            C(1.0, 0.0) / self
+        }
+    }
 }

@@ -495,10 +495,11 @@ pub fn write_dir(dir: &Path, files: &BTreeMap<String, Vec<u8>>, manifest: &str) 
     std::fs::write(dir.join("manifest.json"), manifest).unwrap();
 }
 
-/// A synthetic lsm2 saved state: one active type-A model, two channels.
-pub fn lsm2_state(tweak: impl Fn(&mut BTreeMap<u32, f32>)) -> ParamState {
+/// A representable synthetic LSM2 model (generated values only) for eight
+/// lanes: every mechanism the engine runs, nothing it would refuse.
+#[allow(dead_code)]
+pub fn lsm2_model(m: &mut BTreeMap<u32, f32>) {
     use aurora_speaker_tuning::compile::lsm2_ids as id;
-    let mut m: BTreeMap<u32, f32> = BTreeMap::new();
     m.insert(id::ENABLE_CLOSED_LOOP_TEMPERATURE, 0.0);
     m.insert(id::BYPASS_SYS_ID, 1.0);
     // type-A PilotToneAmplitude_dB: the peak axis reserves it
@@ -515,12 +516,12 @@ pub fn lsm2_state(tweak: impl Fn(&mut BTreeMap<u32, f32>)) -> ParamState {
             let set = |m: &mut BTreeMap<u32, f32>, k, v| {
                 m.insert(id::model(mgr, ty, k), v);
             };
-            set(&mut m, id::M_RDC, 5.0 + mgr as f32);
-            set(&mut m, id::M_ENABLE_RES1, 1.0);
-            set(&mut m, id::M_BL, 0.9);
-            set(&mut m, id::M_MMS_G, 0.3);
-            set(&mut m, id::M_RMS, 0.2);
-            set(&mut m, id::M_KMS, 1500.0 + 10.0 * mgr as f32);
+            set(m, id::M_RDC, 5.0 + mgr as f32);
+            set(m, id::M_ENABLE_RES1, 1.0);
+            set(m, id::M_BL, 0.9);
+            set(m, id::M_MMS_G, 0.3);
+            set(m, id::M_RMS, 0.2);
+            set(m, id::M_KMS, 1500.0 + 10.0 * mgr as f32);
         }
     }
     for ty in 0..3 {
@@ -588,6 +589,13 @@ pub fn lsm2_state(tweak: impl Fn(&mut BTreeMap<u32, f32>)) -> ParamState {
             m.insert(id::channel(c, id::CH_BAND_CENTER0 + j as u32), v);
         }
     }
+}
+
+/// A synthetic lsm2 saved state: one active type-A model, two channels.
+#[allow(dead_code)]
+pub fn lsm2_state(tweak: impl Fn(&mut BTreeMap<u32, f32>)) -> ParamState {
+    let mut m: BTreeMap<u32, f32> = BTreeMap::new();
+    lsm2_model(&mut m);
     tweak(&mut m);
     ParamState { sections: vec![ParamSection { scope: 0, element: 0, params: m.into_iter().collect() }] }
 }

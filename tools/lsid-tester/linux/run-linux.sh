@@ -56,7 +56,11 @@ log "DATA utc=$STAMP"
 log "DATA os=${PRETTY_NAME:-?} kernel=$(uname -r)"
 log "DATA dt.model=$(tr -d '\0' < /proc/device-tree/model 2>/dev/null) dt.compatible=$(tr '\0' ' ' < /proc/device-tree/compatible 2>/dev/null)"
 SPID=-
-[ -r /proc/device-tree/chosen/asahi,speaker-id ] && SPID=$(od -An -tu4 --endian=big /proc/device-tree/chosen/asahi,speaker-id | tr -d ' ')
+# LEGACY-ASAHI(2027-02-28): aura before the rename writes only asahi,speaker-id.
+for n in aurora asahi; do
+    f=/proc/device-tree/chosen/$n,speaker-id
+    [ -r "$f" ] && { SPID=$(od -An -tu4 --endian=big "$f" | tr -d ' '); break; }
+done
 log "DATA chosen.speaker_id=$SPID selinux=$(getenforce 2>/dev/null || echo none)"
 for p in speakerguardd-v2 aurora-speaker-upgrade pipewire; do
     v=$( (rpm -q "$p" 2>/dev/null || pacman -Q "$p" 2>/dev/null || echo "$p not-installed") | head -1)
