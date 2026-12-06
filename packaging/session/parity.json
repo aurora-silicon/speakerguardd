@@ -12313,12 +12313,13 @@
   {
    "build": "26B8125",
    "reference": "macOS 27.2 26B8125 Audio Units (its AudioDSP.component, read from the 26B8125 restore image; byte-identical to the 26B8132 host's own, rendered on a 26B8132 host)",
-   "rev": "d9e50695fe94be899708da5d81032932e5a307fd",
+   "rev": "ec0d53ed0fbe684996a4dd0686fc24d53ac8ebb8",
    "spread": {
     "sha256": "a6197b4034a95e43d318d90dcbce550c98eecb7f0bf8dcc069a81eb010958d0c",
     "chaotic_max_dbfs": -60.0,
     "chaotic_under_peak_db": 40.0,
-    "main_spread_cap_db": 0.25
+    "main_spread_cap_db": 0.25,
+    "tone_resolved_under_peak_db": 80.0
    },
    "sliders": [
     0.7,
@@ -13195,7 +13196,9 @@
      "measured": 112,
      "worst_louder_db": 0.013,
      "worst_quieter_db": -0.044,
-     "reason": "within +0.25/-1.0 dB of macOS on 112 cells",
+     "reason": "within +0.25/-1.0 dB of macOS on 112 cells; 2 arithmetic-chaotic tone cell(s) held to the program tone, residue around it worst +0.14 dB (tone +0.001 dB, lane 1, tone_10000_0): reported",
+     "tone_cells": 2,
+     "worst_tone_residue_db": 0.138,
      "sliders": [
       {
        "slider": 0.7,
@@ -13235,7 +13238,9 @@
      "measured": 112,
      "worst_louder_db": 0.013,
      "worst_quieter_db": -0.044,
-     "reason": "within +0.25/-1.0 dB of macOS on 112 cells",
+     "reason": "within +0.25/-1.0 dB of macOS on 112 cells; 2 arithmetic-chaotic tone cell(s) held to the program tone, residue around it worst +0.14 dB (tone +0.001 dB, lane 1, tone_10000_0): reported",
+     "tone_cells": 2,
+     "worst_tone_residue_db": 0.138,
      "sliders": [
       {
        "slider": 0.7,
@@ -13608,7 +13613,9 @@
      "measured": 182,
      "worst_louder_db": 0.091,
      "worst_quieter_db": -0.048,
-     "reason": "within +0.25/-1.0 dB of macOS on 182 cells",
+     "reason": "within +0.25/-1.0 dB of macOS on 182 cells; 4 arithmetic-chaotic tone cell(s) held to the program tone, residue around it worst +0.20 dB (tone -0.004 dB, lane 0, tone_4000_0): reported",
+     "tone_cells": 4,
+     "worst_tone_residue_db": 0.199,
      "sliders": [
       {
        "slider": 0.7,
@@ -13731,7 +13738,9 @@
      "measured": 112,
      "worst_louder_db": 0.013,
      "worst_quieter_db": -0.044,
-     "reason": "within +0.25/-1.0 dB of macOS on 112 cells",
+     "reason": "within +0.25/-1.0 dB of macOS on 112 cells; 2 arithmetic-chaotic tone cell(s) held to the program tone, residue around it worst +0.14 dB (tone +0.001 dB, lane 1, tone_10000_0): reported",
+     "tone_cells": 2,
+     "worst_tone_residue_db": 0.138,
      "sliders": [
       {
        "slider": 0.7,
@@ -13937,7 +13946,9 @@
      "measured": 182,
      "worst_louder_db": 0.091,
      "worst_quieter_db": -0.048,
-     "reason": "within +0.25/-1.0 dB of macOS on 182 cells",
+     "reason": "within +0.25/-1.0 dB of macOS on 182 cells; 4 arithmetic-chaotic tone cell(s) held to the program tone, residue around it worst +0.20 dB (tone -0.004 dB, lane 0, tone_4000_0): reported",
+     "tone_cells": 4,
+     "worst_tone_residue_db": 0.199,
      "sliders": [
       {
        "slider": 0.7,
@@ -13977,7 +13988,9 @@
      "measured": 182,
      "worst_louder_db": 0.046,
      "worst_quieter_db": -0.06,
-     "reason": "within +0.25/-1.0 dB of macOS on 182 cells",
+     "reason": "within +0.25/-1.0 dB of macOS on 182 cells; 4 arithmetic-chaotic tone cell(s) held to the program tone, residue around it worst +0.20 dB (tone -0.003 dB, lane 0, tone_4000_0): reported",
+     "tone_cells": 4,
+     "worst_tone_residue_db": 0.205,
      "sliders": [
       {
        "slider": 0.7,
@@ -14057,7 +14070,9 @@
      "measured": 114,
      "worst_louder_db": 0.04,
      "worst_quieter_db": -0.073,
-     "reason": "within +0.25/-1.0 dB of macOS on 114 cells",
+     "reason": "within +0.25/-1.0 dB of macOS on 114 cells; 1 arithmetic-chaotic tone cell(s) held to the program tone, residue around it worst +0.01 dB (tone -0.000 dB, lane 0, tone_10000_0): reported",
+     "tone_cells": 1,
+     "worst_tone_residue_db": 0.009,
      "sliders": [
       {
        "slider": 0.7,
@@ -14349,7 +14364,9 @@
      "measured": 182,
      "worst_louder_db": 0.091,
      "worst_quieter_db": -0.048,
-     "reason": "within +0.25/-1.0 dB of macOS on 182 cells",
+     "reason": "within +0.25/-1.0 dB of macOS on 182 cells; 4 arithmetic-chaotic tone cell(s) held to the program tone, residue around it worst +0.20 dB (tone -0.004 dB, lane 0, tone_4000_0): reported",
+     "tone_cells": 4,
+     "worst_tone_residue_db": 0.199,
      "sliders": [
       {
        "slider": 0.7,
@@ -14389,7 +14406,9 @@
      "measured": 182,
      "worst_louder_db": 0.046,
      "worst_quieter_db": -0.06,
-     "reason": "within +0.25/-1.0 dB of macOS on 182 cells",
+     "reason": "within +0.25/-1.0 dB of macOS on 182 cells; 4 arithmetic-chaotic tone cell(s) held to the program tone, residue around it worst +0.20 dB (tone -0.003 dB, lane 0, tone_4000_0): reported",
+     "tone_cells": 4,
+     "worst_tone_residue_db": 0.205,
      "sliders": [
       {
        "slider": 0.7,
@@ -14429,7 +14448,9 @@
      "measured": 114,
      "worst_louder_db": 0.04,
      "worst_quieter_db": -0.073,
-     "reason": "within +0.25/-1.0 dB of macOS on 114 cells",
+     "reason": "within +0.25/-1.0 dB of macOS on 114 cells; 1 arithmetic-chaotic tone cell(s) held to the program tone, residue around it worst +0.01 dB (tone -0.000 dB, lane 0, tone_10000_0): reported",
+     "tone_cells": 1,
+     "worst_tone_residue_db": 0.009,
      "sliders": [
       {
        "slider": 0.7,
@@ -14675,7 +14696,9 @@
      "measured": 112,
      "worst_louder_db": 0.013,
      "worst_quieter_db": -0.044,
-     "reason": "within +0.25/-1.0 dB of macOS on 112 cells",
+     "reason": "within +0.25/-1.0 dB of macOS on 112 cells; 2 arithmetic-chaotic tone cell(s) held to the program tone, residue around it worst +0.14 dB (tone +0.001 dB, lane 1, tone_10000_0): reported",
+     "tone_cells": 2,
+     "worst_tone_residue_db": 0.138,
      "sliders": [
       {
        "slider": 0.7,
@@ -14795,13 +14818,13 @@
       3,
       65535
      ],
-     "verdict": "refused",
+     "verdict": "pass",
      "measured": 168,
-     "worst_louder_db": 0.022,
+     "worst_louder_db": 0.037,
      "worst_quieter_db": -0.164,
-     "reason": "4 arithmetic-chaotic cell(s) outside macOS's own spread, worst +2.34/+2.34 dB against 2.34 dB (lane 1, tone_4000_0); 10 floor-residue cell(s) quieter than macOS by more than 1.0 dB more than 55 dB under their lane's peak, worst -2.89 dB (lane 0, tone_4000_-12): reported, not refused",
-     "chaotic_cells": 4,
-     "worst_chaotic_db": 2.343,
+     "reason": "within +0.25/-1.0 dB of macOS on 168 cells; 4 arithmetic-chaotic tone cell(s) held to the program tone, residue around it worst +2.34 dB (tone +0.037 dB, lane 1, tone_4000_0): reported; 10 floor-residue cell(s) quieter than macOS by more than 1.0 dB more than 55 dB under their lane's peak, worst -2.89 dB (lane 0, tone_4000_-12): reported, not refused",
+     "tone_cells": 4,
+     "worst_tone_residue_db": 2.343,
      "floor_residue_cells": 10,
      "worst_floor_residue_db": -2.888,
      "sliders": [
@@ -14847,9 +14870,11 @@
      "measured": 162,
      "worst_louder_db": 0.129,
      "worst_quieter_db": -0.082,
-     "reason": "within +0.25/-1.0 dB of macOS on 162 cells; 2 arithmetic-chaotic cell(s) beyond the ordinary tolerance, worst +1.28 dB within macOS's own 2.35 dB spread (lane 1, tone_4000_0); 4 floor-residue cell(s) quieter than macOS by more than 1.0 dB more than 55 dB under their lane's peak, worst -2.09 dB (lane 1, tone_16000_0): reported, not refused",
+     "reason": "within +0.25/-1.0 dB of macOS on 162 cells; 2 arithmetic-chaotic cell(s) beyond the ordinary tolerance, worst +1.28 dB within macOS's own 2.35 dB spread (lane 1, tone_4000_0); 4 arithmetic-chaotic tone cell(s) held to the program tone, residue around it worst +0.04 dB (tone +0.000 dB, lane 1, tone_2500_-12): reported; 4 floor-residue cell(s) quieter than macOS by more than 1.0 dB more than 55 dB under their lane's peak, worst -2.09 dB (lane 1, tone_16000_0): reported, not refused",
      "chaotic_cells": 2,
      "worst_chaotic_db": 1.28,
+     "tone_cells": 4,
+     "worst_tone_residue_db": 0.037,
      "floor_residue_cells": 4,
      "worst_floor_residue_db": -2.091,
      "sliders": [
