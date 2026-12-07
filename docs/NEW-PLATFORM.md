@@ -307,7 +307,7 @@ on the J413. A boot that has a valid record only checks the binding.
   prove the PCM-to-frame order (not the strap), but only with non-zero
   samples. That is not done without an explicit OK.
 - **The voicing graph.** The WirePlumber file still points at the interim
-  asahi-audio graph for the machine. A new board has no such graph, so its
+  aurora-audio graph for the machine. A new board has no such graph, so its
   protect stage runs, but nothing feeds it until the voicing is generated
   from the tuning bundle (lane B).
 - **Other amp families.** TAS2770 (M1) has no register check and no

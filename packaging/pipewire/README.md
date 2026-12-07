@@ -111,7 +111,7 @@ as PipeWire's `filter-chain.conf`) holding
   (`crates/sgv2-lv2/src/mic.rs`) that publishes the processed channel as the
   source named as macOS names the Mac's microphone, "MacBook Air
   Microphone" (`wiring.family_name`: the root device-tree model without
-  "Apple" and its variant), at priority 2005, the priority asahi-audio gives
+  "Apple" and its variant), at priority 2005, the priority aurora-audio gives
   its own microphone filter, so its headset rules still sit above it.
 
 **The lid.** The watcher runs the chain only while the card's
@@ -151,20 +151,20 @@ The microphone needs no speaker qualification. The speaker gate skips
 sessions) runs `speakerguardd-provision mic`: the same step on its own. Where
 `run` already took it in this boot it does nothing.
 
-**With asahi-audio.** asahi-audio attaches its microphone filter to
+**With aurora-audio.** aurora-audio attaches its microphone filter to
 WirePlumber's own node for the array (`node.software-dsp.rules` matching
 `api.alsa.path = "hw:<card>,<n>"`, `hide-parent`). The WirePlumber file
 disables that node, so that filter is not created while sgv2's graph is
 linked, and sgv2's own ALSA node (`hw:CARD=...`) matches none of its rules.
 Without sgv2's files (no array, a refused or partial design, a blob the
 plugin does not run, another user's session, a boot without provisioning)
-nothing of this is linked and asahi-audio's microphone filter is as it was.
+nothing of this is linked and aurora-audio's microphone filter is as it was.
 The states:
 
 | state | "<Mac> Microphone" | raw array |
 |---|---|---|
 | blob valid, files linked | sgv2's processed source (default input) | sgv2's internal ALSA node |
-| mic refused / absent / not the seat user | asahi-audio's filter, as before | hidden behind it, as before |
+| mic refused / absent / not the seat user | aurora-audio's filter, as before | hidden behind it, as before |
 | files linked, lid closed (`Internal Mic Jack` off) | none: the chain is stopped, applications move to another input | internal, closed |
 | files linked but the filter-chain or plugin fails to load | none (the chain exits; the watcher tries again, 1 s doubling to 30 s) | internal, so no built-in microphone is listed until the next provisioning removes the files |
 
