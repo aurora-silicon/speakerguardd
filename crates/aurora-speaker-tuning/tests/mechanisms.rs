@@ -260,6 +260,23 @@ fn lsm2_guarded_reports_non_passive_admittance_lr2() {
     // Negative control: passive non-negative LR2 under guarded static release is bounded, not refused.
     let passive = make(1.0, "m-lsm2-lr2-passive");
     assert!(mechanisms::unsupported(&passive).unwrap().is_empty());
+
+    // Thermal and model checks follow ChTuning rather than ChSpeakerType.
+    let files_bank = lsm2_files(|m| {
+        for base_id in sgv2_core::lsm2::companion::base_ids() {
+            m.entry(base_id).or_insert(0.0);
+        }
+        m.insert(id::CH_TUNING + 2, 2.0);
+        m.insert(id::CH_SPEAKER_TYPE + 2, 1.0);
+        m.insert(id::thermal(2, id::T_ENABLE), 0.0);
+        m.insert(id::model(id::MANAGER_DISPLACEMENT, 2, id::M_ENABLE_RES2), 1.0);
+    });
+    let mut t_bank = load(&files_bank, "m-lsm2-bank-vs-type");
+    t_bank.lsid = Some(companion);
+    let rep = mechanisms::unsupported(&t_bank).unwrap();
+    assert!(rep.contains(&"thermal type 2 disabled".to_owned()), "{rep:?}");
+    assert!(rep.contains(&"type 2 displacement resonator 2".to_owned()), "{rep:?}");
+    assert!(!rep.iter().any(|s| s.contains("type 1")), "{rep:?}");
 }
 
 #[test]
