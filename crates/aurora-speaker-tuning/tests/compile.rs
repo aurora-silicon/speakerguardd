@@ -1066,6 +1066,105 @@ fn static_lsid_lanes_may_use_their_tuning_bank() {
 }
 
 #[test]
+fn static_lsid_lanes_resolve_thermal_and_models_from_tuning_bank() {
+    use sgv2_core::{Io, ProtectionUnit};
+    // Assign ChTuning and ChSpeakerType differently per lane:
+    //   lane 0: ChTuning = 0, ChSpeakerType = 1
+    //   lane 1: ChTuning = 1, ChSpeakerType = 0
+    //   lane 2: ChTuning = 2, ChSpeakerType = 1
+    //   lane 3: ChTuning = 1, ChSpeakerType = 1
+    // Synthetic parameters per bank (0, 1, 2):
+    let bank_thermal = [
+        (25.0f32, 3.0f32, 40.0f32, 100.0f32, 42.0f32),
+        (35.0f32, 4.0f32, 50.0f32, 120.0f32, 44.0f32),
+        (80.0f32, 0.5f32, 60.0f32, 80.0f32, 46.0f32),
+    ];
+    let bank_model = [
+        (4.0f32, 1.5f32, 1.0f32, 1.2f32, 8000.0f32),
+        (6.0f32, 1.8f32, 1.4f32, 1.6f32, 9500.0f32),
+        (3.5f32, 0.6f32, 0.2f32, 0.3f32, 5000.0f32),
+    ];
+    let bank_lr2 = [(0.2f32, 60e-6f32, 35e-6f32), (0.3f32, 80e-6f32, 45e-6f32), (1e-5f32, 1e-6f32, 0.2f32)];
+    let tunings = [0u32, 1, 2, 1];
+    let spk_types = [1u32, 0, 1, 1];
+
+    let (_, guarded) = static_case("c-lsid-bank-resolve", |m| {
+        m.insert(id::PILOT[1] + id::P_AMPLITUDE_DB, -40.0);
+        m.insert(id::PILOT[2] + id::P_AMPLITUDE_DB, -40.0);
+        for c in 0..4 {
+            m.insert(id::CH_TUNING + c as u32, tunings[c] as f32);
+            m.insert(id::CH_SPEAKER_TYPE + c as u32, spk_types[c] as f32);
+        }
+        for b in 0..3 {
+            let tb = b as u32;
+            let (rv, tv, rm, tm, amb) = bank_thermal[b];
+            m.insert(id::thermal(tb, id::T_RTH_VC), rv);
+            m.insert(id::thermal(tb, id::T_TAU_VC), tv);
+            m.insert(id::thermal(tb, id::T_RTH_MG), rm);
+            m.insert(id::thermal(tb, id::T_TAU_MG), tm);
+            m.insert(id::thermal(tb, id::T_AMBIENT), amb);
+            let (rdc, bl, mms_g, rms, kms) = bank_model[b];
+            for mgr in [id::MANAGER_IMPEDANCE, id::MANAGER_ADMITTANCE, id::MANAGER_DISPLACEMENT, id::MANAGER_VELOCITY] {
+                m.insert(id::model(mgr, tb, id::M_USE_GENERIC_RDC), 0.0);
+                m.insert(id::model(mgr, tb, id::M_USE_GENERIC_RES1), 0.0);
+                m.insert(id::model(mgr, tb, id::M_RDC), rdc);
+                m.insert(id::model(mgr, tb, id::M_BL), bl);
+                m.insert(id::model(mgr, tb, id::M_MMS_G), mms_g);
+                m.insert(id::model(mgr, tb, id::M_RMS), rms);
+                m.insert(id::model(mgr, tb, id::M_KMS), kms);
+            }
+            let (r2, le, l2) = bank_lr2[b];
+            m.insert(id::model(id::MANAGER_ADMITTANCE, tb, id::M_ENABLE_LR2), if b == 2 { 1.0 } else { 0.0 });
+            m.insert(id::model(id::MANAGER_ADMITTANCE, tb, id::M_USE_GENERIC_LR2), 0.0);
+            m.insert(id::model(id::MANAGER_ADMITTANCE, tb, id::M_LR2_R2), r2);
+            m.insert(id::model(id::MANAGER_ADMITTANCE, tb, id::M_LR2_LE), le);
+            m.insert(id::model(id::MANAGER_ADMITTANCE, tb, id::M_LR2_L2), l2);
+        }
+    });
+
+    let (mut unit, _) = released(&guarded);
+    let params = *unit.params();
+    for c in 0..4 {
+        let b = tunings[c] as usize;
+        let cp = params.ch[c];
+        let (rv, tv, rm, tm, amb) = bank_thermal[b];
+        let (rdc, bl, mms_g, rms, kms) = bank_model[b];
+        assert_eq!(cp.rth_vc, rv, "ch{c} rth_vc");
+        assert_eq!(cp.tau_vc, tv, "ch{c} tau_vc");
+        assert_eq!(cp.rth_mag, rm, "ch{c} rth_mag");
+        assert_eq!(cp.tau_mag, tm, "ch{c} tau_mag");
+        assert_eq!(cp.ambient, amb, "ch{c} ambient");
+        assert_eq!(cp.rdc, rdc, "ch{c} rdc");
+        assert_eq!(cp.bl, bl, "ch{c} bl");
+        assert_eq!(cp.mms_kg, mms_g * 1e-3, "ch{c} mms_kg");
+        assert_eq!(cp.rms, rms, "ch{c} rms");
+        assert_eq!(cp.kms, kms, "ch{c} kms");
+        if b == 2 {
+            assert!(cp.admittance_bound > 1.0, "bank 2 LR2 bound should exceed 1.0");
+        } else {
+            assert_eq!(cp.admittance_bound, 1.0, "bank {b} LR2 bound");
+        }
+    }
+
+    // Drive a short loud synthetic 60 Hz burst: lane 2 (bank 2: high Rth_vc, short tau_vc)
+    // heats and requests temperature limiting promptly, unlike bank 1.
+    let frames = 4800usize;
+    let input: Vec<f32> = (0..frames).map(|i| (2.0 * std::f32::consts::PI * 60.0 * i as f32 / 48000.0).sin()).collect();
+    let mut storage = vec![vec![0.0f32; frames]; 4];
+    let mut output: Vec<_> = storage.iter_mut().map(|s| s.as_mut_slice()).collect();
+    let h = unit.process(Io { input: &[&input[..]; 4], output: &mut output, sense: &[], frames });
+    assert!(!h.is_failsafe(), "{h:?}");
+    let mut telem = sgv2_core::Telemetry::new();
+    unit.telemetry(&mut telem);
+    assert!(
+        telem.channels[2].axis_gain[4] < 0.9,
+        "lane 2 bank-2 temp axis should bite: {:?}",
+        telem.channels[2].axis_gain
+    );
+    assert_eq!(telem.channels[1].axis_gain[4], 1.0, "lane 1 bank-1 should stay unattenuated");
+}
+
+#[test]
 fn static_lsid_admittance_inductance_never_lowers_the_modeled_power() {
     let branch = |r2: f32, le: f32, l2: f32| {
         move |m: &mut BTreeMap<u32, f32>| {

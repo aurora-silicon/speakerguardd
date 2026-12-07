@@ -75,8 +75,11 @@ and closed-loop temperature. Three differences follow from what is run:
 - The mid/high rail, battery and soft-knee amplifier models act only on the
   power axis. With `ControlPower` off they change no gain (the engine's own
   rule), so they are accepted then and refused otherwise.
-- A lane may use tuning bank 1 or 2. Without the estimator the bank only
-  selects the pilot block whose amplitude the peak axis reserves.
+- A lane's tuning bank (`ChTuning`, `0..=2`) selects its thermal block,
+  electro-mechanical model blocks (impedance, admittance, displacement,
+  velocity, acceleration, and LR2 admittance bound), and the pilot block whose
+  amplitude the peak axis reserves, whereas `ChSpeakerType` is the speaker
+  family selector.
 - The current model has no inductive branch. Where leaving it out could lower
   the modeled power, the current model is scaled until it cannot; see below.
 
