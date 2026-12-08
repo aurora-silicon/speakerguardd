@@ -771,7 +771,7 @@ fn compile_lsm2(t: &Tuning, b: &Bound, diags: &mut Diagnostics) -> Result<Compil
                 (id::MANAGER_VELOCITY, "velocity"),
             ] {
                 if get(id::model(m, bank, id::M_ENABLE_RES1))? == 0.0 {
-                    let feature = format!("type {bank} {manager} model without resonator 1");
+                    let feature = format!("bank {bank} {manager} model without resonator 1");
                     if !unsupported.contains(&feature) {
                         unsupported.push(feature);
                     }
@@ -785,7 +785,7 @@ fn compile_lsm2(t: &Tuning, b: &Bound, diags: &mut Diagnostics) -> Result<Compil
                 ] {
                     let bounded = static_release && m == id::MANAGER_ADMITTANCE && k == id::M_ENABLE_LR2;
                     if !bounded && get(id::model(m, bank, k))? != 0.0 {
-                        let feature = format!("type {bank} {manager} {name}");
+                        let feature = format!("bank {bank} {manager} {name}");
                         if !unsupported.contains(&feature) {
                             unsupported.push(feature);
                         }

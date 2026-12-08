@@ -187,7 +187,7 @@ fn collect_lsm2_base(
             return Err(bad(format!("Ch{c}SpeakerType {ty} is not a type A/B/C")));
         }
         if get(id::thermal(bank, id::T_ENABLE))? == 0.0 {
-            push_unique(out, format!("thermal type {bank} disabled"));
+            push_unique(out, format!("thermal bank {bank} disabled"));
         }
         let model_key = id::channel(c, id::CH_POWER_AMP_MODEL);
         if g.get(model_key).is_none() {
@@ -214,7 +214,7 @@ fn collect_lsm2_base(
             (id::MANAGER_VELOCITY, "velocity"),
         ] {
             if get(id::model(m, bank, id::M_ENABLE_RES1))? == 0.0 {
-                push_unique(out, format!("type {bank} {manager} model without resonator 1"));
+                push_unique(out, format!("bank {bank} {manager} model without resonator 1"));
             }
             for (k, name) in [
                 (id::M_ENABLE_RES2, "resonator 2"),
@@ -226,9 +226,9 @@ fn collect_lsm2_base(
                 let bounded = static_release && m == id::MANAGER_ADMITTANCE && k == id::M_ENABLE_LR2;
                 if get(id::model(m, bank, k))? != 0.0 {
                     if !bounded {
-                        push_unique(out, format!("type {bank} {manager} {name}"));
+                        push_unique(out, format!("bank {bank} {manager} {name}"));
                     } else if !admittance_lr2_passive(g, bank)? {
-                        push_unique(out, format!("type {bank} non-passive admittance LR2 inductance"));
+                        push_unique(out, format!("bank {bank} non-passive admittance LR2 inductance"));
                     }
                 }
             }
@@ -237,7 +237,7 @@ fn collect_lsm2_base(
             let k = |o: u32| get(id::model(id::MANAGER_ACCELERATION, bank, o));
             if k(id::M_USE_COMPENSATION)? != 0.0 {
                 if k(id::M_ENABLE_RES1)? == 0.0 {
-                    push_unique(out, format!("type {bank} acceleration compensation without resonator 1"));
+                    push_unique(out, format!("bank {bank} acceleration compensation without resonator 1"));
                 }
                 for (o, name) in [
                     (id::M_ENABLE_RES2, "resonator 2"),
@@ -246,7 +246,7 @@ fn collect_lsm2_base(
                     (id::M_PASSIVE_RADIATOR, "passive radiator"),
                 ] {
                     if k(o)? != 0.0 {
-                        push_unique(out, format!("type {bank} acceleration compensation {name}"));
+                        push_unique(out, format!("bank {bank} acceleration compensation {name}"));
                     }
                 }
             }
