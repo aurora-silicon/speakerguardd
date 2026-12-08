@@ -870,16 +870,27 @@ def mic_check(blob, args):
         return {"result": "refused", "detail": f"the microphone check did not answer ({e})"}
 
 
-def find_mic_pcm(desc, wait, proc):
-    """The array's capture PCM on the running card, waiting up to `wait`
-    seconds for the card as find_card does for the speakers'."""
+def find_mic_pcm(desc, wait, proc, dev_dir="/dev/snd"):
+    """`desc` on the running card, waiting up to `wait` seconds for the
+    card as find_card does for the speakers': the card's name (the standard
+    "Apple<chassis>Mic" or an older kernel's), the array's capture PCM and
+    the low-power microphone's (lpmic_dev; None when the card has none)."""
     deadline = time.monotonic() + wait
     while True:
-        dev = wiring.live_mic_pcm(desc, proc)
-        if dev is not None:
-            return dev
+        card = wiring.live_mic_card(desc, proc)
+        if card is not None:
+            live = dict(desc, card=card)
+            dev = wiring.live_mic_pcm(live, proc)
+            if dev is not None:
+                # The LPMic, where the kernel gives its layout (the built-in
+                # microphone standard's "lpmic:<n>ch@<rate>" component).
+                lay = wiring.mic_component(wiring.card_components(card, proc, dev_dir), "lpmic")
+                lp = wiring.live_lpmic_pcm(live, proc) if lay else None
+                return dict(live, dev=dev, lpmic_dev=lp, lpmic_channels=lay[0] if lp is not None else None,
+                            lpmic_rate=lay[1] if lp is not None else None)
         if time.monotonic() >= deadline:
-            raise Absent(f"no microphone capture PCM on card {desc['card']} after {wait:.0f} s")
+            raise Absent(f"no microphone capture PCM on card {' or '.join(desc.get('cards') or [desc['card']])} "
+                         f"after {wait:.0f} s")
         time.sleep(0.025)
 
 
@@ -986,8 +997,9 @@ def mic_step(args, p):
             raise Failed("tuning provenance must name this board and this Mac's unit, extracted from its own macOS")
         rec.update(bundle_digest=ident["digest"], macos_build=ident["macos_build"], source=ident.get("source", src),
                    compiler=f"{ident.get('reader')}:{sha256_file(cli)[:16]}")
-        desc = dict(desc, dev=find_mic_pcm(desc, args.card_wait, p.proc_asound))
-        rec.update(card=desc["card"], dev=desc["dev"], channels=desc["channels"], rate=desc["rate"])
+        desc = find_mic_pcm(desc, args.card_wait, p.proc_asound, p.dev_snd)
+        rec.update(card=desc["card"], dev=desc["dev"], channels=desc["channels"], rate=desc["rate"],
+                   lpmic_dev=desc["lpmic_dev"])
         old = read_kv(p.mic_bind)
         why = "forced" if args.force else None
         if why is None:
@@ -1640,12 +1652,11 @@ def wait_switch_test(p, limit):
 _SPATIAL_DEFAULT = re.compile(r"(?m)^(default\.configured\.audio\.sink[^=\n]*)=sgv2\.spatial\.([A-Za-z0-9_-]+)[ \t]*$")
 
 
-def migrate_speaker_default():
-    """Point a remembered default on the old spatial sink at the one speaker
-    sink, in WirePlumber's own state file, before WirePlumber starts
-    (graph-user runs ahead of it): otherwise WirePlumber finds no node of
-    that name and falls back to whichever sink has the highest priority,
-    which need not be the speakers. Only that key's value changes; a file
+def _migrate_default(pattern, repl, what):
+    """Rewrite one remembered default in WirePlumber's own state file,
+    before WirePlumber starts (graph-user runs ahead of it): otherwise
+    WirePlumber finds no node of the old name and falls back to whichever
+    node has the highest priority. Only that key's value changes; a file
     that is absent, a link or unreadable is left alone. Never raises."""
     base = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
     path = os.path.join(base, "wireplumber", "default-nodes")
@@ -1654,15 +1665,33 @@ def migrate_speaker_default():
             return False
         with open(path) as f:
             text = f.read()
-        new = _SPATIAL_DEFAULT.sub(r"\1=sgv2.voicing.\2", text)
+        new = pattern.sub(repl, text)
         if new == text:
             return False
         write_atomic(path, new, mode=stat.S_IMODE(os.stat(path).st_mode))
     except (OSError, UnicodeError) as e:
-        log(f"remembered speaker default not migrated ({path}: {e})")
+        log(f"remembered {what} default not migrated ({path}: {e})")
         return False
-    log(f"{path}: the remembered speaker default is the one speaker sink now (was the separate spatial sink)")
+    log(f"{path}: the remembered {what} default moved to its new node")
     return True
+
+
+def migrate_speaker_default():
+    """A remembered default on the old spatial sink points at the one
+    speaker sink (speakerguardd#355)."""
+    return _migrate_default(_SPATIAL_DEFAULT, r"\1=sgv2.voicing.\2", "speaker")
+
+
+# The processed microphone was sgv2.mic.<chassis> before the built-in
+# microphone standard named it sgv2.mic.hqai.<chassis>.
+_MIC_DEFAULT = re.compile(
+    r"(?m)^(default\.configured\.audio\.source[^=\n]*)=sgv2\.mic\.(?!raw\.|hqai\.|lpmic\.)([A-Za-z0-9_-]+)[ \t]*$")
+
+
+def migrate_mic_default():
+    """A remembered default on the old processed microphone's name points at
+    its standard name, sgv2.mic.hqai.<chassis>."""
+    return _migrate_default(_MIC_DEFAULT, r"\1=sgv2.mic.hqai.\2", "microphone")
 
 
 def cmd_graph_user(args, p):
@@ -1675,6 +1704,7 @@ def cmd_graph_user(args, p):
 
     wait_switch_test(p, args.switch_test_wait)
     migrate_speaker_default()
+    migrate_mic_default()
     conf = read_kv(p.conf)
     st = read_kv(p.graph_state)
     seat = conf.get("SGV2_UID") == str(os.getuid()) and st.get("result") == "pass"

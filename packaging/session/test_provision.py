@@ -20,6 +20,7 @@ import tempfile
 import time
 import types
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -796,7 +797,7 @@ class SeatSessionRefresh(Base):
         j274 = prov.graph_alsa_nodes(os.path.join(pw_dir, "sgv2-j274.conf"))
         self.assertEqual(j274, [("sgv2.speaker.j274", "AppleJ274")])
         mic = prov.graph_alsa_nodes(os.path.join(pw_dir, "sgv2-mic-j616.conf"))
-        self.assertEqual(mic, [("sgv2.mic.raw.j616", "AppleJ616HPAI")])
+        self.assertEqual(mic, [("sgv2.mic.raw.j616", "AppleJ616Mic")])
 
     def test_user_pw_nodes_uses_setpriv_and_parses_json(self):
         calls = []
@@ -3060,7 +3061,8 @@ class Microphone(Base):
         self.assertEqual(prov.sha256_file(self.p.mic_published), bind["mic_sha256"])
         self.assertEqual(os.path.basename(self.p.mic_published), os.path.basename(gen.MIC_PARAMS))
         # the graph is the generator's, for the running card
-        desc = dict(gen.mic_machine("j316"), dev=0)
+        desc = dict(gen.mic_machine("j316"), card="AppleJ316HPAI", dev=0, lpmic_dev=None, lpmic_channels=None,
+                    lpmic_rate=None)
         src = "the device tree of j316s"
         self.assertEqual(self.mic_confs(), ["chain/sgv2-mic-j316.chain.conf", "pipewire/sgv2-mic-j316.conf",
                                             "wireplumber/61-sgv2-mic-j316.conf"])
@@ -3235,9 +3237,40 @@ class Microphone(Base):
         self.assertNotIn("mic-compile", self.calls())
         self.assertEqual(prov.read_kv(self.p.bind)["result"], "pass")
 
+    def test_a_standard_card_gets_the_lpmic_source(self):
+        import wiring
+        # the standard card (Apple<chassis>Mic): HQAI on 0, LPMic on 1, and
+        # the LPMic's layout in the card components
+        shutil.rmtree(os.path.join(self.p.proc_asound, "AppleJ316HPAI"))
+        self.mic_card(card="AppleJ316Mic", dev=0, pcm_id="hpai")
+        self.mic_card(card="AppleJ316Mic", dev=1, pcm_id="lpai")
+        with mock.patch.object(wiring, "card_components", return_value="hqai:3ch@48000 lpmic:3ch@16000"):
+            self.assertEqual(self.run_(), 0)
+        rec = self.mic_record()
+        self.assertEqual((rec["result"], rec["card"], rec["dev"], rec["lpmic_dev"]), ("pass", "AppleJ316Mic", 0, 1))
+        with open(os.path.join(self.p.mic_graph, "pipewire", "sgv2-mic-j316.conf")) as f:
+            pw = f.read()
+        with open(os.path.join(self.p.mic_graph, "chain", "sgv2-mic-j316.chain.conf")) as f:
+            chain = f.read()
+        self.assertIn('api.alsa.path          = "hw:CARD=AppleJ316Mic,DEV=1"', pw)
+        self.assertIn('node.name          = "sgv2.mic.lpmic.j316"', chain)
+        self.assertIn('node.name          = "sgv2.mic.hqai.j316"', chain)
+
+    def test_an_older_kernel_card_gets_no_lpmic_source(self):
+        import wiring
+        self.mic_card(dev=1, pcm_id="lpai")
+        with mock.patch.object(wiring, "card_components", return_value=""):
+            self.assertEqual(self.run_(), 0)
+        rec = self.mic_record()
+        self.assertEqual((rec["result"], rec["card"], rec["lpmic_dev"]), ("pass", "AppleJ316HPAI", None))
+        with open(os.path.join(self.p.mic_graph, "chain", "sgv2-mic-j316.chain.conf")) as f:
+            self.assertNotIn("lpmic", f.read())
+
     def test_the_pcm_is_found_by_its_id_else_the_drivers_device(self):
         import wiring
         desc = wiring.describe_mic(wiring.read_mic_dt(self.dt))
+        desc = dict(desc, card=wiring.live_mic_card(desc, self.p.proc_asound))
+        self.assertEqual(desc["card"], "AppleJ316HPAI")
         self.assertEqual(wiring.live_mic_pcm(desc, self.p.proc_asound), 0)
         self.mic_card(dev=3, pcm_id="hpai")
         self.mic_card(dev=0, pcm_id="lpai")
@@ -3729,6 +3762,20 @@ class SpeakerDefault(Base):
         self.assertEqual(os.stat(self.state()).st_mode & 0o777, 0o600)
         # once: nothing left to move
         self.assertFalse(prov.migrate_speaker_default())
+
+    def test_a_default_on_the_old_microphone_name_moves_to_the_hqai_source(self):
+        self.state("[default-nodes]\n"
+                   "default.configured.audio.sink=sgv2.voicing.j616\n"
+                   "default.configured.audio.source=sgv2.mic.j616\n")
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertTrue(prov.migrate_mic_default())
+        self.assertEqual(self.read(), "[default-nodes]\n"
+                                      "default.configured.audio.sink=sgv2.voicing.j616\n"
+                                      "default.configured.audio.source=sgv2.mic.hqai.j616\n")
+        # once; and the standard names are left alone
+        self.assertFalse(prov.migrate_mic_default())
+        self.state("[default-nodes]\ndefault.configured.audio.source=sgv2.mic.lpmic.j616\n")
+        self.assertFalse(prov.migrate_mic_default())
 
     def test_graph_user_migrates_the_default(self):
         self.state("[default-nodes]\ndefault.configured.audio.sink=sgv2.spatial.j413\n")
