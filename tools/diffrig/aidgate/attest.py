@@ -652,6 +652,120 @@ def merge(path, law, release):
     return doc
 
 
+def relaw_side(bin_dir, v, build, prog, work, tag, mx):
+    """What attest.py gate reads from one build for variant v: the voicing-check result (law
+    field removed), the volume law at every slider, and sha256 of every voicing-render output
+    (full volume, then each slider point)."""
+    import hashlib
+    env = {**os.environ, "SGV2_MACOS_BUILD": build}
+    if mx:
+        env["SGV2_BUZZKILL_MATRIX"] = mx[1]
+    root = ["--tunings-root", v["tree"], "--aid", str(v["aid"])]
+    extra = [] if v["speaker_id"] is None else ["--speaker-id", str(v["speaker_id"])]
+
+    def nolaw(o):
+        if isinstance(o, dict):
+            return {k: nolaw(x) for k, x in o.items() if k != "law"}
+        return [nolaw(x) for x in o] if isinstance(o, list) else o
+
+    r = subprocess.run([tool(bin_dir, "aurora-speaker-tuning"), "voicing-check", "--json"] + mx + root + extra,
+                       capture_output=True, text=True, timeout=900, env=env)
+    try:
+        chk = nolaw(json.loads(r.stdout))
+    except ValueError:
+        chk = {"error": (r.stderr or r.stdout)[-300:]}
+    out = {"check_rc": r.returncode, "check": chk, "volume": [], "renders": {}, "failed": []}
+    z = os.path.join(work, "silence-512.f32")
+    for sl in SLIDERS:
+        r = subprocess.run([tool(bin_dir, "voicing-render")] + root + extra + ["--in", z, "--out", os.devnull,
+                           "--mvsc", repr(sl), "--mvol", "auto"], capture_output=True, text=True, timeout=300, env=env)
+        db = next((ln.split("->")[1].split()[0] for ln in r.stderr.splitlines()
+                   if ln.startswith("mvol auto:") and "->" in ln), None)
+        out["volume"].append([sl, db])
+        if r.returncode or db is None:
+            out["failed"].append(f"volume law at {sl}")
+    for mvsc, mvol in [(1.0, "0.0")] + [(sl, db) for sl, db in out["volume"] if db is not None]:
+        o = os.path.join(work, f"{tag}.{mvsc!r}.f32")
+        r = subprocess.run([tool(bin_dir, "voicing-render")] + root + extra +
+                           ["--in", prog + ".f32", "--out", o, "--mvsc", repr(mvsc), "--mvol", str(mvol)],
+                           capture_output=True, text=True, timeout=900, env=env)
+        if r.returncode:
+            out["failed"].append(f"render at {mvsc}")
+            continue
+        out["renders"][repr(mvsc)] = hashlib.sha256(open(o, "rb").read()).hexdigest()
+        os.unlink(o)
+    return out
+
+
+def relaw(a):
+    """Carry every release block over to new rendering code that renders every variant
+    byte-identically (see README, "Law changes that render nothing differently")."""
+    from concurrent.futures import ThreadPoolExecutor
+    doc = json.load(open(a.parity))
+    sets = {}
+    for x in a.variants:
+        build, rest = x.split("=", 1)
+        path, _, matrix = rest.partition(":")
+        vs = json.load(open(path))
+        if vs["build"] != build:
+            raise SystemExit(f"{path}: variants of {vs['build']}, not {build}")
+        sets[build] = (vs, matrix or None)
+    blocks = {r["build"]: r for r in doc["releases"]}
+    if set(sets) != set(blocks):
+        raise SystemExit(f"relaw needs the variants of every release block and no other: file has {sorted(blocks)}, "
+                         f"given {sorted(sets)}")
+    for build, (vs, _) in sets.items():
+        want = {e["key"] for e in blocks[build]["entries"] if e.get("key")}
+        have = {v["key"] for v in vs["variants"] if v.get("key")}
+        if want != have:
+            raise SystemExit(f"{build}: the variants' tuning keys differ from the block's "
+                             f"({len(want - have)} missing, {len(have - want)} extra)")
+    tasks = [(b, v, m) for b, (vs, m) in sorted(sets.items()) for v in vs["variants"] if v.get("key")]
+    os.makedirs(a.work, exist_ok=True)
+    z = os.path.join(a.work, "silence-512.f32")
+    if not os.path.exists(z):
+        open(z, "wb").write(bytes(8 * 512))
+    def law(bin_dir):
+        b, v, m = tasks[0]
+        rc, k = run_json([tool(bin_dir, "aurora-speaker-tuning"), "voicing-check", "--key-only"] +
+                         (["--buzzkill-matrix", m] if m else []) + ["--tunings-root", v["tree"], "--aid", str(v["aid"])])
+        return k.get("law")
+    old_law, new_law = law(a.old_bin), law(a.new_bin)
+    if old_law != doc["law"]:
+        raise SystemExit(f"the old build is law {old_law}, but {a.parity} attests {doc['law']}: "
+                         "relaw only carries a file from the code that produced it")
+    if new_law is None or new_law == old_law:
+        raise SystemExit(f"the new build's law is {new_law}: nothing to carry")
+
+    def one(t):
+        build, v, matrix = t
+        name = f"{build}-" + ref_name(v)
+        mx = ["--buzzkill-matrix", matrix] if matrix else []
+        A = relaw_side(a.old_bin, v, build, a.prog, a.work, name + ".old", mx)
+        B = relaw_side(a.new_bin, v, build, a.prog, a.work, name + ".new", mx)
+        if A["failed"] or B["failed"]:
+            return name, f"no evidence: {A['failed'] or B['failed']}"
+        if A["check"].get("key") != v["key"]:
+            return name, "the old build's tuning key differs from the variants file"
+        diff = [k for k in ("check_rc", "check", "volume", "renders") if A[k] != B[k]]
+        return name, ("differs: " + ", ".join(diff)) if diff else None
+
+    bad = []
+    with ThreadPoolExecutor(a.jobs) as ex:
+        for name, why in ex.map(one, tasks):
+            print(f"{'ok  ' if not why else 'FAIL'} {name}{': ' + why if why else ''}", flush=True)
+            if why:
+                bad.append(name)
+    if bad:
+        raise SystemExit(f"{len(bad)}/{len(tasks)} tunings render or check differently: re-gate them (attest.py gate)")
+    doc["law"] = new_law
+    with open(a.out, "w") as f:
+        json.dump(doc, f, indent=1)
+        f.write("\n")
+    print(f"relaw: {len(tasks)} tunings in {len(blocks)} release blocks identical; law {old_law} -> {new_law}")
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -678,7 +792,16 @@ def main():
         sp.add_argument("--" + k, required=True)
     sp.add_argument("--perturbed", nargs="+", required=True)
     sp.add_argument("--slider", type=float, help="the references are at this volume slider: settled cells only")
+    rl = sub.add_parser("relaw", help="carry parity.json to new code that renders every tuning identically")
+    for k in ("parity", "old_bin", "new_bin", "prog", "out"):
+        rl.add_argument("--" + k.replace("_", "-"), dest=k, required=True)
+    rl.add_argument("--variants", action="append", required=True,
+                    help="BUILD=VARIANTS.json[:BUZZKILL_MATRIX], once per release block in --parity")
+    rl.add_argument("--work", default="/tmp/attest-relaw")
+    rl.add_argument("--jobs", type=int, default=8)
     a = ap.parse_args()
+    if a.cmd == "relaw":
+        return relaw(a)
     if a.cmd == "spread" and len(a.perturbed) < 4:
         raise SystemExit("spread needs at least four perturbed reference sets")
     if a.cmd == "variants":
