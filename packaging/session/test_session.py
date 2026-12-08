@@ -1001,6 +1001,7 @@ class Generated(unittest.TestCase):
             self.assertIn('audio.position = [ FL FR ]', generated)
             self.assertIn('capture.volumes = [ { control = "voicing:volume"', generated)
             self.assertIn('scale = cubic', generated)
+            self.assertIn('scale = cubic soft-mute = false }', generated)
             b = gen.voicing_bound(c["aid"]) or []
             ports = " ".join(f'"b{lane}:Out"' if lane < len(b) and b[lane] < 0 else f'"voicing:out_{lane}"' for lane in w[0])
             self.assertIn(f'outputs = [ {ports} ]', generated)

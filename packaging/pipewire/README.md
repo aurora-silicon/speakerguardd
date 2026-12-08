@@ -71,8 +71,11 @@ controls are not exposed; the chain uses its centred defaults. The sink's
 `channelVolumes` a second time ahead of `voicing:volume` (PipeWire's
 `filter-graph` omits `softMute`/`softVolumes` on a redundant `mute` or
 `channelVolumes` `Props` write, which clears `audioconvert`'s
-`have_soft_volume` flag); `mute = true` still silences `channelmix` directly,
-and `voicing:volume = 0.0` silences the chain output.
+`have_soft_volume` flag), and `voicing:volume = 0.0` silences the chain
+output. The volume control sets `soft-mute = false`, so a mute reaches the graph only as
+`voicing:volume = 0.0`, which the plugin fades over 20 ms; PipeWire builds
+without that key keep muting `channelmix` ahead of the graph, and the voicing
+filters then ring on the cut input.
 
 After an approved per-board gate change, rerun provisioning and the
 self-check/activation sequence, then restart the graph's PipeWire session so
