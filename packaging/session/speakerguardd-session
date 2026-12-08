@@ -428,27 +428,45 @@ class Card:
     """Read-only access to the speaker card's "Speaker Protection" control."""
 
     def __init__(self, card_id, proc_asound="/proc/asound", dev_snd="/dev/snd"):
-        try:
-            # /proc/asound/<id> is a link to card<N>
-            self.index = int(os.readlink(os.path.join(proc_asound, card_id)).removeprefix("card"))
-        except (OSError, ValueError):
+        self.card_id = card_id
+        self._proc_asound = proc_asound
+        self._dev_snd = dev_snd
+        if not self._resolve():
             raise SystemExit(f"no ALSA card {card_id}")
-        self.path = os.path.join(dev_snd, f"controlC{self.index}")
         self.fd = None
         self.events = False
         self._waiting_logged = False
         self.ensure()
 
+    def _resolve(self):
+        """Find the card's control device from its id; False if the card is
+        not registered. A card that goes away (its driver unbound, as after
+        a resume from disk) can come back under another number."""
+        try:
+            # /proc/asound/<id> is a link to card<N>
+            index = int(os.readlink(os.path.join(self._proc_asound, self.card_id)).removeprefix("card"))
+        except (OSError, ValueError):
+            return False
+        self.index = index
+        self.path = os.path.join(self._dev_snd, f"controlC{index}")
+        return True
+
     def ensure(self):
         """Open the ALSA control device if not yet open (e.g. while waiting
-        for seat0 uaccess ACLs in a lingered or pre-login SSH session).
-        Returns True once open, False while inaccessible."""
+        for seat0 uaccess ACLs in a lingered or pre-login SSH session, or for
+        a card that went away to register again). Returns True once open,
+        False while inaccessible."""
         if self.fd is not None:
             return True
+        if not self._resolve():
+            if not self._waiting_logged:
+                log(f"waiting for ALSA card {self.card_id}: speakers stay held")
+                self._waiting_logged = True
+            return False
         try:
             fd = os.open(self.path, os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK)
         except OSError as e:
-            if e.errno not in (errno.EACCES, errno.EPERM, errno.ENOENT):
+            if e.errno not in (errno.EACCES, errno.EPERM, errno.ENOENT, errno.ENODEV, errno.ENXIO):
                 raise
             if not self._waiting_logged:
                 log(f"waiting for access to {self.path} ({e.strerror or e}): speakers stay held")
@@ -469,19 +487,27 @@ class Card:
         return True
 
     def drain(self):
-        """Discard pending control events; True if there were any."""
+        """Discard pending control events; True if there were any, or if the
+        card went away. A card that went away (end of file or a read error)
+        keeps the descriptor readable for ever, and the kernel cannot finish
+        removing the card while any file holds it open: the control is
+        closed, and the loop runs at once to unlink the amps."""
         if self.fd is None:
             return False
         got = False
-        while True:
+        while self.fd is not None:
             try:
-                if not os.read(self.fd, _EVENT_SIZE * 16):
-                    return got
-                got = True
-            except BlockingIOError:
+                data = os.read(self.fd, _EVENT_SIZE * 16)
+            except (BlockingIOError, InterruptedError):
                 return got
-            except OSError:
-                return got
+            except OSError as e:
+                self.lost(e)
+                return True
+            if not data:
+                self.lost("end of file")
+                return True
+            got = True
+        return got
 
     def granted(self):
         if self.fd is None:
@@ -490,11 +516,20 @@ class Card:
         buf[0:64] = struct.pack(_ID_FMT, 0, _IFACE_MIXER, 0, 0, b"Speaker Protection", 0)
         try:
             fcntl.ioctl(self.fd, _ELEM_READ, buf)
-        except OSError:
+        except OSError as e:
+            if e.errno in (errno.ENODEV, errno.EBADF, errno.ENXIO, errno.EIO):
+                self.lost(e)
             return False
         if os.path.exists(SELFCHECK_ACTIVE) or os.path.exists(SLEEP_HOLD):
             return False
         return struct.unpack_from("q", buf, 72)[0] == 1
+
+    def lost(self, why):
+        """Closes a control that can no longer be read, logging it once.
+        Nothing is granted until the card is back and opened again."""
+        if self.fd is not None:
+            log(f"the control of {self.path} went away ({why}): speakers stay held")
+        self.close()
 
     def close(self):
         fd, self.fd, self.events = self.fd, None, False
