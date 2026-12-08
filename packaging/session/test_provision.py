@@ -593,6 +593,232 @@ class Seat(Base):
         self.assertEqual(prov.uid_range(os.path.join(self.t, "absent")), (1000, 60000))
 
 
+class SeatSessionRefresh(Base):
+    """When the already-provisioned seat user's PipeWire started before seat0
+    login (lingered boot or pre-login SSH, before uaccess granted /dev/snd
+    ACLs), nofail ALSA adapters were skipped and must be recovered on login."""
+
+    SPK_CONF = (
+        'context.objects = [\n'
+        '    {   factory = adapter\n'
+        '        flags = [ nofail ]\n'
+        '        args = {\n'
+        '            factory.name = api.alsa.pcm.sink\n'
+        '            node.name    = "sgv2.speaker.j616"\n'
+        '            api.alsa.path = "hw:CARD=AppleJ616,DEV=1"\n'
+        '        }\n'
+        '    }\n'
+        '    {   factory = adapter\n'
+        '        flags = [ nofail ]\n'
+        '        args = {\n'
+        '            factory.name = api.alsa.pcm.source\n'
+        '            node.name    = "sgv2.sense.j616"\n'
+        '            api.alsa.path = "hw:CARD=AppleJ616,DEV=2"\n'
+        '        }\n'
+        '    }\n'
+        '    {   factory = adapter\n'
+        '        flags = [ nofail ]\n'
+        '        args = {\n'
+        '            factory.name = support.null-audio-sink\n'
+        '            node.name    = "sgv2.hold.j616"\n'
+        '        }\n'
+        '    }\n'
+        ']\n'
+    )
+    MIC_CONF = (
+        'context.objects = [\n'
+        '    {   factory = adapter\n'
+        '        flags = [ nofail ]\n'
+        '        args = {\n'
+        '            factory.name = api.alsa.pcm.source\n'
+        '            node.name    = "sgv2.mic.raw.j616"\n'
+        '            api.alsa.path = "hw:CARD=AppleJ616HPAI,DEV=0"\n'
+        '        }\n'
+        '    }\n'
+        ']\n'
+    )
+
+    def setup_lingered_seat(self, user="alice", pw_state="active", pw_us=7_400_000, seat_us=10_727_468,
+                            live_nodes=None, link_spk=True, link_mic=True, acl_ok=True,
+                            installed_unit="speakerguardd-v2-graph.service"):
+        os.makedirs(self.p.etc, exist_ok=True)
+        os.makedirs(self.p.state, exist_ok=True)
+        os.makedirs(os.path.join(self.p.graph, "pipewire"), exist_ok=True)
+        os.makedirs(os.path.join(self.p.mic_graph, "pipewire"), exist_ok=True)
+        os.makedirs(self.p.proc_asound, exist_ok=True)
+        os.makedirs(self.p.dev_snd, exist_ok=True)
+        prov.write_atomic(self.p.conf, f"SGV2_USER={user}\nSGV2_UID=1000\nSGV2_MACHINE=j616\n")
+        spk_path = os.path.join(self.p.graph, "pipewire", "60-sgv2-j616.conf")
+        mic_path = os.path.join(self.p.mic_graph, "pipewire", "sgv2-mic-j616.conf")
+        prov.write_atomic(spk_path, self.SPK_CONF)
+        prov.write_atomic(mic_path, self.MIC_CONF)
+        prov.write_atomic(self.p.graph_state, f"result=pass\nuser={user}\ndigest=d1\nchanged_us=7376969\n")
+        prov.write_atomic(self.p.mic_state, f"result=pass\nuser={user}\nuid=1000\npipewire=sgv2-mic-j616.conf\n")
+        os.symlink("card1", os.path.join(self.p.proc_asound, "AppleJ616"))
+        os.symlink("card0", os.path.join(self.p.proc_asound, "AppleJ616HPAI"))
+        for dev in ("controlC0", "controlC1"):
+            with open(os.path.join(self.p.dev_snd, dev), "w") as f:
+                f.write("")
+        if installed_unit:
+            udir = os.path.join(self.root, "usr", "lib", "systemd", "user")
+            os.makedirs(udir, exist_ok=True)
+            with open(os.path.join(udir, installed_unit), "w") as f:
+                f.write("[Unit]\n")
+        conf_dir = os.path.join(self.t, "user-conf", "pipewire", "pipewire.conf.d")
+        os.makedirs(conf_dir, exist_ok=True)
+        if link_spk:
+            os.symlink(spk_path, os.path.join(conf_dir, "60-sgv2-j616.conf"))
+        if link_mic:
+            os.symlink(mic_path, os.path.join(conf_dir, "sgv2-mic-j616.conf"))
+        restarts = []
+        pw_queries = []
+
+        def fake_user_systemctl(u, *a, timeout=60):
+            if a[:2] == ("show", "pipewire.service"):
+                out = f"ActiveState={pw_state}\nActiveEnterTimestampMonotonic={pw_us}\n"
+                return types.SimpleNamespace(returncode=0, stdout=out, stderr="")
+            if a[:1] == ("show-environment",):
+                return types.SimpleNamespace(returncode=0, stdout=f"XDG_CONFIG_HOME={os.path.join(self.t, 'user-conf')}\n", stderr="")
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        def fake_pw_nodes(u, timeout=10):
+            pw_queries.append(u)
+            return set(live_nodes) if live_nodes is not None else {"sgv2.hold.j616", "sgv2.voicing.j616"}
+
+        self.patch(prov, "seat0_user", lambda rng: user)
+        self.patch(prov, "seat0_session_start_us", lambda u: seat_us if u == user else None)
+        self.patch(prov, "user_systemctl", fake_user_systemctl)
+        self.patch(prov, "user_pipewire_conf_dir", lambda u: conf_dir)
+        self.patch(prov, "user_pw_nodes", fake_pw_nodes)
+        self.patch(prov, "user_can_access_devices", acl_ok if callable(acl_ok) else (lambda u, devs: bool(acl_ok)))
+        self.patch(prov, "session_restart", lambda p, u, g: restarts.append((u, g)))
+        self.patch(prov.time, "sleep", lambda s: None)
+        return restarts, pw_queries, conf_dir
+
+    def test_seat_restarts_lingered_pipewire_missing_alsa_nodes(self):
+        restarts, pw_queries, _ = self.setup_lingered_seat()
+        sys_calls = []
+        self.patch(prov.subprocess, "run", lambda cmd, **kw: sys_calls.append(cmd) or prov.subprocess.CompletedProcess(cmd, 0, "", ""))
+        self.assertEqual(prov.cmd_seat(self.args("seat"), self.p), 0)
+        self.assertEqual(restarts, [("alice", "speakerguardd-v2-graph.service")])
+        self.assertEqual(pw_queries, ["alice"])
+        # Supervisor itself was not restarted: the provisioned user did not change.
+        self.assertEqual(sys_calls, [])
+
+    def test_seat_skips_restart_when_alsa_nodes_already_present(self):
+        # E.g. VT switch to a second session of the same user, or user in group audio.
+        restarts, pw_queries, _ = self.setup_lingered_seat(
+            live_nodes={"sgv2.speaker.j616", "sgv2.sense.j616", "sgv2.hold.j616", "sgv2.mic.raw.j616"},
+        )
+        self.assertEqual(prov.cmd_seat(self.args("seat"), self.p), 0)
+        self.assertEqual(restarts, [])
+        self.assertEqual(pw_queries, ["alice"])
+
+    def test_seat_skips_restart_when_pipewire_started_after_seat_login(self):
+        restarts, pw_queries, _ = self.setup_lingered_seat(pw_us=11_000_000, seat_us=10_727_468)
+        self.assertEqual(prov.cmd_seat(self.args("seat"), self.p), 0)
+        self.assertEqual(restarts, [])
+        self.assertEqual(pw_queries, [])
+
+    def test_seat_skips_restart_when_pipewire_inactive(self):
+        # Never connects to pipewire-0 (and never socket-activates it) when inactive.
+        restarts, pw_queries, _ = self.setup_lingered_seat(pw_state="inactive")
+        self.assertEqual(prov.cmd_seat(self.args("seat"), self.p), 0)
+        self.assertEqual(restarts, [])
+        self.assertEqual(pw_queries, [])
+
+    def test_seat_skips_restart_when_conf_not_linked(self):
+        # User conflict or unwritable wireplumber.conf.d left the fragments unlinked.
+        restarts, pw_queries, conf_dir = self.setup_lingered_seat(link_spk=False, link_mic=False)
+        with open(os.path.join(conf_dir, "60-sgv2-j616.conf"), "w") as f:
+            f.write("# user's own file\n")
+        self.assertEqual(prov.cmd_seat(self.args("seat"), self.p), 0)
+        self.assertEqual(restarts, [])
+        self.assertEqual(pw_queries, [])
+
+    def test_seat_waits_for_acl(self):
+        seen = []
+        answers = iter([False, True])
+
+        def flaky_acl(u, devs):
+            seen.append(list(devs))
+            return next(answers, True)
+
+        restarts, _, _ = self.setup_lingered_seat(acl_ok=flaky_acl)
+        self.assertEqual(prov.cmd_seat(self.args("seat"), self.p), 0)
+        self.assertEqual(restarts, [("alice", "speakerguardd-v2-graph.service")])
+        self.assertEqual(len(seen), 2)
+
+    def test_seat_skips_when_devices_inaccessible(self):
+        restarts, _, _ = self.setup_lingered_seat(acl_ok=False)
+        self.assertFalse(prov.refresh_seat_session(self.p, "alice", acl_wait=0.0))
+        self.assertEqual(restarts, [])
+
+    def test_seat0_session_start_us_checks_user_and_class(self):
+        def fake_run(name, cls, ts):
+            def run(cmd, **kw):
+                if "show-seat" in cmd:
+                    return prov.subprocess.CompletedProcess(cmd, 0, "4\n", "")
+                return prov.subprocess.CompletedProcess(cmd, 0, f"Name={name}\nClass={cls}\nTimestampMonotonic={ts}\n", "")
+            return run
+        self.patch(prov.subprocess, "run", fake_run("alice", "user", 10727468))
+        self.assertEqual(prov.seat0_session_start_us("alice"), 10727468)
+        self.assertIsNone(prov.seat0_session_start_us("bob"))
+        self.patch(prov.subprocess, "run", fake_run("alice", "greeter", 10727468))
+        self.assertIsNone(prov.seat0_session_start_us("alice"))
+        self.patch(prov.subprocess, "run", fake_run("alice", "user", 0))
+        self.assertIsNone(prov.seat0_session_start_us("alice"))
+
+    def test_seat_refreshes_pinned_override_user_without_rewriting_seat_last(self):
+        restarts, _, _ = self.setup_lingered_seat(user="alice")
+        prov.write_atomic(self.p.override, "SGV2_SEAT_USER=alice\n")
+        self.assertEqual(prov.cmd_seat(self.args("seat"), self.p), 0)
+        self.assertEqual(restarts, [("alice", "speakerguardd-v2-graph.service")])
+        self.assertFalse(os.path.exists(self.p.seat_last))
+
+        # A different user logging in on seat0 does not trigger a restart for the pinned user.
+        restarts.clear()
+        self.patch(prov, "seat0_user", lambda rng: "bob")
+        self.assertEqual(prov.cmd_seat(self.args("seat"), self.p), 0)
+        self.assertEqual(restarts, [])
+
+    def test_seat_mic_only_missing_node_restarts(self):
+        restarts, _, _ = self.setup_lingered_seat(
+            live_nodes={"sgv2.speaker.j616", "sgv2.sense.j616", "sgv2.hold.j616"},
+        )
+        self.assertEqual(prov.cmd_seat(self.args("seat"), self.p), 0)
+        self.assertEqual(restarts, [("alice", "speakerguardd-v2-graph.service")])
+
+    def test_graph_alsa_nodes_parses_all_packaged_configs(self):
+        pw_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "pipewire")
+        j616 = prov.graph_alsa_nodes(os.path.join(pw_dir, "sgv2-j616.conf"))
+        self.assertEqual(j616, [("sgv2.speaker.j616", "AppleJ616"), ("sgv2.sense.j616", "AppleJ616")])
+        j274 = prov.graph_alsa_nodes(os.path.join(pw_dir, "sgv2-j274.conf"))
+        self.assertEqual(j274, [("sgv2.speaker.j274", "AppleJ274")])
+        mic = prov.graph_alsa_nodes(os.path.join(pw_dir, "sgv2-mic-j616.conf"))
+        self.assertEqual(mic, [("sgv2.mic.raw.j616", "AppleJ616HPAI")])
+
+    def test_user_pw_nodes_uses_setpriv_and_parses_json(self):
+        calls = []
+        payload = json.dumps([
+            {"id": 34, "info": {"props": {"node.name": "sgv2.speaker.j616"}}},
+            {"id": 36, "info": {"props": {"node.name": "sgv2.hold.j616"}}},
+        ])
+        real_exists = prov.os.path.exists
+        self.patch(prov.os.path, "exists", lambda p: p == f"/run/user/{ME.pw_uid}/pipewire-0" or real_exists(p))
+        self.patch(prov.subprocess, "run", lambda cmd, **kw: calls.append((cmd, kw)) or prov.subprocess.CompletedProcess(cmd, 0, payload, ""))
+        self.assertEqual(prov.user_pw_nodes(ME.pw_name), {"sgv2.speaker.j616", "sgv2.hold.j616"})
+        cmd, kw = calls[0]
+        self.assertEqual(cmd[:2], ["setpriv", f"--reuid={ME.pw_uid}"])
+        self.assertEqual(cmd[-3:], ["pw-dump", "--no-colors", "Node"])
+        self.assertEqual(kw["env"]["XDG_RUNTIME_DIR"], f"/run/user/{ME.pw_uid}")
+        # Missing pipewire-0 socket returns None without calling pw-dump.
+        calls.clear()
+        self.patch(prov.os.path, "exists", lambda p: False if p.endswith("/pipewire-0") else real_exists(p))
+        self.assertIsNone(prov.user_pw_nodes(ME.pw_name))
+        self.assertEqual(calls, [])
+
+
 class Graph(Base):
     def test_checked_voicing_blob_is_published_before_graph_start(self):
         self.provisioned()
