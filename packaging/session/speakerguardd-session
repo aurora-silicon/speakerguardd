@@ -427,13 +427,34 @@ def log(*a):
 class Card:
     """Read-only access to the speaker card's "Speaker Protection" control."""
 
-    def __init__(self, card_id):
+    def __init__(self, card_id, proc_asound="/proc/asound", dev_snd="/dev/snd"):
         try:
             # /proc/asound/<id> is a link to card<N>
-            self.index = int(os.readlink(f"/proc/asound/{card_id}").removeprefix("card"))
+            self.index = int(os.readlink(os.path.join(proc_asound, card_id)).removeprefix("card"))
         except (OSError, ValueError):
             raise SystemExit(f"no ALSA card {card_id}")
-        self.fd = os.open(f"/dev/snd/controlC{self.index}", os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK)
+        self.path = os.path.join(dev_snd, f"controlC{self.index}")
+        self.fd = None
+        self.events = False
+        self._waiting_logged = False
+        self.ensure()
+
+    def ensure(self):
+        """Open the ALSA control device if not yet open (e.g. while waiting
+        for seat0 uaccess ACLs in a lingered or pre-login SSH session).
+        Returns True once open, False while inaccessible."""
+        if self.fd is not None:
+            return True
+        try:
+            fd = os.open(self.path, os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK)
+        except OSError as e:
+            if e.errno not in (errno.EACCES, errno.EPERM, errno.ENOENT):
+                raise
+            if not self._waiting_logged:
+                log(f"waiting for access to {self.path} ({e.strerror or e}): speakers stay held")
+                self._waiting_logged = True
+            return False
+        self.fd = fd
         # Control events: a withdrawal is seen at once, not at the next
         # 50 ms period, so the amps are unlinked before the sink keeps
         # retrying a start the kernel refuses.
@@ -442,9 +463,15 @@ class Card:
             self.events = True
         except OSError:
             self.events = False
+        if self._waiting_logged:
+            log(f"opened {self.path}")
+            self._waiting_logged = False
+        return True
 
     def drain(self):
         """Discard pending control events; True if there were any."""
+        if self.fd is None:
+            return False
         got = False
         while True:
             try:
@@ -457,6 +484,8 @@ class Card:
                 return got
 
     def granted(self):
+        if self.fd is None:
+            return False
         buf = bytearray(_VAL_SIZE)
         buf[0:64] = struct.pack(_ID_FMT, 0, _IFACE_MIXER, 0, 0, b"Speaker Protection", 0)
         try:
@@ -466,6 +495,14 @@ class Card:
         if os.path.exists(SELFCHECK_ACTIVE) or os.path.exists(SLEEP_HOLD):
             return False
         return struct.unpack_from("q", buf, 72)[0] == 1
+
+    def close(self):
+        fd, self.fd, self.events = self.fd, None, False
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 class PwCli:
@@ -1500,6 +1537,7 @@ def main():
         # at once), and no amps or sense linked, so the sink does not keep
         # retrying a refused start until PipeWire restarts; the unlink is
         # bounded to 1 s
+        card.close()
         watch.close()
         try:
             os.unlink(report)
@@ -1541,6 +1579,7 @@ def main():
         last_gen = g.gen
         watch.sync()
         hold_active = os.path.exists(SLEEP_HOLD) or os.path.exists(SELFCHECK_ACTIVE)
+        card.ensure()
         granted = card.granted()
         now = time.monotonic()
         play = s.want(g, now)

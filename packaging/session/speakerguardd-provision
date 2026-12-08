@@ -1437,6 +1437,15 @@ def session_stop(p, user, grace=STOP_GRACE_S, kill_wait=KILL_WAIT_S):
     return out
 
 
+def session_helper_unit(graph_unit):
+    """The session helper unit beside `graph_unit`
+    (speakerguardd-graph.service -> speakerguardd-session.service;
+    packaged as speakerguardd-v2-graph.service -> speakerguardd-v2-session.service)."""
+    if graph_unit and graph_unit.endswith("-graph.service"):
+        return graph_unit.removesuffix("-graph.service") + "-session.service"
+    return None
+
+
 def session_start(p, graph_unit, wait=START_WAIT_S):
     """Starts what session_stop recorded: the graph unit first (it links or
     unlinks the speaker graph before PipeWire reads its configuration),
@@ -1454,6 +1463,9 @@ def session_start(p, graph_unit, wait=START_WAIT_S):
         log(f"{user}: systemctl --user start {graph_unit} failed; refusing to start audio session: {(r.stderr or '').strip()[-200:]}")
         return [graph_unit] + order
     unlink(p.session_stopped)
+    helper = session_helper_unit(graph_unit)
+    if helper and "pipewire.service" in order:
+        user_systemctl(user, "reset-failed", helper, timeout=20)
     r = user_systemctl(user, "start", "--no-block", *order, timeout=20)
     if r.returncode != 0:
         log(f"{user}: systemctl --user start failed: {(r.stderr or '').strip()[-200:]}")
