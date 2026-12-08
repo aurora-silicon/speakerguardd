@@ -11,6 +11,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -1595,7 +1596,9 @@ class Microphones(unittest.TestCase):
             fx = gen.fixture(m)["mic"]
             t = wiring.mic_transport(fx)
             self.assertIn(t["dma"], fx["dma_names"])
-            self.assertEqual((d["key"], d["card"], d["dev"]), (m, f"Apple{fx['chassis']}{t['card']}", t["dev"]))
+            # the standard card name first, an older kernel's after it
+            self.assertEqual((d["key"], d["card"], d["dev"]), (m, f"Apple{fx['chassis']}Mic", t["dev"]))
+            self.assertEqual(d["cards"], [d["card"], f"Apple{fx['chassis']}{t['card']}"])
             raw, chain, wp = gen.mic_pipewire_conf(d), gen.mic_chain_conf(d), gen.mic_wireplumber_conf(d)
             for text in (raw, chain, wp):
                 self.assertEqual(text.count("{"), text.count("}"))
@@ -1636,6 +1639,39 @@ class Microphones(unittest.TestCase):
             self.assertIn(f'{{ alsa.id = "{d["card"]}", alsa.device = {d["dev"]} }}', wp)
             self.assertIn("node.disabled = true", wp)
             self.assertNotIn("software-dsp", wp.split("monitor.alsa.rules")[1])
+
+    def test_the_lpmic_is_never_a_user_source(self):
+        for m in self.with_mic():
+            d = dict(gen.mic_machine(m), lpmic_dev=7)
+            raw, chain, wp = gen.mic_pipewire_conf(d), gen.mic_chain_conf(d), gen.mic_wireplumber_conf(d)
+            for text in (raw, chain, wp):
+                self.assertEqual(text.count("{"), text.count("}"))
+                self.assertEqual(text.count("["), text.count("]"))
+            # one listed source, the processed array; nothing on the lpai PCM
+            self.assertEqual(gen.mic_names(m)["source"], f"sgv2.mic.{m}")
+            self.assertNotIn("lpai", raw + chain)
+            self.assertNotIn(",DEV=7", raw + chain)
+            # WirePlumber's own node on the lpai PCM is switched off too
+            self.assertIn(f'{{ api.alsa.path = "hw:{d["card"]},7" }}', wp)
+            self.assertIn(f'{{ alsa.id = "{d["card"]}", alsa.device = 7 }}', wp)
+            # a card without one
+            self.assertNotIn(f'"hw:{d["card"]},7"', gen.mic_wireplumber_conf(dict(d, lpmic_dev=None)))
+
+    def test_the_running_card_is_the_standard_or_the_older_name(self):
+        fx = gen.fixture(self.with_mic()[0])["mic"]
+        d = wiring.describe_mic(fx)
+        with tempfile.TemporaryDirectory() as t:
+            self.assertIsNone(wiring.live_mic_card(d, t))
+            os.makedirs(os.path.join(t, d["cards"][1]))
+            self.assertEqual(wiring.live_mic_card(d, t), d["cards"][1])
+            os.makedirs(os.path.join(t, d["cards"][0]))
+            self.assertEqual(wiring.live_mic_card(d, t), d["cards"][0])
+            pcm = os.path.join(t, d["cards"][0], "pcm1c")
+            os.makedirs(pcm)
+            with open(os.path.join(pcm, "info"), "w") as f:
+                f.write("card: 0\ndevice: 1\nid: lpai\nname: LPMic (Low-Power Microphone)\n")
+            self.assertEqual(wiring.live_lpmic_pcm(dict(d, card=d["cards"][0]), t), 1)
+            self.assertIsNone(wiring.live_lpmic_pcm(dict(d, card=d["cards"][1]), t))
 
     def test_no_array_without_its_stream_or_its_card_name(self):
         fx = gen.fixture(self.with_mic()[0])["mic"]

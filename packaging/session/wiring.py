@@ -1389,11 +1389,19 @@ def tuning_dump(cli_args, cli="aurora-speaker-tuning", strict=False):
 # block's device-tree compatible like TRANSPORTS:
 # - dma: the dma-names entry the driver takes the array's stream from; a Mac
 #   whose audio node lists none has no array (Mac mini, Mac Studio);
-# - card: the suffix of the card the driver registers the array on
-#   ("Apple<apple,chassis-name><suffix>");
-# - dev: the array's capture PCM on that card (its PCM id is "hpai");
+# - card, dev: the suffix of the card older kernels register the array on
+#   ("Apple<apple,chassis-name><suffix>") and the array's PCM there;
 # - channels, rate: the PCM's only layout.
+# Kernels with the built-in microphone standard
+# (Documentation/sound/soc/apple-microphones.rst) name the card
+# "Apple<chassis>Mic" on every Mac, with the array (PCM id "hpai", the HQAI)
+# as device 0 and the low-power microphone (PCM id "lpai", the LPMic) as
+# device 1. The PCMs are found by their ids either way. The LPMic is never a
+# user source: it stays a kernel ALSA device, and the WirePlumber file
+# disables WirePlumber's node for it like the array's.
 MIC_PCM_ID = "hpai"
+LPMIC_PCM_ID = "lpai"
+MIC_CARD_SUFFIX = "Mic"
 MIC_TRANSPORTS = {
     # sound/soc/apple/aop_audio.rs (the PDM microphones, T8103 to T6041)
     "apple,aop-audio": {"dma": "dma", "card": "HPAI", "dev": 0, "channels": 3, "rate": 48000},
@@ -1477,22 +1485,28 @@ def describe_mic(mic):
         raise Refused(f"the device tree's {mic['node']} node names no chassis (apple,chassis-name {chassis!r})")
     if not 1 <= t["channels"] <= MIC_PLUGIN_MAX:
         raise Refused(f"no microphone plugin takes {t['channels']} channels")
-    return {"key": chassis.lower(), "card": f"Apple{chassis}{t['card']}", "dev": t["dev"],
+    cards = [f"Apple{chassis}{MIC_CARD_SUFFIX}", f"Apple{chassis}{t['card']}"]
+    return {"key": chassis.lower(), "card": cards[0], "cards": cards, "dev": t["dev"],
             "channels": t["channels"], "rate": t["rate"],
             "family": family_name(mic.get("machine_model"), mic.get("kind"))}
 
 
-def live_mic_pcm(desc, proc="/proc/asound"):
-    """The array's capture PCM device on the running card `desc` names: the
-    card's capture PCM whose id is MIC_PCM_ID (as the speaker PCM is found
-    by its id), else the driver's fixed one if the card has it. None
-    without the card or the PCM."""
-    card = os.path.join(proc, desc["card"])
+def live_mic_card(desc, proc="/proc/asound"):
+    """The running microphone card of description `desc`: the standard
+    "Apple<chassis>Mic", else the older kernels' name. None without either."""
+    for card in desc.get("cards") or [desc["card"]]:
+        if os.path.isdir(os.path.join(proc, card)):
+            return card
+    return None
+
+
+def _capture_pcms(card):
+    """{device: PCM id} of the capture PCMs of card directory `card`."""
+    found = {}
     try:
         names = sorted(os.listdir(card))
     except OSError:
-        return None
-    fixed = None
+        return found
     for d in names:
         m = re.fullmatch(r"pcm(\d+)c", d)
         if not m:
@@ -1502,11 +1516,29 @@ def live_mic_pcm(desc, proc="/proc/asound"):
                 info = dict(l.split(": ", 1) for l in f.read().splitlines() if ": " in l)
         except OSError:
             continue
-        if re.sub(r"\s*\(\*\)$", "", info.get("id", "").strip()) == MIC_PCM_ID:
-            return int(m.group(1))
-        if int(m.group(1)) == desc["dev"]:
-            fixed = desc["dev"]
-    return fixed
+        found[int(m.group(1))] = re.sub(r"\s*\(\*\)$", "", info.get("id", "").strip())
+    return found
+
+
+def live_lpmic_pcm(desc, proc="/proc/asound"):
+    """The low-power microphone's capture PCM device on the running card
+    `desc` names (PCM id LPMIC_PCM_ID), or None when the card has none."""
+    for dev, pcm_id in _capture_pcms(os.path.join(proc, desc["card"])).items():
+        if pcm_id == LPMIC_PCM_ID:
+            return dev
+    return None
+
+
+def live_mic_pcm(desc, proc="/proc/asound"):
+    """The array's capture PCM device on the running card `desc` names: the
+    card's capture PCM whose id is MIC_PCM_ID (as the speaker PCM is found
+    by its id), else the driver's fixed one if the card has it. None
+    without the card or the PCM."""
+    pcms = _capture_pcms(os.path.join(proc, desc["card"]))
+    for dev, pcm_id in pcms.items():
+        if pcm_id == MIC_PCM_ID:
+            return dev
+    return desc["dev"] if desc["dev"] in pcms else None
 
 
 # The microphone blob's header (crates/sgv2-core/src/mic/artifact.rs), as
