@@ -3,11 +3,14 @@
 
     python3 -I packaging/session/test_session.py
 """
+import errno
 import importlib.machinery
 import importlib.util
 import os
 import re
+import struct
 import sys
+import tempfile
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -1722,6 +1725,95 @@ class MicJackFollow(unittest.TestCase):
         # include/uapi/sound/asound.h on a 64-bit kernel
         self.assertEqual(sgs._ELEM_LIST, 0xC0505510)
         self.assertEqual(__import__("struct").calcsize(sgs._ID_FMT), sgs._ID_SIZE)
+
+
+class CardAccess(unittest.TestCase):
+    """Card tolerates pre-seat EACCES/ENOENT on /dev/snd/controlC* instead of
+    crashing into systemd's start limit, stays fail-closed (granted=False)
+    while waiting, and opens the control once seat access arrives."""
+
+    def test_card_waits_fail_closed_on_eacces_then_opens(self):
+        with tempfile.TemporaryDirectory() as td:
+            proc_asound = os.path.join(td, "asound")
+            dev_snd = os.path.join(td, "snd")
+            os.mkdir(proc_asound)
+            os.mkdir(dev_snd)
+            os.symlink("card3", os.path.join(proc_asound, "AppleJ616"))
+            ctl = os.path.join(dev_snd, "controlC3")
+            with open(ctl, "w") as f:
+                f.write("")
+
+            real_open = sgs.os.open
+            real_ioctl = sgs.fcntl.ioctl
+            real_log = sgs.log
+            allow = [False]
+            logs = []
+
+            def fake_open(path, flags, *a):
+                if path == ctl and not allow[0]:
+                    raise PermissionError(errno.EACCES, "Permission denied", path)
+                return real_open(path, flags, *a)
+
+            def fake_ioctl(fd, req, arg):
+                if req == sgs._SUBSCRIBE_EVENTS:
+                    return 0
+                if req == sgs._ELEM_READ:
+                    struct.pack_into("q", arg, 72, 1)
+                    return 0
+                return real_ioctl(fd, req, arg)
+
+            sgs.os.open = fake_open
+            sgs.fcntl.ioctl = fake_ioctl
+            sgs.log = lambda *a: logs.append(" ".join(str(x) for x in a))
+            card = None
+            try:
+                card = sgs.Card("AppleJ616", proc_asound=proc_asound, dev_snd=dev_snd)
+                self.assertIsNone(card.fd)
+                self.assertFalse(card.events)
+                self.assertFalse(card.granted())
+                self.assertFalse(card.drain())
+                # Repeated retries while inaccessible do not spam logs.
+                self.assertFalse(card.ensure())
+                self.assertEqual(len(logs), 1)
+                self.assertIn("waiting for access", logs[0])
+
+                # Once seat0 uaccess grants access, ensure() opens and subscribes.
+                allow[0] = True
+                self.assertTrue(card.ensure())
+                self.assertIsNotNone(card.fd)
+                self.assertTrue(card.events)
+                self.assertTrue(card.granted())
+                self.assertEqual(len(logs), 2)
+                self.assertIn("opened", logs[1])
+            finally:
+                if card is not None:
+                    card.close()
+                sgs.os.open = real_open
+                sgs.fcntl.ioctl = real_ioctl
+                sgs.log = real_log
+
+    def test_card_reraises_unexpected_open_error(self):
+        with tempfile.TemporaryDirectory() as td:
+            proc_asound = os.path.join(td, "asound")
+            dev_snd = os.path.join(td, "snd")
+            os.mkdir(proc_asound)
+            os.mkdir(dev_snd)
+            os.symlink("card1", os.path.join(proc_asound, "AppleJ616"))
+            ctl = os.path.join(dev_snd, "controlC1")
+            real_open = sgs.os.open
+
+            def fake_open(path, flags, *a):
+                if path == ctl:
+                    raise OSError(errno.EMFILE, "Too many open files", path)
+                return real_open(path, flags, *a)
+
+            sgs.os.open = fake_open
+            try:
+                with self.assertRaises(OSError) as cm:
+                    sgs.Card("AppleJ616", proc_asound=proc_asound, dev_snd=dev_snd)
+                self.assertEqual(cm.exception.errno, errno.EMFILE)
+            finally:
+                sgs.os.open = real_open
 
 
 if __name__ == "__main__":

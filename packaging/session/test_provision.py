@@ -1603,6 +1603,21 @@ class SessionStopStart(unittest.TestCase):
         self.assertEqual(starts[1][:2], ("start", "--no-block"))
         self.assertNotIn("try-restart", m.verbs())
 
+    def test_session_start_resets_failed_session_helper(self):
+        self.assertEqual(prov.session_helper_unit("speakerguardd-graph.service"), "speakerguardd-session.service")
+        self.assertEqual(prov.session_helper_unit("speakerguardd-v2-graph.service"), "speakerguardd-v2-session.service")
+        self.assertIsNone(prov.session_helper_unit("g.service"))
+        m = FakeUserManager(active=self.ALL)
+        with self.manager(m):
+            prov.session_stop(self.p, "u")
+            self.assertEqual(prov.session_start(self.p, "speakerguardd-v2-graph.service"), [])
+        resets = [c[1] for c in m.calls if c[1][0] == "reset-failed"]
+        self.assertIn(("reset-failed", "speakerguardd-v2-session.service"), resets)
+        # reset-failed runs before starting PipeWire so Wants= can bring it back up.
+        reset_i = next(i for i, c in enumerate(m.calls) if c[1] == ("reset-failed", "speakerguardd-v2-session.service"))
+        pw_start_i = next(i for i, c in enumerate(m.calls) if c[1][0] == "start" and "pipewire.service" in c[1])
+        self.assertLess(reset_i, pw_start_i)
+
     def test_hung_wireplumber_is_killed_after_the_grace(self):
         m = FakeUserManager(active=self.ALL, hung={"wireplumber.service"})
         with self.manager(m):
