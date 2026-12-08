@@ -1220,7 +1220,7 @@ def write_report(path, links, carrier, wiring=None, amps=None, play=None):
 # cannot read) the chain runs always, as before the control existed.
 
 # The jack: a card-interface control of this name (UCM's JackControl for the
-# built-in microphone, alsa-ucm-conf-asahi).
+# built-in microphone, alsa-ucm-conf-aurora).
 MIC_JACK = "Internal Mic Jack"
 # A chain that exits on its own is started again after this, doubling up to
 # MIC_RESTART_MAX_S; one that ran MIC_RESTART_RESET_S starts at once again.

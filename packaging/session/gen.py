@@ -688,7 +688,7 @@ context.modules = [
 
 RAW_RULES = "59-sgv2-raw.conf"
 # Exists while this boot's raw-PCM rules are in force: speakerguardd v2 owns
-# the speaker PCM. alsa-ucm-conf-asahi's macaudio HiFi verb then has no
+# the speaker PCM. alsa-ucm-conf-aurora's macaudio HiFi verb then has no
 # Speaker device (its node would be disabled anyway), so desktops list no
 # "Speakers" port of the card beside the voicing sink, and WirePlumber's UCM
 # probe never opens the raw speaker PCM.
@@ -808,12 +808,12 @@ node.software-dsp.rules = [
 #   named as macOS names it ("MacBook Air Microphone", wiring.family_name).
 # - The processed source is a filter-chain around the sgv2_mic plugin, which
 #   runs the blob provisioning compiled from this Mac's own tuning
-#   (/run/speakerguardd/mic.bin). It has the priority asahi-audio gives its
+#   (/run/speakerguardd/mic.bin). It has the priority aurora-audio gives its
 #   microphone filter, so the headset rules that sit above that still do.
-# - WirePlumber's own node for the array's PCM is disabled. asahi-audio's
+# - WirePlumber's own node for the array's PCM is disabled. aurora-audio's
 #   microphone filter (its node.software-dsp rule for hw:<card>,<n>) is
 #   attached to that node, so with these files there is exactly one
-#   processed source, and without them asahi-audio's is unchanged.
+#   processed source, and without them aurora-audio's is unchanged.
 # - The processed source follows the card's "Internal Mic Jack" (the lid,
 #   the control UCM's JackControl names for the distribution's own graph):
 #   the filter-chain is its own PipeWire client (`pipewire -c` the chain
@@ -948,7 +948,7 @@ context.objects = [
             # apps list only the processed source.
             media.class            = "Audio/Source/Internal"
             # The same PCM as hw:{d['card']},{d['dev']}, under the name no
-            # asahi-audio rule matches (WirePlumber's own node for it is
+            # aurora-audio rule matches (WirePlumber's own node for it is
             # disabled while this file is linked).
             api.alsa.path          = "hw:CARD={d['card']},DEV={d['dev']}"
             audio.rate             = {d['rate']}
@@ -1064,7 +1064,7 @@ def mic_wireplumber_conf(d, source=None):
 
 monitor.alsa.rules = [
     # WirePlumber's own node for the microphone array's PCM (UCM and
-    # pro-audio profiles alike): never created, so asahi-audio's microphone
+    # pro-audio profiles alike): never created, so aurora-audio's microphone
     # filter, which is attached to it, is not created either. sgv2's own
     # nodes (sgv2-mic-{k}.conf) are the array and the processed source.
     {{

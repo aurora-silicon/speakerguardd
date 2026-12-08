@@ -52,9 +52,10 @@ boot starts it again wherever the gate qualifies the board.
    `adt` MTD partition on older kernels: acoustic-id, speaker-thiele-small,
    target-type, the serial number, of which only its hash is kept), and the
    speaker ID from the boot chain
-   (`/chosen/asahi,speaker-id`, or this unit's installer bundle on older
-   boot chains). If the tuning selects by speaker ID and neither source
-   has it, the tool refuses. Nothing is guessed.
+   (`/chosen/aurora,speaker-id`, with legacy `asahi,speaker-id` fallback, or
+   this unit's installer bundle on older boot chains). If the tuning selects
+   by speaker ID and neither source has it, the tool refuses. Nothing is
+   guessed.
 
    Short lsm2 presets need a parameter fill (`lsm2-param-fill.bin`,
    manifest `lsm2_param_fill`). The upgrader derives it on Linux directly
