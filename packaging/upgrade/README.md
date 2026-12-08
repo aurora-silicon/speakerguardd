@@ -121,6 +121,19 @@ exits 2 (not now), and when the first regular user logs in on `seat0`,
 `aurora-speaker-upgrade.service` for that user; a passing switch or a later
 refusal clears the marker.
 
+If the pinned restore image still cannot be reached when the boot run's
+network budget (below) runs out, as on a fresh install whose Wi-Fi is joined
+in the first-run wizard, the run records no refusal and writes the same
+`seat-pending` marker: the next regular login on `seat0` tries again, and so
+does the next boot.
+
+When a boot run leaves the speakers at the kernel's floor on a kernel that
+serves both interfaces (where nothing but this switch puts them on v2), it
+says why and what to do in `/run/motd.d/50-aurora-speakers.motd`, which
+`pam_motd` shows at a terminal or SSH login: no playback row on record for
+this speaker (switch by hand), a refusal (its reason), or no network yet.
+A switch removes the notice; `/run` drops it at every reboot.
+
 A boot run waits up to 120 s for the speaker card, because the card's
 driver can bind after `sound.target` (on a J413 the card registered a
 second after the run). It waits only while the live device tree describes
