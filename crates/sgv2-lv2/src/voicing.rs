@@ -95,14 +95,20 @@ impl Voicing {
     }
     /// RT: control values are checked before reaching any box. A zero
     /// volume (a mute, or the slider at zero) fades the output out over
-    /// [`MUTE_FADE_S`] and then holds it at exact zero, which also silences
-    /// residual history; the chain continues to advance. A non-finite
-    /// volume, a missing chain or a bad control silences at once.
+    /// [`MUTE_FADE_S`] and then holds it at exact zero, with the graph left
+    /// at the last volume it played; the chain continues to advance. A
+    /// non-finite volume, a missing chain or a bad control silences at once.
     pub fn process(&mut self, input: &[&[f32]; 2], output: &mut [&mut [f32]], frames: usize, scalar: f64, db: f64) {
         let valid = scalar.is_finite();
         let scalar = if valid { scalar.clamp(0.0, 1.0) } else { 0.0 };
         let db = if db.is_finite() { db.min(0.0) } else { -200.0 };
-        if let Some(c) = &mut self.chain {
+        // A mute keeps the graph at the last volume it played: a jump of the
+        // volume to its quiet end makes some graphs' volume-dependent boxes
+        // ring for a few ms (J473: a 5 kHz burst), and the fade below takes
+        // the output to zero instead. The unmute then changes nothing in the
+        // graph. A stream that starts muted, or a bad control, still sets it.
+        let hold = valid && scalar == 0.0 && self.started && self.ready();
+        if let (Some(c), false) = (&mut self.chain, hold) {
             if scalar != self.scalar {
                 c.set_param(GraphParam::VolumeScalar, scalar);
                 self.scalar = scalar;
@@ -111,6 +117,8 @@ impl Voicing {
                 c.set_param(GraphParam::VolumeDb, db);
                 self.db = db;
             }
+        }
+        if let Some(c) = &mut self.chain {
             c.process(input, output, frames);
         }
         if !self.ready() || !valid {
