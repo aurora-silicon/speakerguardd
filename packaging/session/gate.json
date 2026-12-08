@@ -26,7 +26,7 @@
     "atsp",
     "lsid"
   ],
-  "_playback_rows_doc": "Protected playback rows on record, by the tuning bundle's speaker identity (AID<n>, as identify names it). A row is sound played through speakerguardd v2's protection on that speaker and measured with V/I sense and the Mac's own microphone. covers: 'loud-step' = a step to full volume (slider 1.0); 'thermal-ramp' = a sustained hold long enough for the thermal model to climb (minutes), with the protection's temperatures and gain recorded. A speaker is proven when its rows (each with evidence) cover playback_covers; a silent self-check pass is not a playback row. Two users: provisioning refuses a graph with a protection type in units_need_playback_rows on a speaker that is not proven (LSID's static release, which runs the J713/J813/K114/K116 tunings open loop on their LSM2 model, so unproven speakers like AID50 stay muted until rows exist), and aurora-speaker-upgrade's boot unit switches no unproven speaker to v2 (by hand, `run` still can). A speaker with no rows (AID50) is not proven. Add a row only with its evidence.",
+  "_playback_rows_doc": "Protected playback rows on record, by the tuning bundle's speaker identity (AID<n>, as identify names it). A row is sound played through speakerguardd v2's protection on that speaker and measured with V/I sense and the Mac's own microphone. covers: 'loud-step' = a step to full volume (slider 1.0); 'thermal-ramp' = a sustained hold long enough for the thermal model to climb (minutes), with the protection's temperatures and gain recorded. A speaker is proven when its rows (each with evidence) cover playback_covers; a silent self-check pass is not a playback row. Two users: provisioning refuses a graph with a protection type in units_need_playback_rows on a speaker that is not proven (LSID's static release, which runs the J713/J813/K114/K116 tunings open loop on their LSM2 model, so unproven speakers like AID49 and AID50 stay muted until rows exist), and aurora-speaker-upgrade's boot unit switches no unproven speaker to v2 (by hand, `run` still can). A speaker with no rows (AID49) is not proven. Add a row only with its evidence.",
   "playback_covers": [
     "loud-step",
     "thermal-ramp"
@@ -189,18 +189,6 @@
           "thermal-ramp"
         ],
         "evidence": "j873g ladder 2026-11-27 21:29 CET: 39,990 engine records (512-frame quantum), lost=0, health_or=0x0, 0 amp/TDM faults (Amp Fault Status 0,0,0 before/during/after); open-loop coil model climbed from 50.00 C to 114.99 C max (magnet max 84.52 C, modeled power max 3.402 W, gain 0.00 dB), cooling smoothly after stop; kill -9 at 300.2 s immediately withdrew protection and dropped Speaker Volume to 0, supervisor offered saved thermal state (pre-kill 106.45 C -> post-kill 105.63 C) and re-granted in 0.488 s (0 starts refused), idle released cleanly to muted floor; 0 kernel audio/DART errors, 0 failed units"
-      }
-    ],
-    "AID49": [
-      {
-        "date": "2026-12-08",
-        "board": "k114s",
-        "what": "slider 0.3 / 0.6 / 1.0 ladder for 60 / 60 / 300 s (-8.14 dBFS RMS stereo pink noise) through sgv2.voicing.k114 -> 6ch-vi (lsm2 static release), built-in mic capture (sgv2.mic.k114), supervisor kill -9 at 270.5 s; speakerguardd-v2 1.0.0-alpha.2 (c147e6f6) with aurora-speaker-tuning PR #365 (2f2558b4) on 7.3.0-k114daily+ (macOS 27.2 26B8125 AID49 tuning)",
-        "covers": [
-          "loud-step",
-          "thermal-ramp"
-        ],
-        "evidence": "k114s ladder 2026-12-08 14:39 UTC: 39,720 engine records (512-frame quantum), lost=0, health_or=0x0, 0 xruns on sgv2.voicing.k114.out (2.0 ms, B/Q 0.19) and sgv2.protect.k114.out (1.5 ms, B/Q 0.14), 0 amp/TDM/DART faults (0,0,0 across all 6 sn012776 amps before/during/after), 0 SELinux AVC denials (Enforcing); woofer open-loop coil max 130.21 / 129.68 / 130.21 / 129.68 C (tmg 94.75 / 94.29 / 94.75 / 94.29 C, modeled power max 1.576 / 1.561 / 1.576 / 1.561 W), tweeter open-loop coil max 80.69 / 80.78 C (tmg 61.65 / 61.65 C, modeled power max 0.367 / 0.366 W), LSM2 thermal limiter engaged at ~120.0 C (t=205.8 s) holding -0.857 dB max across all 6 channels; built-in mic RMS -28.36 / -16.54 / -6.40 dBFS at 0.3 / 0.6 / 1.0 (-6.92 dBFS post-kill); kill -9 at 270.5 s withdrew protection in 0.026 s (owner gone), restored saved thermal state (1 s ago; woofer coils 123.2/121.2 -> 116.5/114.5 C), and re-granted lease in 1.390 s (0 starts refused); idle released cleanly to Speaker Protection=0, 0 failed units"
       }
     ]
   },
