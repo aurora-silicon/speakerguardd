@@ -57,13 +57,11 @@ names it "Apple" and the model's last word), the model, and the transport
 advance). Nothing per board is written by hand; the self-check confirms the
 card id and the speaker format against ALSA on the running Mac.
 """
-import fcntl
 import hashlib
 import json
 import os
 import re
 import stat
-import struct
 import subprocess
 import sys
 import tempfile
@@ -1398,7 +1396,9 @@ def tuning_dump(cli_args, cli="aurora-speaker-tuning", strict=False):
 # (Documentation/sound/soc/apple-microphones.rst) name the card
 # "Apple<chassis>Mic" on every Mac, with the array (PCM id "hpai", the HQAI)
 # as device 0 and the low-power microphone (PCM id "lpai", the LPMic) as
-# device 1. The PCMs are found by their ids either way.
+# device 1. The PCMs are found by their ids either way. The LPMic is never a
+# user source: it stays a kernel ALSA device, and the WirePlumber file
+# disables WirePlumber's node for it like the array's.
 MIC_PCM_ID = "hpai"
 LPMIC_PCM_ID = "lpai"
 MIC_CARD_SUFFIX = "Mic"
@@ -1518,37 +1518,6 @@ def _capture_pcms(card):
             continue
         found[int(m.group(1))] = re.sub(r"\s*\(\*\)$", "", info.get("id", "").strip())
     return found
-
-
-# struct snd_ctl_card_info (include/uapi/sound/asound.h) and its ioctl,
-# SNDRV_CTL_IOCTL_CARD_INFO = _IOR('U', 0x01, struct snd_ctl_card_info).
-_CARD_INFO = struct.Struct("ii16s16s32s80s16s80s128s")
-_CARD_INFO_IOCTL = (2 << 30) | (_CARD_INFO.size << 16) | (ord("U") << 8) | 0x01
-
-
-def card_components(card, proc="/proc/asound", dev="/dev/snd"):
-    """The components string of running card `card` (by id), read from its
-    control device (which, unlike a PCM, needs no capture indicator), or ""
-    when the card or its control device is not there."""
-    try:
-        number = int(re.fullmatch(r"card(\d+)", os.path.basename(os.readlink(os.path.join(proc, card)))).group(1))
-        fd = os.open(os.path.join(dev, f"controlC{number}"), os.O_RDONLY | os.O_CLOEXEC)
-    except (OSError, AttributeError, ValueError):
-        return ""
-    try:
-        buf = fcntl.ioctl(fd, _CARD_INFO_IOCTL, bytes(_CARD_INFO.size))
-    except OSError:
-        return ""
-    finally:
-        os.close(fd)
-    return _CARD_INFO.unpack(buf)[8].split(b"\0", 1)[0].decode("ascii", "replace")
-
-
-def mic_component(components, what):
-    """(channels, rate) of a "<what>:<channels>ch@<rate>" card component
-    (the built-in microphone standard's hqai and lpmic), or None."""
-    m = re.search(rf"(?:^| ){re.escape(what)}:(\d+)ch@(\d+)(?: |$)", components)
-    return (int(m.group(1)), int(m.group(2))) if m else None
 
 
 def live_lpmic_pcm(desc, proc="/proc/asound"):

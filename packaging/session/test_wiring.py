@@ -1640,45 +1640,22 @@ class Microphones(unittest.TestCase):
             self.assertIn("node.disabled = true", wp)
             self.assertNotIn("software-dsp", wp.split("monitor.alsa.rules")[1])
 
-    def test_the_lpmic_is_the_second_listed_source(self):
+    def test_the_lpmic_is_never_a_user_source(self):
         for m in self.with_mic():
-            d = dict(gen.mic_machine(m), lpmic_dev=7, lpmic_channels=3, lpmic_rate=16000)
+            d = dict(gen.mic_machine(m), lpmic_dev=7)
             raw, chain, wp = gen.mic_pipewire_conf(d), gen.mic_chain_conf(d), gen.mic_wireplumber_conf(d)
             for text in (raw, chain, wp):
                 self.assertEqual(text.count("{"), text.count("}"))
                 self.assertEqual(text.count("["), text.count("]"))
-            n = gen.mic_names(m)
-            self.assertEqual((n["source"], n["lpmic"]), (f"sgv2.mic.hqai.{m}", f"sgv2.mic.lpmic.{m}"))
-            # an internal node on the lpai PCM with its layout given (so it
-            # is not opened before anything records), in the daemon's file
-            self.assertIn(f'node.name              = "{n["lpmic_raw"]}"', raw)
-            self.assertIn(f'api.alsa.path          = "hw:CARD={d["card"]},DEV=7"', raw)
-            self.assertIn("audio.rate             = 16000", raw)
-            self.assertEqual(raw.count('media.class            = "Audio/Source/Internal"'), 2)
-            # the listed source is a loopback in the chain's client (so it
-            # follows the lid), named for the Mac, mono, lowest priority
-            self.assertIn("libpipewire-module-loopback", chain)
-            self.assertNotIn("context.objects", chain)
-            self.assertIn(f'target.object      = "{n["lpmic_raw"]}"', chain)
-            self.assertEqual(chain.count('media.class        = "Audio/Source"'), 2)
-            self.assertIn(f'node.description   = "{d["family"]} Low-Power Microphone"', chain)
-            self.assertIn(f"priority.session   = {gen.MIC_LPMIC_PRIORITY}", chain)
-            self.assertIn('api.alsa.pcm.id    = "lpai"', chain)
-            self.assertLess(gen.MIC_LPMIC_PRIORITY, gen.MIC_RAW_PRIORITY)
+            # one listed source, the processed array; nothing on the lpai PCM
+            self.assertEqual(gen.mic_names(m)["source"], f"sgv2.mic.{m}")
+            self.assertNotIn("lpai", raw + chain)
+            self.assertNotIn(",DEV=7", raw + chain)
             # WirePlumber's own node on the lpai PCM is switched off too
             self.assertIn(f'{{ api.alsa.path = "hw:{d["card"]},7" }}', wp)
-            # without the kernel's layout, no LPMic at all
-            plain = dict(d, lpmic_channels=None)
-            self.assertNotIn("lpmic", gen.mic_pipewire_conf(plain) + gen.mic_chain_conf(plain))
-            self.assertNotIn(f'"hw:{d["card"]},7"', gen.mic_wireplumber_conf(plain))
-
-    def test_the_card_components_give_the_layouts(self):
-        c = "hqai:3ch@48000 lpmic:2ch@16000"
-        self.assertEqual(wiring.mic_component(c, "hqai"), (3, 48000))
-        self.assertEqual(wiring.mic_component(c, "lpmic"), (2, 16000))
-        self.assertIsNone(wiring.mic_component("hqai:3ch@48000", "lpmic"))
-        self.assertIsNone(wiring.mic_component("xlpmic:2ch@16000", "lpmic"))
-        self.assertEqual(wiring.card_components("NoSuchCard", proc="/nonexistent"), "")
+            self.assertIn(f'{{ alsa.id = "{d["card"]}", alsa.device = 7 }}', wp)
+            # a card without one
+            self.assertNotIn(f'"hw:{d["card"]},7"', gen.mic_wireplumber_conf(dict(d, lpmic_dev=None)))
 
     def test_the_running_card_is_the_standard_or_the_older_name(self):
         fx = gen.fixture(self.with_mic()[0])["mic"]

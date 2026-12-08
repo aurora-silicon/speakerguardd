@@ -801,13 +801,6 @@ node.software-dsp.rules = [
 # (wiring.read_mic_dt; recorded in the fixture's "mic"):
 #
 #     microphone array (ALSA, raw channels) ──► sgv2_mic ──► "<Mac> Microphone"
-#     low-power microphone (ALSA) ─────────────────────────► "<Mac> Low-Power Microphone"
-#
-# Two user sources on every Mac, named by the built-in microphone standard
-# (the kernel's Documentation/sound/soc/apple-microphones.rst):
-# sgv2.mic.hqai.<chassis>, the processed array (HQAI), the default, and
-# sgv2.mic.lpmic.<chassis>, the LPMic as the card has it, listed with the
-# lowest priority so it is never chosen while any other input is there.
 #
 # - The array's capture PCM is an ALSA node of sgv2's own, opened as
 #   hw:CARD=<card>,DEV=<n>. It is Audio/Source/Internal: the filter captures
@@ -829,9 +822,7 @@ node.software-dsp.rules = [
 #   connected. With the lid closed the source is gone, so applications move
 #   to another input and desktops stop offering it; with the lid open it is
 #   back under its name, so WirePlumber restores it as the default input it
-#   was. A card without that control keeps the chain running always. The
-#   LPMic source is part of the same client, so it comes and goes with the
-#   lid too (and is never left as the only, default, input).
+#   was. A card without that control keeps the chain running always.
 # These files are never installed statically: speakerguardd-provision
 # writes them into /run only after the blob compiled and the packaged plugin
 # ran it, and removes them otherwise; a session links the pair or neither
@@ -845,8 +836,6 @@ MIC_CHAIN_DIR = "/run/speakerguardd-graph/mic/chain"
 MIC_HELPER = "/usr/libexec/speakerguardd/speakerguardd-session"
 MIC_PRIORITY = 2005
 MIC_RAW_PRIORITY = 100
-# Below every other input (the array, headsets, USB and Bluetooth).
-MIC_LPMIC_PRIORITY = 50
 MIC_PARAMS = "/run/speakerguardd/mic.bin"
 
 SPATIAL_PIPEWIRE = "sgv2-spatial-{}.conf"
@@ -914,25 +903,8 @@ def mic_name(d):
     return f"{family} Microphone" if family else "Built-in Microphone"
 
 
-def lpmic_name(d):
-    """The low-power microphone's name ("MacBook Air Low-Power Microphone")."""
-    family = d.get("family") or wiring.family_name(d.get("machine_model"), d.get("kind"))
-    return f"{family} Low-Power Microphone" if family else "Built-in Low-Power Microphone"
-
-
 def mic_names(k):
-    return {"raw": f"sgv2.mic.raw.{k}", "capture": f"sgv2.mic.hqai.{k}.in", "source": f"sgv2.mic.hqai.{k}",
-            "lpmic_raw": f"sgv2.mic.lpmic.raw.{k}", "lpmic_capture": f"sgv2.mic.lpmic.{k}.in",
-            "lpmic": f"sgv2.mic.lpmic.{k}"}
-
-
-def lpmic_layout(d):
-    """(channels, rate) of the low-power microphone's PCM on the running
-    card (description `d`: lpmic_dev, lpmic_channels, lpmic_rate, from the
-    card's "lpmic:<n>ch@<rate>" component), or None when there is none."""
-    if d.get("lpmic_dev") is None or not d.get("lpmic_channels") or not d.get("lpmic_rate"):
-        return None
-    return d["lpmic_channels"], d["lpmic_rate"]
+    return {"raw": f"sgv2.mic.raw.{k}", "capture": f"sgv2.mic.{k}.in", "source": f"sgv2.mic.{k}"}
 
 
 def mic_machine(m):
@@ -953,90 +925,6 @@ def mic_machine(m):
     if d["key"] != m:
         raise SystemExit(f"fixtures/{m}.json: its microphone card is the {d['key']}'s")
     return d
-
-
-def lpmic_raw_object(d):
-    """The low-power microphone's PCM as an internal ALSA node of sgv2's own
-    (the LPMic source's loopback captures it by name), when the running card
-    has one; "" otherwise. Its layout is given, so PipeWire does not open the
-    PCM (which asks for the capture indicator) before anything records."""
-    lay = lpmic_layout(d)
-    if lay is None:
-        return ""
-    ch, rate = lay
-    n = mic_names(d["key"])
-    return f"""
-    {{   factory = adapter
-        flags = [ nofail ]
-        args = {{
-            factory.name           = api.alsa.pcm.source
-            node.name              = "{n['lpmic_raw']}"
-            node.description       = "{lpmic_name(d)} (internal)"
-            media.class            = "Audio/Source/Internal"
-            api.alsa.path          = "hw:CARD={d['card']},DEV={d['lpmic_dev']}"
-            api.alsa.pcm.id        = "{wiring.LPMIC_PCM_ID}"
-            audio.rate             = {rate}
-            audio.channels         = {ch}
-            audio.position         = {aux(ch)}
-            priority.driver        = {MIC_RAW_PRIORITY}
-            priority.session       = {MIC_RAW_PRIORITY}
-            channelmix.disable     = true
-            monitor.channel-volumes = false
-            device.icon-name       = "audio-input-microphone"
-        }}
-    }}"""
-
-
-def lpmic_loopback(d):
-    """The LPMic source, "<Mac> Low-Power Microphone": a loopback in the
-    chain's client from the internal node (lpmic_raw_object), so it comes and
-    goes with the lid like the processed source. It is mono, as the
-    processed source is: the loopback passes the PCM's first channel. The
-    lowest priority keeps it from being the default while any other input is
-    there. "" without one."""
-    lay = lpmic_layout(d)
-    if lay is None:
-        return ""
-    ch, rate = lay
-    k, n = d["key"], mic_names(d["key"])
-    return f"""    {{   name = libpipewire-module-loopback
-        args = {{
-            node.description = "{lpmic_name(d)}"
-            media.name       = "{lpmic_name(d)}"
-            capture.props = {{
-                node.name          = "{n['lpmic_capture']}"
-                node.description   = "{lpmic_name(d)} input (internal)"
-                audio.rate         = {rate}
-                audio.channels     = {ch}
-                audio.position     = {aux(ch)}
-                target.object      = "{n['lpmic_raw']}"
-                node.dont-fallback = true
-                node.passive       = true
-                stream.dont-remix  = true
-                sgv2.stage         = "lpmic"
-                sgv2.machine       = "{k}"
-            }}
-            playback.props = {{
-                node.name          = "{n['lpmic']}"
-                node.description   = "{lpmic_name(d)}"
-                media.class        = "Audio/Source"
-                audio.rate         = {rate}
-                audio.channels     = 1
-                audio.position     = [ MONO ]
-                # The PCM id, which tells the desktop's capture indicator
-                # that this is the low-power microphone.
-                api.alsa.pcm.id    = "{wiring.LPMIC_PCM_ID}"
-                priority.driver    = {MIC_LPMIC_PRIORITY}
-                priority.session   = {MIC_LPMIC_PRIORITY}
-                node.passive       = true
-                node.virtual       = false
-                device.icon-name   = "audio-input-microphone"
-                sgv2.stage         = "lpmic"
-                sgv2.machine       = "{k}"
-            }}
-        }}
-    }}
-"""
 
 
 def mic_pipewire_conf(d, source=None, helper=MIC_HELPER, chain=None):
@@ -1073,7 +961,7 @@ context.objects = [
             monitor.channel-volumes = false
             device.icon-name       = "audio-input-microphone"
         }}
-    }}{lpmic_raw_object(d)}
+    }}
 ]
 
 # The processed source ("{mic_name(d)}") is the filter-chain in
@@ -1158,15 +1046,16 @@ context.modules = [
             }}
         }}
     }}
-{lpmic_loopback(d)}]
+]
 """
 
 
 def mic_wireplumber_conf(d, source=None):
     k = d["key"]
-    lp = d.get("lpmic_dev") if lpmic_layout(d) else None
-    # And its node for the low-power microphone's PCM: sgv2's own is the
-    # LPMic source (sgv2-mic-<chassis>.chain.conf).
+    # The low-power microphone's PCM (lpai), where the running card has one,
+    # is never a user source: it stays a kernel ALSA device (behind its own
+    # capture indicator), so WirePlumber's node for it is disabled as well.
+    lp = d.get("lpmic_dev")
     lpmic_matches = "" if lp is None else (
         f'\n            {{ api.alsa.path = "hw:{d["card"]},{lp}" }}'
         f'\n            {{ alsa.id = "{d["card"]}", alsa.device = {lp} }}')
