@@ -1792,6 +1792,112 @@ class CardAccess(unittest.TestCase):
                 sgs.fcntl.ioctl = real_ioctl
                 sgs.log = real_log
 
+    def _gone_card(self, td, fake_ioctl):
+        proc_asound = os.path.join(td, "asound")
+        dev_snd = os.path.join(td, "snd")
+        os.mkdir(proc_asound)
+        os.mkdir(dev_snd)
+        os.symlink("card1", os.path.join(proc_asound, "AppleJ616"))
+        for n in (1, 4):
+            with open(os.path.join(dev_snd, f"controlC{n}"), "w") as f:
+                f.write("")
+        return sgs.Card("AppleJ616", proc_asound=proc_asound, dev_snd=dev_snd), proc_asound
+
+    def _patched(self, **kw):
+        saved = {k: getattr(owner, name) for k, (owner, name, _) in kw.items()}
+        for owner, name, value in kw.values():
+            setattr(owner, name, value)
+        def restore():
+            for k, (owner, name, _) in kw.items():
+                setattr(owner, name, saved[k])
+        self.addCleanup(restore)
+
+    def test_a_card_that_goes_away_closes_the_control(self):
+        # An unbound card: reads fail with ENODEV and the descriptor stays
+        # readable for ever. The kernel's removal waits until every file on
+        # the card is closed, so drain must close it, and wake the loop.
+        real_ioctl = sgs.fcntl.ioctl
+
+        def fake_ioctl(fd, req, arg):
+            if req in (sgs._SUBSCRIBE_EVENTS, sgs._ELEM_READ):
+                return 0
+            return real_ioctl(fd, req, arg)
+
+        def gone(fd, n):
+            raise OSError(errno.ENODEV, "No such device")
+
+        logs = []
+        self._patched(ioctl=(sgs.fcntl, "ioctl", fake_ioctl), log=(sgs, "log", lambda *a: logs.append(a)))
+        with tempfile.TemporaryDirectory() as td:
+            card, _ = self._gone_card(td, fake_ioctl)
+            self.assertIsNotNone(card.fd)
+            self._patched(read=(sgs.os, "read", gone))
+            self.assertTrue(card.drain())
+            self.assertIsNone(card.fd)
+            self.assertFalse(card.events)
+            self.assertFalse(card.granted())
+            self.assertEqual(len(logs), 1)
+        # end of file closes it as well
+        with tempfile.TemporaryDirectory() as td:
+            card, _ = self._gone_card(td, fake_ioctl)
+            self._patched(read=(sgs.os, "read", lambda fd, n: b""))
+            self.assertTrue(card.drain())
+            self.assertIsNone(card.fd)
+
+    def test_an_unreadable_card_closes_the_control(self):
+        real_ioctl = sgs.fcntl.ioctl
+        state = {"gone": False}
+
+        def fake_ioctl(fd, req, arg):
+            if req == sgs._SUBSCRIBE_EVENTS:
+                return 0
+            if req == sgs._ELEM_READ:
+                if state["gone"]:
+                    raise OSError(errno.ENODEV, "No such device")
+                struct.pack_into("q", arg, 72, 1)
+                return 0
+            return real_ioctl(fd, req, arg)
+
+        self._patched(ioctl=(sgs.fcntl, "ioctl", fake_ioctl), log=(sgs, "log", lambda *a: None))
+        with tempfile.TemporaryDirectory() as td:
+            card, _ = self._gone_card(td, fake_ioctl)
+            self.assertTrue(card.granted())
+            state["gone"] = True
+            self.assertFalse(card.granted())
+            self.assertIsNone(card.fd)
+
+    def test_a_card_that_comes_back_under_another_number_is_opened_again(self):
+        real_ioctl = sgs.fcntl.ioctl
+
+        def fake_ioctl(fd, req, arg):
+            if req == sgs._SUBSCRIBE_EVENTS:
+                return 0
+            if req == sgs._ELEM_READ:
+                struct.pack_into("q", arg, 72, 1)
+                return 0
+            return real_ioctl(fd, req, arg)
+
+        logs = []
+        self._patched(ioctl=(sgs.fcntl, "ioctl", fake_ioctl), log=(sgs, "log", lambda *a: logs.append(a)))
+        with tempfile.TemporaryDirectory() as td:
+            card, proc_asound = self._gone_card(td, fake_ioctl)
+            link = os.path.join(proc_asound, "AppleJ616")
+            card.lost("test")
+            os.unlink(link)
+            # gone: waits, fail-closed, without exiting
+            self.assertFalse(card.ensure())
+            self.assertFalse(card.ensure())
+            self.assertFalse(card.granted())
+            # back as card 4
+            os.symlink("card4", link)
+            self.assertTrue(card.ensure())
+            self.assertEqual(card.index, 4)
+            self.assertTrue(card.path.endswith("controlC4"))
+            self.assertTrue(card.granted())
+            card.close()
+            waits = [a for a in logs if "waiting for ALSA card" in str(a)]
+            self.assertEqual(len(waits), 1)
+
     def test_card_reraises_unexpected_open_error(self):
         with tempfile.TemporaryDirectory() as td:
             proc_asound = os.path.join(td, "asound")
