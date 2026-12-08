@@ -24,6 +24,11 @@ pub const IDLE_AFTER: u64 = 240_000;
 /// The last processed block must also be this quiet (about -120 dBFS)
 /// before the chain stops, so stopping never cuts an audible tail.
 pub const IDLE_PEAK: f32 = 1.0e-6;
+/// A mute or a slider brought to zero fades the output out over this long
+/// instead of cutting it mid-waveform (the cut is an audible click on the
+/// speakers), and an unmute fades it back in. It matches the graph's own
+/// 20 ms gain ramp. A non-finite control still silences at once.
+pub const MUTE_FADE_S: f64 = 0.020;
 pub const VARIANTS: &[(&str, usize)] = &[
     ("https://aurora-silicon.org/lv2/sgv2#voicing-1ch\0", 1),
     ("https://aurora-silicon.org/lv2/sgv2#voicing-2ch\0", 2),
@@ -37,6 +42,13 @@ pub struct Voicing {
     curve: Curve,
     scalar: f64,
     db: f64,
+    /// Output gain of the mute fade: 1 plays, 0 is silent.
+    fade: f32,
+    /// Fade change per frame.
+    fade_step: f32,
+    /// Whether a block has been processed since load or reset: before the
+    /// first one the fade is installed, not ramped to.
+    started: bool,
 }
 impl Voicing {
     /// Non-RT: require the running board, rate and plugin geometry to match.
@@ -55,7 +67,8 @@ impl Voicing {
             Some((c, v)) => (Some(c), v),
             None => (None, Curve::Cubic),
         };
-        Self { chain, curve, scalar: f64::NAN, db: f64::NAN }
+        let fade_step = if rate.is_finite() && rate > 0.0 { (1.0 / (MUTE_FADE_S * rate)) as f32 } else { 1.0 };
+        Self { chain, curve, scalar: f64::NAN, db: f64::NAN, fade: 1.0, fade_step, started: false }
     }
     /// The loaded volume law.
     pub fn curve(&self) -> Curve {
@@ -78,11 +91,16 @@ impl Voicing {
         if let Some(c) = &mut self.chain {
             c.reset();
         }
+        self.started = false;
     }
-    /// RT: control values are checked before reaching any box. Zero volume
-    /// also silences residual history; the chain continues to advance.
+    /// RT: control values are checked before reaching any box. A zero
+    /// volume (a mute, or the slider at zero) fades the output out over
+    /// [`MUTE_FADE_S`] and then holds it at exact zero, which also silences
+    /// residual history; the chain continues to advance. A non-finite
+    /// volume, a missing chain or a bad control silences at once.
     pub fn process(&mut self, input: &[&[f32]; 2], output: &mut [&mut [f32]], frames: usize, scalar: f64, db: f64) {
-        let scalar = if scalar.is_finite() { scalar.clamp(0.0, 1.0) } else { 0.0 };
+        let valid = scalar.is_finite();
+        let scalar = if valid { scalar.clamp(0.0, 1.0) } else { 0.0 };
         let db = if db.is_finite() { db.min(0.0) } else { -200.0 };
         if let Some(c) = &mut self.chain {
             if scalar != self.scalar {
@@ -95,9 +113,37 @@ impl Voicing {
             }
             c.process(input, output, frames);
         }
-        if !self.ready() || scalar == 0.0 {
+        if !self.ready() || !valid {
+            // nothing safe to play or fade from: silent at once, and a
+            // valid volume afterwards fades back in
+            self.fade = 0.0;
+            self.started = self.ready();
             for o in output {
                 o[..frames].fill(0.0);
+            }
+            return;
+        }
+        let target = if scalar == 0.0 { 0.0 } else { 1.0 };
+        if !self.started {
+            // nothing played yet: installed, not faded to
+            self.fade = target;
+            self.started = true;
+        }
+        if self.fade == target {
+            if target == 0.0 {
+                for o in output {
+                    o[..frames].fill(0.0);
+                }
+            }
+            return;
+        }
+        // A fade in progress: one gain per frame, the same on every lane.
+        let step = if target > self.fade { self.fade_step } else { -self.fade_step };
+        for k in 0..frames {
+            let g = self.fade + step;
+            self.fade = if step > 0.0 { g.min(target) } else { g.max(target) };
+            for o in output.iter_mut() {
+                o[k] *= self.fade;
             }
         }
     }
