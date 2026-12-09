@@ -49,6 +49,12 @@ pub struct Voicing {
     /// Whether a block has been processed since load or reset: before the
     /// first one the fade is installed, not ramped to.
     started: bool,
+    /// Set while the volume is 0 and the input has gone to exact zero: the
+    /// host cut the stream ahead of the graph (a PipeWire whose filter-graph
+    /// does not honour `soft-mute = false`). Fading then only lets the graph
+    /// ring on the cut input, so the mute cuts at once and does not hold the
+    /// graph, as before the fade existed. Cleared by a nonzero volume.
+    cut: bool,
 }
 impl Voicing {
     /// Non-RT: require the running board, rate and plugin geometry to match.
@@ -68,7 +74,7 @@ impl Voicing {
             None => (None, Curve::Cubic),
         };
         let fade_step = if rate.is_finite() && rate > 0.0 { (1.0 / (MUTE_FADE_S * rate)) as f32 } else { 1.0 };
-        Self { chain, curve, scalar: f64::NAN, db: f64::NAN, fade: 1.0, fade_step, started: false }
+        Self { chain, curve, scalar: f64::NAN, db: f64::NAN, fade: 1.0, fade_step, started: false, cut: false }
     }
     /// The loaded volume law.
     pub fn curve(&self) -> Curve {
@@ -92,6 +98,7 @@ impl Voicing {
             c.reset();
         }
         self.started = false;
+        self.cut = false;
     }
     /// RT: control values are checked before reaching any box. A zero
     /// volume (a mute, or the slider at zero) fades the output out over
@@ -107,7 +114,12 @@ impl Voicing {
         // ring for a few ms (J473: a 5 kHz burst), and the fade below takes
         // the output to zero instead. The unmute then changes nothing in the
         // graph. A stream that starts muted, or a bad control, still sets it.
-        let hold = valid && scalar == 0.0 && self.started && self.ready();
+        if !valid || scalar > 0.0 {
+            self.cut = false;
+        } else if self.started && input.iter().all(|ch| ch[..frames].iter().all(|&x| x == 0.0)) {
+            self.cut = true;
+        }
+        let hold = valid && scalar == 0.0 && self.started && self.ready() && !self.cut;
         if let (Some(c), false) = (&mut self.chain, hold) {
             if scalar != self.scalar {
                 c.set_param(GraphParam::VolumeScalar, scalar);
@@ -126,6 +138,14 @@ impl Voicing {
             // valid volume afterwards fades back in
             self.fade = 0.0;
             self.started = self.ready();
+            for o in output {
+                o[..frames].fill(0.0);
+            }
+            return;
+        }
+        if self.cut {
+            // the host cut the input: silent at once, as without the fade
+            self.fade = 0.0;
             for o in output {
                 o[..frames].fill(0.0);
             }

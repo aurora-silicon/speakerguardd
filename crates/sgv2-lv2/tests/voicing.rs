@@ -313,8 +313,21 @@ fn mute_block(
     db: f64,
     held: bool,
 ) -> (Vec<f32>, Vec<f32>) {
-    let l = [0.5f32; BLOCK];
-    let r = [-0.25f32; BLOCK];
+    mute_block_input(engine, reference, lanes, scalar, db, held, true)
+}
+
+/// [`mute_block`] with the input either playing or cut to exact zero (a
+/// host that mutes the stream ahead of the graph).
+fn mute_block_input(
+    engine: &mut voicing::Voicing,
+    reference: &mut Chain,
+    lanes: usize,
+    scalar: f64,
+    db: f64,
+    held: bool,
+    playing: bool,
+) -> (Vec<f32>, Vec<f32>) {
+    let (l, r) = if playing { ([0.5f32; BLOCK], [-0.25f32; BLOCK]) } else { ([0.0f32; BLOCK], [0.0f32; BLOCK]) };
     let mut got = vec![vec![0.0f32; BLOCK]; lanes];
     let mut want = vec![vec![0.0f32; BLOCK]; lanes];
     {
@@ -422,4 +435,38 @@ fn a_stream_that_starts_muted_is_silent_at_once_and_a_bad_control_still_cuts_at_
     reference.reset();
     let (g, w) = mute_block(&mut e, &mut reference, lanes, 0.5, -18.0, false);
     assert_eq!(g, w);
+}
+
+#[test]
+fn a_mute_whose_input_the_host_cuts_is_silent_at_once_and_does_not_hold_the_graph() {
+    // A PipeWire that does not honour soft-mute = false also mutes the
+    // stream ahead of the graph: the input goes to exact zero with the
+    // control. Fading would only pass the graph's ringing on the cut input,
+    // so the plugin cuts at once and lets the control reach the graph.
+    let lanes = 4;
+    let (mut e, mut reference) = mute_fixture(lanes);
+    for _ in 0..8 {
+        mute_block(&mut e, &mut reference, lanes, 0.5, -18.0, false);
+    }
+    for _ in 0..4 {
+        let (g, _) = mute_block_input(&mut e, &mut reference, lanes, 0.0, -200.0, false, false);
+        assert!(g.iter().all(|v| *v == 0.0), "a cut input mutes on the first frame");
+    }
+    // unmute with the input back: the graph was driven to 0 like the
+    // reference (not held), and the output fades in on top of its ramp
+    let mut got = Vec::new();
+    let mut want = Vec::new();
+    for _ in 0..3 {
+        let (g, w) = mute_block(&mut e, &mut reference, lanes, 0.5, -18.0, false);
+        got.extend(g);
+        want.extend(w);
+    }
+    let fade = (voicing::MUTE_FADE_S * 48_000.0) as usize;
+    for k in 0..got.len() {
+        let g = ((k + 1) as f64 / fade as f64).min(1.0) as f32;
+        assert!((got[k] - want[k] * g).abs() <= 1e-5, "unmute frame {k}");
+    }
+    // a mute whose input keeps playing still fades and holds
+    let (g, w) = mute_block(&mut e, &mut reference, lanes, 0.0, -200.0, true);
+    assert!(g[0] != 0.0 && (g[0] - w[0] * (1.0 - 1.0 / fade as f32)).abs() <= 1e-5);
 }
