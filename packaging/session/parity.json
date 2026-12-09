@@ -1,6 +1,6 @@
 {
  "format": 2,
- "law": "27fce7047bd0936377289627ccadcf605e3b7d93d4c113501dc07437af4a2948",
+ "law": "f213e3ef511bb00fcdf0a01717aa895442c2e218e76f00b81399ce02542b64e2",
  "tolerance": {
   "louder_db": 0.25,
   "quieter_db": 1.0,
@@ -10,7 +10,7 @@
   {
    "build": "25C56",
    "reference": "macOS 26.2 25C56 Audio Units, archived full volume and native M1 Pro slider references",
-   "rev": "d27536a70bb7707662e195431c7f24981dd57a72",
+   "rev": "e556ee6349fbe2e041dfb62fa9ed26a59c06c4a2",
    "spread": {
     "sha256": "d3a03e7913ea3ebee9dc0ba386586e6ecbc995d43d5710ac269166dcc0d76e80",
     "chaotic_max_dbfs": -60.0,
@@ -1865,7 +1865,7 @@
   {
    "build": "25G72",
    "reference": "macOS 25G72 Audio Units, archived full-volume and fresh macOS slider references",
-   "rev": "d27536a70bb7707662e195431c7f24981dd57a72",
+   "rev": "e556ee6349fbe2e041dfb62fa9ed26a59c06c4a2",
    "spread": null,
    "sliders": [
     0.7,
@@ -4007,7 +4007,7 @@
   {
    "build": "25G83",
    "reference": "macOS 25G83 Audio Units, archived full-volume and fresh macOS slider references",
-   "rev": "d27536a70bb7707662e195431c7f24981dd57a72",
+   "rev": "e556ee6349fbe2e041dfb62fa9ed26a59c06c4a2",
    "spread": {
     "sha256": "2706dbe150842b24d175e20acbac8cd837bc698d02a49537ba05b61d0bcb6db6",
     "chaotic_max_dbfs": -60.0,
@@ -6451,7 +6451,7 @@
   {
    "build": "26A428",
    "reference": "macOS 27.0 26A428 Audio Units on a guarded 27.2.1 host (full volume)",
-   "rev": "d27536a70bb7707662e195431c7f24981dd57a72",
+   "rev": "e556ee6349fbe2e041dfb62fa9ed26a59c06c4a2",
    "spread": null,
    "sliders": [],
    "slider_spread": {},
@@ -7144,7 +7144,7 @@
   {
    "build": "26B123",
    "reference": "Archived macOS 26B123 reference (local offline preflight)",
-   "rev": "d27536a70bb7707662e195431c7f24981dd57a72",
+   "rev": "e556ee6349fbe2e041dfb62fa9ed26a59c06c4a2",
    "spread": null,
    "sliders": [
     0.7,
@@ -9323,7 +9323,7 @@
   {
    "build": "26B131",
    "reference": "Archived macOS 26B131 reference (local offline preflight)",
-   "rev": "d27536a70bb7707662e195431c7f24981dd57a72",
+   "rev": "e556ee6349fbe2e041dfb62fa9ed26a59c06c4a2",
    "spread": null,
    "sliders": [
     0.7,
@@ -11502,7 +11502,7 @@
   {
    "build": "26B8125",
    "reference": "Archived macOS 26B8125 reference (local offline preflight)",
-   "rev": "d27536a70bb7707662e195431c7f24981dd57a72",
+   "rev": "e556ee6349fbe2e041dfb62fa9ed26a59c06c4a2",
    "spread": {
     "sha256": "a6197b4034a95e43d318d90dcbce550c98eecb7f0bf8dcc069a81eb010958d0c",
     "chaotic_max_dbfs": -60.0,
