@@ -348,7 +348,13 @@ def voicing_conf(m, c, w, spatial=False):
                nodes = [{spatial_node}{pre_nodes} {{ type = lv2 name = voicing plugin = "https://aurora-silicon.org/lv2/sgv2#voicing-{amps}ch" }}{extra_nodes} ]{links_line}
                inputs = [ {inputs} ]
                outputs = [ {outputs} ]
-               capture.volumes = [ {{ control = "voicing:volume" min = 0.0 max = 1.0 scale = cubic }} ]
+               # soft-mute = false: a mute or a zero volume reaches the
+               # graph only as voicing:volume = 0, which the plugin fades
+               # over 20 ms. Without it PipeWire also mutes the stream ahead
+               # of the graph, the voicing filters see their input cut in one
+               # cycle and ring (a burst on mute and on unmute). PipeWire
+               # without the key logs it as unexpected and keeps cutting.
+               capture.volumes = [ {{ control = "voicing:volume" min = 0.0 max = 1.0 scale = cubic soft-mute = false }} ]
            }}
            capture.props = {{
                node.name = "sgv2.voicing.{m}"
@@ -374,9 +380,9 @@ def voicing_conf(m, c, w, spatial=False):
                # `wpctl set-mute 0` when already unmuted), causing audioconvert
                # to clear have_soft_volume and apply channelVolumes a second
                # time ahead of voicing:volume. Pin channelmix gain to unity so
-               # audioconvert never attenuates or boosts the stream; mute still
-               # zeroes output in channelmix, and voicing:volume owns volume
-               # attenuation (including silencing at 0.0).
+               # audioconvert never attenuates or boosts the stream;
+               # voicing:volume owns volume attenuation and, with soft-mute =
+               # false above, the mute (silencing at 0.0).
                channelmix.min-volume = 1.0
                channelmix.max-volume = 1.0
                priority.session = 1000
