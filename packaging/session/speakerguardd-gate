@@ -349,7 +349,8 @@ def _decide(args):
                         and upgrade_seat_pending(getattr(args, "seat_pending", None))):
         return False, f"{why_not}: {FLOOR} ({card})"
     if getattr(args, "cmd", "v2") == "prepare" and upgrade_seat_pending(getattr(args, "seat_pending", None)):
-        return True, (f"{board}: aurora-speaker-upgrade waits for the first seat0 user on {card}: "
+        return True, (f"{board}: aurora-speaker-upgrade waits for the next seat0 login on {card} (no seat user "
+                      "or no network at boot): "
                       "allowing seat follower to retry the switch")
     if iface == "dual" and upgrade_setting(getattr(args, "setting", None)) != "v2":
         return False, (f"{board} is gated for v2 and the kernel serves both interfaces on {card}, but the upgrade has not "

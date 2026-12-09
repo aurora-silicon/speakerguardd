@@ -58,6 +58,10 @@ log = logging.getLogger("aurora-speaker-upgrade")
 STORE = "/var/lib/aurora-speaker-upgrade"
 LOCK = "/run/aurora-speaker-upgrade.lock"
 SEAT_PENDING = "/run/aurora-speaker-upgrade/seat-pending"
+# What the boot unit tells a person who logs in on a terminal (pam_motd reads
+# /run/motd.d) while it leaves the speakers at the kernel's floor: why, and
+# what to do. Gone after a switch, and with every reboot (/run).
+NOTICE = "/run/motd.d/50-aurora-speakers.motd"
 EXIT_NO_SEAT = 2
 PROVISION_CONF = "/etc/speakerguardd/provision.conf"
 PARAMS = "/var/lib/speakerguardd/params.bin"
@@ -414,6 +418,49 @@ def mark_seat_pending(path=None):
     with os.fdopen(fd, "w") as f:
         f.write(time.strftime("%Y-%m-%dT%H:%M:%S%z") + "\n")
     os.rename(tmp, path)
+
+
+def write_notice(text, path=None):
+    """The login notice (world-readable, never fatal: a notice that cannot be
+    written changes nothing about the speakers)."""
+    path = path or NOTICE
+    with contextlib.suppress(OSError):
+        d = os.path.dirname(path)
+        if not os.path.isdir(d):
+            # The tool's umask is 077; pam_motd's readers need 0755.
+            os.makedirs(d, exist_ok=True)
+            os.chmod(d, 0o755)
+        tmp = path + ".new"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
+        with os.fdopen(fd, "w") as f:
+            f.write(text.rstrip("\n") + "\n")
+        os.chmod(tmp, 0o644)
+        os.rename(tmp, path)
+
+
+def clear_notice(path=None):
+    with contextlib.suppress(OSError):
+        os.unlink(path or NOTICE)
+
+
+def floor_notice(a, mode, why, next_step):
+    """The login notice for a boot run that leaves the speakers at the floor.
+    Only on a dual kernel: there nothing but this switch puts them on v2. On a
+    v2-only kernel v2's own gate may still run them from the installer's
+    bundle, so a notice could be wrong."""
+    if not getattr(a, "at_boot", False) or mode != "dual":
+        return
+    write_notice(f"Built-in speakers are muted: {why}\n  {next_step}\n"
+                 "  Details: sudo aurora-speaker-upgrade status; journalctl -b -u aurora-speaker-upgrade",
+                 getattr(a, "notice", None))
+
+
+def boot_mode():
+    """interface_mode()'s answer for a notice; None when it cannot tell."""
+    try:
+        return interface_mode()[0]
+    except Exception:  # noqa: BLE001 - a notice never fails the run
+        return None
 
 
 def clear_seat_pending(path=None):
@@ -928,6 +975,7 @@ def _cmd_run(a):
                 and (getattr(a, "at_boot", False) or v2_owns_speakers(mode, card)):
             say(f"nothing to do: speakerguardd v2 owns the speakers with {m.get('aid')} from macOS "
                 f"{m.get('macos_build')} ({state.get('source')})")
+            clear_notice(getattr(a, "notice", None))
             return EXIT_OK
         if not getattr(a, "at_boot", False):
             # Switched on record, but v2 does not hold the speakers in this
@@ -942,11 +990,28 @@ def _cmd_run(a):
         say(f"AID{identity.acoustic}: no protected playback row (loud step, thermal ramp) is on record "
             "for this speaker yet, so the boot unit leaves the speakers as they are "
             "('aurora-speaker-upgrade run' switches by hand)")
+        floor_notice(a, mode,
+                     f"no protected playback row is on record for this Mac's speakers (AID{identity.acoustic}) yet, "
+                     "so speaker protection is not switched on automatically.",
+                     "To switch it on by hand: sudo aurora-speaker-upgrade --check (a dry run), "
+                     "then sudo aurora-speaker-upgrade.")
         return EXIT_OK
     ident = card_identity(card)
     if not ident:
         raise Retry(f"cannot read the speaker card's ALSA id (card {card}): nothing changed, try again")
-    b, prov = acquire_waiting(identity, a, NET_WAIT_S if getattr(a, "at_boot", False) else 0)
+    try:
+        b, prov = acquire_waiting(identity, a, NET_WAIT_S if getattr(a, "at_boot", False) else 0)
+    except Unreachable:
+        if getattr(a, "at_boot", False):
+            # A fresh install's first boot often has no network yet (Wi-Fi
+            # is joined in the first-run wizard). The next regular login on
+            # seat0 retries (speakerguardd-seat), as for a missing seat user.
+            mark_seat_pending(getattr(a, "seat_pending", None))
+            floor_notice(a, mode,
+                         "speaker protection needs the network once to read this Mac's speaker tuning, and it "
+                         "was not reachable at boot.",
+                         "It is tried again at the next login and the next boot, or now: sudo aurora-speaker-upgrade.")
+        raise
     same_speaker_card(mode, card, ident)
     store.ensure()
     if not have or digest(have) != digest(b):
@@ -1010,6 +1075,7 @@ def _cmd_run(a):
         clear_seat_pending(getattr(a, "seat_pending", None))
         raise Refused(f"speakerguardd v2 did not take the speakers within {GRANT_WAIT_S} s: {NO_SWITCH}")
     clear_seat_pending(getattr(a, "seat_pending", None))
+    clear_notice(getattr(a, "notice", None))
     say(f"done: speakerguardd v2 owns the speakers ({prov.get('aid')}, macOS {prov.get('macos_build')}, "
         f"{prov.get('source')})")
     return EXIT_OK
@@ -1067,6 +1133,8 @@ def cmd_run(a):
         if old.get("key") == key:
             say(f"refused before for this kernel and this speakerguardd ({old.get('when')}): {old.get('reason')}; "
                 "nothing switched (run 'aurora-speaker-upgrade run' to try again)")
+            floor_notice(a, boot_mode(), f"speaker protection refused this Mac: {old.get('reason')}",
+                         "Nothing is retried until an update; to try again: sudo aurora-speaker-upgrade.")
             return EXIT_OK
     try:
         code = _cmd_run(a)
@@ -1079,6 +1147,9 @@ def cmd_run(a):
                 json.dump({"key": key, "reason": str(e).splitlines()[0],
                            "when": time.strftime("%Y-%m-%dT%H:%M:%S%z")}, f, indent=2, sort_keys=True)
                 f.write("\n")
+        if getattr(a, "at_boot", False):
+            floor_notice(a, boot_mode(), f"speaker protection refused this Mac: {str(e).splitlines()[0]}",
+                         "Nothing is retried until an update; to try again: sudo aurora-speaker-upgrade.")
         raise
     if code == EXIT_OK:
         clear_seat_pending(getattr(a, "seat_pending", None))
