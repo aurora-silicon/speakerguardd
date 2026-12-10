@@ -2164,11 +2164,11 @@ def refresh_seat_session(p, user, graph_unit=None, acl_wait=SEAT_ACL_WAIT_S):
 
 
 def unit_state(unit):
-    """(ActiveState, whether a job is queued for it)."""
-    r = subprocess.run(["systemctl", "show", "--property=ActiveState", "--property=Job", unit],
+    """(ActiveState, whether a job is queued for it, its main process or 0)."""
+    r = subprocess.run(["systemctl", "show", "--property=ActiveState", "--property=Job", "--property=MainPID", unit],
                        capture_output=True, text=True)
     props = dict(l.split("=", 1) for l in (r.stdout or "").splitlines() if "=" in l)
-    return props.get("ActiveState", ""), props.get("Job", "") not in ("", "0")
+    return props.get("ActiveState", ""), props.get("Job", "") not in ("", "0"), int(props.get("MainPID") or 0)
 
 
 def rehost_conf(text, user, uid):
@@ -2254,8 +2254,10 @@ def handover(args, p, name, mic=True):
             rehost_state(p.mic_state, name, pw.pw_uid)
         rehost_state(p.spatial_state, name, pw.pw_uid)
         restart_released(p, old, graph_unit)
-        state, queued = unit_state(args.unit)
-        if state in ("active", "activating", "reloading"):
+        state, queued, pid = unit_state(args.unit)
+        if state == "activating" and not pid:
+            pass  # still in its pre-start checks: it reads the new configuration
+        elif state in ("active", "activating", "reloading"):
             # Up, so everything it requires passed in this boot: only the
             # supervisor starts again, not the provisioning behind it. A
             # deliberate start: quick logins are not a crash loop (cmd_wake).

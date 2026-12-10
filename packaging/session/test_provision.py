@@ -612,7 +612,7 @@ class Handover(Base):
         self.patch(prov, "_seat0_active_session", lambda: tuple(self.seat) if self.seat else None)
         self.patch(prov, "seat0_user", REAL_SEAT0_USER)
         self.patch(prov, "starts_at_boot", lambda u: True)
-        self.unit = ("active", False)
+        self.unit = ("active", False, 77)
         self.patch(prov, "unit_state", lambda u: self.unit)
         self.patch(prov.subprocess, "run", lambda c, **k: self.calls.append(c) or
                    prov.subprocess.CompletedProcess(c, 0, "", ""))
@@ -713,11 +713,21 @@ class Handover(Base):
     def test_boot_before_the_switch_test(self):
         # the supervisor's own start is queued behind the test: it reads the new configuration
         prov.write_atomic(self.p.graph_state, "result=pending\n")
-        self.unit = ("inactive", True)
+        self.unit = ("inactive", True, 0)
         self.seat_event()
         self.assertEqual(self.conf()["SGV2_USER"], "gdm-greeter")
         self.assertEqual(self.restarts(), [])
         self.assertNotIn(("refresh", "gdm-greeter"), self.session)
+
+    def test_boot_with_the_supervisor_in_its_start(self):
+        # in its start checks (no main process yet) it reads the new configuration; past them it must restart
+        self.unit = ("activating", True, 0)
+        self.seat_event()
+        self.assertEqual((self.conf()["SGV2_USER"], self.restarts()), ("gdm-greeter", []))
+        self.seat[:] = ["alice", "user", 9]
+        self.unit = ("activating", True, 77)
+        self.seat_event()
+        self.assertEqual(self.restarts(), [self.ONLY_SUPERVISOR])
 
     def test_an_old_host_that_will_not_stop_keeps_them(self):
         self.stuck = ["pipewire.service"]
