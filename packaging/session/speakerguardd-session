@@ -1325,24 +1325,65 @@ class MicJack:
     """Read-only access to the microphone card's "Internal Mic Jack",
     found by listing the card's controls."""
 
-    def __init__(self, card_id):
+    def __init__(self, card_id, proc_asound="/proc/asound", dev_snd="/dev/snd"):
+        self.card_id = card_id
+        self._proc_asound = proc_asound
+        self._dev_snd = dev_snd
         self.fd = None
         self.events = False
         self.id = None
+        # Whether ensure() looks for the card again: while it is not
+        # registered (not yet, or any more), and after a followed jack's
+        # card went away. A registered card without the jack is not opened
+        # again every period.
+        self.retry = True
+        self.followed = False
+        self._waiting_logged = False
+        self.ensure()
+
+    def ensure(self):
+        """Open the card's control and find its jack: at start, and again
+        once a card that went away has registered again (unbound and bound,
+        or reprobed after a resume from disk), possibly under another
+        number. True while the jack is followed. A card that is going away
+        is not opened again: its /proc/asound link goes at the disconnect,
+        and an open of its control fails with ENODEV from then on."""
+        if self.fd is not None:
+            return True
+        if not self.retry:
+            return False
         try:
-            index = int(os.readlink(f"/proc/asound/{card_id}").removeprefix("card"))
-            self.fd = os.open(f"/dev/snd/controlC{index}", os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK)
-            self.id = mic_jack_id(self._ids())
+            index = int(os.readlink(os.path.join(self._proc_asound, self.card_id)).removeprefix("card"))
         except (OSError, ValueError) as e:
-            log(f"mic: card {card_id}: {e}")
+            if not self._waiting_logged:
+                log(f"mic: card {self.card_id} is not registered ({e}): the microphone stays on")
+                self._waiting_logged = True
+            return False
+        try:
+            self.fd = os.open(os.path.join(self._dev_snd, f"controlC{index}"),
+                              os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK)
+            self.id = mic_jack_id(self._ids())
+        except OSError as e:
+            if not self._waiting_logged:
+                log(f"mic: card {self.card_id}: {e}")
+                self._waiting_logged = True
+            self.close()
+            return False
         if self.id is None:
             self.close()
-            return
+            # the card is there without the jack: its chain runs always
+            self.retry = self.followed
+            return False
         try:
             fcntl.ioctl(self.fd, _SUBSCRIBE_EVENTS, struct.pack("i", 1))
             self.events = True
         except OSError:
             self.events = False
+        if self.followed:
+            log(f"mic: card {self.card_id} is back: following its {MIC_JACK} again")
+        self.followed = True
+        self._waiting_logged = False
+        return True
 
     def _ids(self):
         head = bytearray(_LIST_SIZE)
@@ -1505,6 +1546,8 @@ def mic_main(argv):
         log(f"mic: {args.card} has no readable \"{MIC_JACK}\": the microphone stays on")
     last = object()
     while True:
+        # a card that went away is followed again once it is back
+        jack.ensure()
         connected = jack.connected()
         want = mic_want(connected)
         if connected is not last:

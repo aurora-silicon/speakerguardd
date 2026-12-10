@@ -1720,6 +1720,143 @@ class MicJackFollow(unittest.TestCase):
         self.assertIsNone(jack.fd)
         self.assertFalse(jack.events)
 
+    def _jack_card(self, td, ids, value):
+        """A card "AppleJ516" registered as card 1 in a fake /proc/asound
+        and /dev/snd, with the controls `ids` and the jack reading
+        value["v"]; returns (proc_asound, dev_snd, opened control paths)."""
+        import ctypes
+
+        proc_asound = os.path.join(td, "asound")
+        dev_snd = os.path.join(td, "snd")
+        os.mkdir(proc_asound)
+        os.mkdir(dev_snd)
+        os.symlink("card1", os.path.join(proc_asound, "AppleJ516"))
+        for n in (1, 4):
+            with open(os.path.join(dev_snd, f"controlC{n}"), "w") as f:
+                f.write("")
+
+        def ioctl(fd, req, buf, *a):
+            if req == sgs._ELEM_LIST:
+                _, space, _, _, pids = struct.unpack_from("IIIIQ", buf, 0)
+                n = min(space, len(ids))
+                for i in range(n):
+                    raw = struct.pack(sgs._ID_FMT, *ids[i])
+                    ctypes.memmove(pids + i * sgs._ID_SIZE, raw, len(raw))
+                struct.pack_into("II", buf, 8, n, len(ids))
+                return 0
+            if req == sgs._ELEM_READ:
+                struct.pack_into("q", buf, 72, value["v"])
+                return 0
+            if req == sgs._SUBSCRIBE_EVENTS:
+                return 0
+            raise AssertionError(req)
+
+        opened = []
+        real_open = sgs.os.open
+
+        def fake_open(path, flags, *a, **kw):
+            if isinstance(path, str) and path.startswith(dev_snd):
+                opened.append(path)
+                if value.get("open_errno"):
+                    raise OSError(value["open_errno"], os.strerror(value["open_errno"]), path)
+            return real_open(path, flags, *a, **kw)
+
+        saved = (sgs.fcntl.ioctl, sgs.os.open, sgs.log)
+        sgs.fcntl.ioctl, sgs.os.open = ioctl, fake_open
+        self.logs = []
+        sgs.log = lambda *a: self.logs.append(" ".join(map(str, a)))
+
+        def restore():
+            sgs.fcntl.ioctl, sgs.os.open, sgs.log = saved
+        self.addCleanup(restore)
+        return proc_asound, dev_snd, opened
+
+    def test_a_jack_whose_card_comes_back_is_followed_again(self):
+        # An unbind (or the reprobe after a resume from disk) takes the card
+        # away: the control is closed, so the removal can finish, and the
+        # jack is followed again once the card registers again, here as
+        # card 4. A card that is going away is not opened again.
+        import errno
+        value = {"v": 1}
+        with tempfile.TemporaryDirectory() as td:
+            proc_asound, dev_snd, opened = self._jack_card(
+                td, [ctl_id("Speaker Protection", iface=2, numid=3), ctl_id("Internal Mic Jack", numid=11)], value)
+            jack = sgs.MicJack("AppleJ516", proc_asound=proc_asound, dev_snd=dev_snd)
+            self.addCleanup(jack.close)
+            self.assertIsNotNone(jack.fd)
+            self.assertTrue(jack.events)
+            self.assertIs(jack.connected(), True)
+            self.assertEqual(opened, [os.path.join(dev_snd, "controlC1")])
+            # unbound: reads fail with ENODEV, the control is closed
+            real_read = sgs.os.read
+
+            def gone(fd, n):
+                raise OSError(errno.ENODEV, "No such device")
+            sgs.os.read = gone
+            try:
+                jack.drain()
+            finally:
+                sgs.os.read = real_read
+            self.assertIsNone(jack.fd)
+            self.assertIsNone(jack.connected())
+            self.assertTrue(sgs.mic_want(jack.connected()))
+            # still going away: its link is there, but the open fails
+            value["open_errno"] = errno.ENODEV
+            self.assertFalse(jack.ensure())
+            self.assertIsNone(jack.fd)
+            del value["open_errno"]
+            # gone: no control is opened while it is not registered
+            os.unlink(os.path.join(proc_asound, "AppleJ516"))
+            n = len(opened)
+            for _ in range(3):
+                self.assertFalse(jack.ensure())
+            self.assertEqual(len(opened), n)
+            self.assertIsNone(jack.connected())
+            # back as card 4, with the lid closed: followed again
+            os.symlink("card4", os.path.join(proc_asound, "AppleJ516"))
+            value["v"] = 0
+            self.assertTrue(jack.ensure())
+            self.assertEqual(opened[-1], os.path.join(dev_snd, "controlC4"))
+            self.assertTrue(jack.events)
+            self.assertIs(jack.connected(), False)
+            self.assertFalse(sgs.mic_want(jack.connected()))
+            # an open control is not opened again
+            self.assertTrue(jack.ensure())
+            self.assertEqual(opened[-1], os.path.join(dev_snd, "controlC4"))
+            self.assertEqual(len(opened), n + 1)
+            self.assertEqual(len([m for m in self.logs if "is back" in m]), 1)
+            # the absence is logged once, not every period
+            self.assertEqual(len([m for m in self.logs if "mic: card AppleJ516" in m and "is back" not in m]), 1)
+
+    def test_a_card_without_the_jack_is_not_opened_every_period(self):
+        value = {"v": 1}
+        with tempfile.TemporaryDirectory() as td:
+            proc_asound, dev_snd, opened = self._jack_card(
+                td, [ctl_id("Speaker Protection", iface=2, numid=3)], value)
+            jack = sgs.MicJack("AppleJ516", proc_asound=proc_asound, dev_snd=dev_snd)
+            self.assertIsNone(jack.fd)
+            self.assertIsNone(jack.connected())
+            self.assertTrue(sgs.mic_want(jack.connected()))
+            for _ in range(3):
+                self.assertFalse(jack.ensure())
+            self.assertEqual(len(opened), 1)
+
+    def test_a_card_registered_late_is_followed(self):
+        value = {"v": 1}
+        with tempfile.TemporaryDirectory() as td:
+            proc_asound, dev_snd, opened = self._jack_card(td, [ctl_id("Internal Mic Jack", numid=11)], value)
+            link = os.path.join(proc_asound, "AppleJ516")
+            os.unlink(link)
+            jack = sgs.MicJack("AppleJ516", proc_asound=proc_asound, dev_snd=dev_snd)
+            self.addCleanup(jack.close)
+            self.assertIsNone(jack.fd)
+            self.assertEqual(opened, [])
+            os.symlink("card1", link)
+            self.assertTrue(jack.ensure())
+            self.assertIs(jack.connected(), True)
+            # a first open is not a card that came back
+            self.assertEqual([m for m in self.logs if "is back" in m], [])
+
     def test_an_invalid_descriptor_still_leaves_the_watcher_on_its_timer(self):
         # a descriptor the OS already invalidated: reads, ioctls and close all report EBADF
         for method in ("connected", "drain"):
