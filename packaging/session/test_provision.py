@@ -621,6 +621,9 @@ class Handover(Base):
                    {"stopped": [], "killed": [], "stuck": self.stuck, "seconds": 0.0})
         self.patch(prov, "session_start", lambda p, g, wait=0: self.session.append(("start",)) or [])
         self.patch(prov, "refresh_session", lambda p, u, c, g: self.session.append(("refresh", u)))
+        self.patch(prov, "session_restart", lambda p, u, g: self.session.append(("session-restart", u)))
+        self.late = os.path.join(self.t, "late")
+        self.patch(prov, "late_session", lambda uid: self.late)
         self.patch(prov, "refresh_seat_session", lambda *a, **k: self.session.append(("seat-refresh", a[1])))
         for d in (self.p.etc, self.p.state, self.p.graph, self.p.mic_graph, self.p.spatial_graph):
             os.makedirs(d, exist_ok=True)
@@ -786,6 +789,64 @@ class Handover(Base):
             prov.write_atomic(self.p.override, f"SGV2_SEAT_USER={pin}\n" if pin else "")
             prov.wait_handover(self.p, limit)
             self.assertEqual(naps, [])
+
+    def graph_user(self, wait=0):
+        """graph-user as this test's own user: the speaker graph's links."""
+        home = os.path.join(self.t, "home")
+        dirs = {d: os.path.join(home, d) for d in ("pipewire", "wireplumber")}
+        self.patch(prov, "user_conf_dirs", lambda: dirs)
+        for d, n in (("pipewire", "sgv2-j413.conf"), ("wireplumber", "60-sgv2-j413.conf")):
+            os.makedirs(os.path.join(self.p.graph, d), exist_ok=True)
+            prov.write_atomic(os.path.join(self.p.graph, d, n), "x")
+        os.makedirs(self.p.raw, exist_ok=True)
+        import gen
+        prov.write_atomic(os.path.join(self.p.raw, gen.RAW_RULES), "x")
+        self.assertEqual(prov.cmd_graph_user(types.SimpleNamespace(switch_test_wait=wait), self.p), 0)
+        d = dirs["pipewire"]
+        return [n for n in (os.listdir(d) if os.path.isdir(d) else []) if n.startswith("sgv2")]
+
+    def test_no_graph_while_the_move_is_under_way(self):
+        # conf and state already name this user, the supervisor does not run for it yet
+        me = os.getuid()
+        self.users["zed"] = me
+        self.seat[:] = ["zed", "user", 9]
+        prov.write_atomic(self.p.conf, self.conf_for("zed", me))
+        self.assertEqual(self.graph_user(), ["sgv2-j413.conf"])
+        prov.write_atomic(self.p.handover, "zed\n")
+        clock = [0.0]
+        self.patch(prov.time, "monotonic", lambda: clock[0])
+        self.patch(prov.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s))
+        self.assertEqual(self.graph_user(wait=1), [])
+        self.assertGreaterEqual(clock[0], prov.HANDOVER_WAIT_S)
+        self.assertTrue(os.path.exists(self.late))
+        # done: the next start of the session has it, and no note is left
+        prov.unlink(self.p.handover)
+        self.assertEqual(self.graph_user(wait=1), ["sgv2-j413.conf"])
+        self.assertFalse(os.path.exists(self.late))
+        # a session that never waited is held back too
+        prov.write_atomic(self.p.handover, "zed\n")
+        self.assertEqual(self.graph_user(), [])
+        self.assertTrue(os.path.exists(self.late))
+
+    def test_a_session_that_gave_up_waiting_is_restarted(self):
+        # it starts between the new configuration and the end of the move
+        run = prov.subprocess.run
+
+        def restart(c, **k):
+            if c[:2] == ["systemctl", "restart"]:
+                prov.write_atomic(self.late, "")
+            return run(c, **k)
+        self.patch(prov.subprocess, "run", restart)
+        self.seat_event()
+        self.assertIn(("session-restart", "gdm-greeter"), self.session)
+        self.assertNotIn(("refresh", "gdm-greeter"), self.session)
+
+    def test_a_killed_move_is_made_again(self):
+        prov.write_atomic(self.p.conf, self.conf_for("gdm-greeter", 60578))
+        prov.write_atomic(self.p.handover, "gdm-greeter\n")
+        self.seat_event()
+        self.assertEqual(self.restarts(), [self.ONLY_SUPERVISOR])
+        self.assertFalse(os.path.exists(self.p.handover))
 
     def conf_for(self, user, uid):
         return prov.rehost_conf(open(self.p.conf).read(), user, uid)

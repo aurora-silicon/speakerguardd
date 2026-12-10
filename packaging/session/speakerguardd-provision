@@ -1682,18 +1682,36 @@ def wait_switch_test(p, limit):
 HANDOVER_WAIT_S = 5.0
 
 
+def late_session(uid):
+    """Where a session says that its PipeWire starts without the graph of a
+    move still under way, so that the move restarts it."""
+    return f"/run/user/{uid}/speakerguardd-late"
+
+
+def handover_done(p, uid):
+    """Whether the configuration names this user and no move is under way.
+    The configuration is read first: a move writes its marker before it and
+    removes it last."""
+    return read_kv(p.conf).get("SGV2_UID") == str(uid) and not os.path.exists(p.handover)
+
+
 def wait_handover(p, limit=HANDOVER_WAIT_S):
     """In the session that just became active on seat0 (a login, or the
     greeter after a logout), hold PipeWire until the speakers have been moved
     to it (handover, a fraction of a second): it then starts with the graph,
     after the old host has closed the speaker PCMs. Any other session never
-    waits, and when the move does not come, PipeWire starts without the
-    graph (and the move, if late, restarts it)."""
-    uid = str(os.getuid())
+    waits. When the move does not come, PipeWire starts without the graph.
+    This session leaves a note then, and looks once more: the move removes
+    its marker and then looks for the note, so one of the two sees the other."""
+    uid = os.getuid()
 
     def moved():
-        return read_kv(p.conf).get("SGV2_UID") == uid and not os.path.exists(p.handover)
+        return handover_done(p, uid)
 
+    try:
+        unlink(late_session(uid))
+    except OSError:
+        pass
     if limit <= 0 or moved() or read_kv(p.graph_state).get("result") != "pass":
         return
     pinned = read_kv(p.override).get("SGV2_SEAT_USER")
@@ -1704,6 +1722,12 @@ def wait_handover(p, limit=HANDOVER_WAIT_S):
     t0 = time.monotonic()
     while not moved():
         if time.monotonic() - t0 >= limit:
+            try:
+                write_atomic(late_session(uid), "")
+            except OSError as e:
+                log(f"cannot leave a note for a late move: {e}")
+            if moved():
+                break
             log(f"the speakers were not moved to this session within {limit:.0f} s: starting without the speaker graph")
             return
         time.sleep(0.05)
@@ -1757,6 +1781,15 @@ def cmd_graph_user(args, p):
     conf = read_kv(p.conf)
     st = read_kv(p.graph_state)
     seat = conf.get("SGV2_UID") == str(os.getuid()) and st.get("result") == "pass"
+    moving = seat and not handover_done(p, os.getuid())
+    if moving:
+        # The supervisor does not run for this user yet
+        try:
+            write_atomic(late_session(os.getuid()), "")
+        except OSError as e:
+            log(f"cannot leave a note for a late move: {e}")
+        moving = not handover_done(p, os.getuid())
+    seat = seat and not moving
     raw = {}
     # Every user, the seat user before the self-check passes included: no
     # WirePlumber node on the raw speaker or sense PCMs this boot
@@ -1855,7 +1888,8 @@ def cmd_graph_user(args, p):
     if mic and not link_pair(mic, dirs):
         mic = {}
     if not seat:
-        log(f"{not_seat_reason(conf, st)}: no speaker graph here")
+        why = "the speakers are still being moved to this session" if moving else not_seat_reason(conf, st)
+        log(f"{why}: no speaker graph here")
     if not mic and os.path.exists(p.mic_state):
         log("no speakerguardd microphone graph for this session: the distribution's microphone graph is in use")
     if not raw_ok and speaker_link_left:
@@ -2269,9 +2303,15 @@ def handover(args, p, name, mic=True):
             subprocess.run(["systemctl", "restart", "--no-block", args.unit])
     finally:
         unlink(p.handover)
+    # Whatever started before now may have found the move under way
+    done_us = time.monotonic_ns() // 1000
     ensure_pipewire_graph_requirement(p, graph_unit, name)
     if st.get("result") == "pass":
-        refresh_session(p, name, now_us, graph_unit)
+        if os.path.lexists(late_session(pw.pw_uid)):
+            log(f"{name}'s PipeWire started during the move: restarting it on the new graph")
+            session_restart(p, name, graph_unit)
+        else:
+            refresh_session(p, name, done_us, graph_unit)
     return True
 
 
@@ -2291,6 +2331,7 @@ def cmd_seat(args, p):
     override = read_kv(p.override)
     pinned = override.get("SGV2_SEAT_USER")
     if pinned:
+        unlink(p.handover)
         provisioned = read_kv(p.conf).get("SGV2_USER")
         if provisioned == pinned and seat0_user(uid_range(os.path.join(args.etc, "login.defs"))) == pinned:
             refresh_seat_session(p, pinned, getattr(args, "graph_unit", None))
@@ -2321,7 +2362,8 @@ def seat_round(args, p):
     provisioned = conf.get("SGV2_USER")
     pw = by_name(host)
     # A greeter's dynamic uid may differ from the one of an earlier greeter
-    if provisioned == host and (pw is None or conf.get("SGV2_UID") == str(pw.pw_uid) or user):
+    # (and a marker left here is a move that was killed: it is made again)
+    if provisioned == host and not os.path.exists(p.handover) and (pw is None or conf.get("SGV2_UID") == str(pw.pw_uid) or user):
         refresh_seat_session(p, host, getattr(args, "graph_unit", None))
         return False
     if not starts_at_boot(args.unit):

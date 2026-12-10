@@ -16,7 +16,12 @@
 //!   board, the blob CRC and the geometry. One file for the Mac, not one per
 //!   session user: the coils are as hot after a logout as before it.
 //! - At start the supervisor reloads that file into `provided` if it
-//!   matches all of those and is at most [`MAX_AGE_NS`] old.
+//!   matches all of those and is at most [`MAX_AGE_NS`] old. The file is
+//!   written at most once a second, so the last host's own page may hold a
+//!   newer record ([`last_page`]): the speakers move between the login
+//!   screen and a login, each with its own page. Only the host named by the
+//!   last supervisor is asked, never a page of an earlier one, which its
+//!   user could still write.
 //! - A new engine process (its own slot empty) restores `provided` with
 //!   the unit's own `restore_state`, which ages every node by the elapsed
 //!   time with the model's decay. It is never colder than the aged value,
@@ -27,6 +32,8 @@
 
 use sgv2_core::blob::Header;
 use sgv2_core::{HandOff, Health, HANDOFF_NODES, MAX_CHANNELS};
+use sgv2_lv2::page::PageHeader;
+use std::sync::atomic::Ordering;
 
 /// Older than this, the speakers have cooled: the start state applies.
 pub const MAX_AGE_NS: u64 = 600_000_000_000;
@@ -151,6 +158,20 @@ impl Persisted {
     }
 }
 
+/// The record the last host's engine left in its page, if it may be kept.
+/// `engine` is the blob's header as that engine published it.
+pub fn last_page(
+    page: &PageHeader,
+    engine: &Header,
+    params_crc: u32,
+    boot_id: [u8; 16],
+    board: [u8; 8],
+) -> Option<Persisted> {
+    let (record, stamp_boottime_ns) = page.saved.read()?;
+    trusted(&record, engine, page.params_crc.load(Ordering::Acquire), page.health.load(Ordering::Acquire))
+        .then_some(Persisted { boot_id, board, params_crc, stamp_boottime_ns, record })
+}
+
 /// The newest of the persisted records that may be restored now, or why the
 /// first one that was there may not.
 pub fn newest(
@@ -262,6 +283,40 @@ mod tests {
         let other = Persisted { boot_id: [8; 16], ..at(1) };
         assert_eq!(pick(vec![other, at(40), at(700)]), Ok(Some(at(40))));
         assert!(pick(vec![other]).unwrap_err().contains("boot"));
+    }
+
+    #[test]
+    fn the_last_hosts_page_is_newer_than_the_file() {
+        let h = blob();
+        let engine = Header { payload_crc: h.payload_crc ^ 0x55, ..h };
+        let path = std::env::temp_dir().join(format!("sgv2-thermal-{}", std::process::id()));
+        let page = sgv2_lv2::page::EnginePage::create(&path.to_string_lossy()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let hp = page.header();
+        let last = || last_page(hp, &engine, h.payload_crc, BOOT, BOARD);
+        assert_eq!(last(), None); // nothing ran on it
+        hp.params_crc.store(engine.payload_crc, Ordering::Release);
+        // the file was written, then 0.6 s later the engine's last record came
+        let t = sgv2_lv2::handoff::boottime_ns();
+        hp.saved.publish_at(&hot(&h), t);
+        let mut cooler = hot(&h);
+        cooler.node[0][0] = 10.0;
+        let file = Persisted {
+            boot_id: BOOT,
+            board: BOARD,
+            params_crc: h.payload_crc,
+            stamp_boottime_ns: t - 600_000_000,
+            record: cooler,
+        };
+        let got = newest([file].into_iter().chain(last()), &BOOT, &BOARD, &h, t + 1).unwrap().unwrap();
+        assert_eq!((got.record, got.stamp_boottime_ns), (hot(&h), t));
+        // a page that names a later time than now, another blob, or a fault
+        assert_eq!(newest([file].into_iter().chain(last()), &BOOT, &BOARD, &h, t - 1), Ok(Some(file)));
+        hp.health.store(Health::FAILSAFE, Ordering::Release);
+        assert_eq!(last(), None);
+        hp.health.store(0, Ordering::Release);
+        hp.params_crc.store(h.payload_crc, Ordering::Release);
+        assert_eq!(last(), None);
     }
 
     #[test]
