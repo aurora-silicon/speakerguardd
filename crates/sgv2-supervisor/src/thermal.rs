@@ -12,8 +12,9 @@
 //!   blob (unit kind, channels, rate), the page runs that blob, and the
 //!   engine reports no fault ([`UNTRUSTED`]). It writes the record into the
 //!   page's `provided` slot with the blob's CRC, and to
-//!   `/run/speakerguardd/<uid>/thermal` ([`Persisted`]), bound to the boot,
-//!   the board, the blob CRC and the geometry.
+//!   `/run/speakerguardd/thermal` ([`Persisted`]), bound to the boot, the
+//!   board, the blob CRC and the geometry. One file for the Mac, not one per
+//!   session user: the coils are as hot after a logout as before it.
 //! - At start the supervisor reloads that file into `provided` if it
 //!   matches all of those and is at most [`MAX_AGE_NS`] old.
 //! - A new engine process (its own slot empty) restores `provided` with
@@ -150,6 +151,30 @@ impl Persisted {
     }
 }
 
+/// The newest of the persisted records that may be restored now, or why the
+/// first one that was there may not.
+pub fn newest(
+    files: impl IntoIterator<Item = Persisted>,
+    boot_id: &[u8; 16],
+    board: &[u8; 8],
+    blob: &Header,
+    now_boottime_ns: u64,
+) -> Result<Option<Persisted>, String> {
+    let (mut best, mut why): (Option<Persisted>, Option<String>) = (None, None);
+    for p in files {
+        match p.refusal(boot_id, board, blob, now_boottime_ns) {
+            None if best.is_none_or(|b| p.stamp_boottime_ns > b.stamp_boottime_ns) => best = Some(p),
+            None => {}
+            Some(w) => why = why.or(Some(w)),
+        }
+    }
+    match (best, why) {
+        (Some(p), _) => Ok(Some(p)),
+        (None, Some(w)) => Err(w),
+        (None, None) => Ok(None),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -217,6 +242,26 @@ mod tests {
         assert!(old.refusal(&BOOT, &BOARD, &h, now).unwrap().contains("s old"));
         let future = Persisted { stamp_boottime_ns: now + 1, ..p };
         assert!(future.refusal(&BOOT, &BOARD, &h, now).is_some());
+    }
+
+    #[test]
+    fn the_newest_usable_record_is_the_one_restored() {
+        let h = blob();
+        let now = 1_000_000_000_000;
+        let at = |s: u64| Persisted {
+            boot_id: BOOT,
+            board: BOARD,
+            params_crc: h.payload_crc,
+            stamp_boottime_ns: now - s * 1_000_000_000,
+            record: hot(&h),
+        };
+        let pick = |v: Vec<Persisted>| newest(v, &BOOT, &BOARD, &h, now);
+        assert_eq!(pick(vec![]), Ok(None));
+        assert_eq!(pick(vec![at(30), at(5), at(60)]), Ok(Some(at(5))));
+        // one that is too old or from another boot never hides a usable one
+        let other = Persisted { boot_id: [8; 16], ..at(1) };
+        assert_eq!(pick(vec![other, at(40), at(700)]), Ok(Some(at(40))));
+        assert!(pick(vec![other]).unwrap_err().contains("boot"));
     }
 
     #[test]
