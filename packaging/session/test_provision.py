@@ -433,6 +433,20 @@ class Provision(Base):
         self.assertEqual(self.run_(bundle=os.path.join(self.t, "a b")), 1)
 
 
+class SeatMovesMeanwhile(Base):
+    def test_seat0_changing_during_the_wait_for_the_card(self):
+        me = pwd.getpwuid(os.getuid()).pw_name
+        who = ["nobody"]
+        self.patch(prov, "resolve_seat_user", lambda *a, **k: (who[0], "seat0"))
+
+        def card(hw, want, wait, **k):
+            who[0] = me
+            return 0, want
+        self.patch(prov, "find_card", card)
+        self.assertEqual(self.run_(), 0)
+        self.assertEqual(prov.read_kv(self.p.conf)["SGV2_USER"], me)
+
+
 class Seat(Base):
     def test_order(self):
         # Stand-in users, so the test means the same as root (a package
@@ -789,6 +803,37 @@ class Handover(Base):
             prov.write_atomic(self.p.override, f"SGV2_SEAT_USER={pin}\n" if pin else "")
             prov.wait_handover(self.p, limit)
             self.assertEqual(naps, [])
+
+    def test_moves_and_provisioning_take_turns(self):
+        import threading
+        got, held = threading.Event(), threading.Event()
+
+        def move():
+            got.set()
+            prov.handover(self.args("seat"), self.p, "gdm-greeter")
+            held.set()
+        with prov.host_lock(self.p):
+            t = threading.Thread(target=move)
+            t.start()
+            got.wait()
+            self.assertFalse(held.wait(0.2))
+            # provisioning writes its answer before it lets go
+            prov.write_atomic(self.p.conf, prov.rehost_conf(open(self.p.conf).read(), "bob", 1001))
+        t.join(5)
+        self.assertEqual(self.conf()["SGV2_USER"], "gdm-greeter")
+        self.assertEqual(self.session[0], ("stop", "bob", "bob"))
+
+    def test_activate_names_the_user_of_now(self):
+        # seat0 changed while the graph was being generated
+        prov.unlink(self.p.graph_state)
+
+        def generate(c, **k):
+            prov.write_atomic(self.p.conf, prov.rehost_conf(open(self.p.conf).read(), "bob", 1001))
+            return prov.subprocess.CompletedProcess(c, 0, "", "")
+        self.patch(prov.subprocess, "run", generate)
+        self.patch(prov, "publish_voicing_parameters", lambda p, **k: None)
+        self.assertEqual(prov.cmd_activate(self.args("activate"), self.p), 0)
+        self.assertEqual(prov.read_kv(self.p.graph_state)["user"], "bob")
 
     def graph_user(self, wait=0):
         """graph-user as this test's own user: the speaker graph's links."""

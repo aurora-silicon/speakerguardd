@@ -21,7 +21,9 @@
 //!   newer record ([`last_page`]): the speakers move between the login
 //!   screen and a login, each with its own page. Only the host named by the
 //!   last supervisor is asked, never a page of an earlier one, which its
-//!   user could still write.
+//!   user could still write. So one user's page reaches the next host's
+//!   models, under the same checks as their own: the host, whose engine it
+//!   is, could already publish any record that passes them.
 //! - A new engine process (its own slot empty) restores `provided` with
 //!   the unit's own `restore_state`, which ages every node by the elapsed
 //!   time with the model's decay. It is never colder than the aged value,
