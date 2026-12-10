@@ -4,6 +4,13 @@ Documentation=https://github.com/aurora-silicon/speakerguardd/blob/v2/docs/NEW-P
 # A regular user other than the provisioned one is active on seat0 (or
 # nobody was provisioned, as on a Mac with several users before the first
 # login): restart the supervisor, which provisions again for that user.
+# The .path fires on every rewrite of logind's seat file, and a greeter that
+# crashes and restarts rewrites it several times a second. A run only acts
+# when seat0's regular user differs from the provisioned one, so repeated
+# runs are harmless; with the default start limit a burst would fail
+# speakerguardd-seat.path with unit-start-limit-hit, and seat0 would stop
+# being followed until the next boot.
+StartLimitIntervalSec=0
 
 [Service]
 Type=oneshot
