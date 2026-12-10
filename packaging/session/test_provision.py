@@ -3657,6 +3657,8 @@ class Units(unittest.TestCase):
         self.assertIn("ExecCondition=/usr/libexec/speakerguardd/speakerguardd-gate v2", sup)
         for u in (chk, prv, self.unit("speakerguardd-seat.service")):
             self.assertIn("ExecCondition=/usr/libexec/speakerguardd/speakerguardd-gate prepare", u)
+        # bursts of seat0 rewrites (a crash-looping greeter) must not stop the .path
+        self.assertIn("StartLimitIntervalSec=0", self.unit("speakerguardd-seat.service"))
         self.assertIn("ExecStartPost=/usr/libexec/speakerguardd/speakerguardd-provision activate --graph-unit speakerguardd-graph.service", chk)
         ses = self.unit("speakerguardd-session.service")
         self.assertIn("ExecCondition=/usr/libexec/speakerguardd/speakerguardd-provision is-seat", ses)
