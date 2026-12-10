@@ -385,6 +385,11 @@ def voicing_conf(m, c, w, spatial=False):
                # false above, the mute (silencing at 0.0).
                channelmix.min-volume = 1.0
                channelmix.max-volume = 1.0
+               # The first volume in a session that saved none: a new user,
+               # and the login screen. WirePlumber starts a node with no
+               # device route at 100 %. 0.064 is the 40 % (cubic) it gives
+               # a device sink; a saved volume still wins.
+               state.default-volume = 0.064
                priority.session = 1000
                node.loop.name = "{SPEAKER_LOOP_NAME}"
                node.loop.class = "{SPEAKER_LOOP_CLASS}"

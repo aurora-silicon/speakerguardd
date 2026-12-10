@@ -1051,46 +1051,76 @@ mod linux {
     /// `thermal` module): every 100 ms (every second once the engine has
     /// published nothing new for a second: it is not running) take the
     /// engine's `saved` record if it is trusted, offer it in the page's
-    /// `provided` slot, and persist it to `<user dir>/thermal` (root's,
-    /// 0600) at most once a second. At start,
-    /// offer the persisted record if this boot, board, blob and geometry
-    /// match and it is at most ten minutes old. Normal priority, off the RT
-    /// loop.
+    /// `provided` slot, and persist it to `files[0]` (root's, 0600) at most
+    /// once a second. Before it returns (so before the unit is ready, and any
+    /// session is started on it), offer the newest record of `files` and of
+    /// the page the last supervisor ran on (`last_host` names its user: the
+    /// file may be a second behind that page) if this boot, board, blob and
+    /// geometry match and it is at most ten minutes old. The page outlives the session that ran it: a `saved` record not
+    /// newer than the one offered is an earlier session's of this user, from
+    /// before another had the speakers. Normal priority, off the RT loop.
     fn spawn_thermal(
         page_path: PathBuf,
-        file: PathBuf,
+        files: [PathBuf; 2],
+        (last_host, uid): (PathBuf, u32),
         header: sgv2_core::blob::Header,
         board: [u8; 8],
         engine_crc: u32,
     ) {
-        use sgv2_supervisor::thermal::{parse_boot_id, trusted, Persisted};
+        use sgv2_supervisor::thermal::{last_page, newest, parse_boot_id, trusted, Persisted};
+        let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok().and_then(|t| parse_boot_id(&t));
+        let now = sgv2_lv2::handoff::boottime_ns;
+        let mut last_stamp = 0u64;
+        // Live trust names the complete deployment; persistent thermal
+        // state remains tied to the protection payload across voicing updates.
+        let engine_header = sgv2_core::blob::Header { payload_crc: engine_crc, ..header };
+        let tmp = files[0].with_extension("new");
+        let replace = move |file: &Path, bytes: &[u8]| {
+            let written = std::fs::write(&tmp, bytes)
+                .and_then(|()| std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)))
+                .and_then(|()| std::fs::rename(&tmp, file));
+            if let Err(e) = written {
+                eprintln!("thermal: {e}");
+            }
+        };
+        {
+            let Ok(page) = EnginePage::open(&page_path.to_string_lossy()) else {
+                eprintln!("thermal: cannot map the engine page; no hand-off across restarts");
+                return;
+            };
+            let saved = files.iter().filter_map(|f| std::fs::read(f).ok()).filter_map(|b| Persisted::decode(&b));
+            let last = || {
+                let host: u32 = std::fs::read_to_string(&last_host).ok()?.trim().parse().ok()?;
+                let path = last_host.with_file_name(host.to_string()).join("engine");
+                let m = std::fs::symlink_metadata(&path).ok()?;
+                if !m.file_type().is_file() || m.len() != PAGE_BYTES as u64 {
+                    return None;
+                }
+                let page = EnginePage::open(&path.to_string_lossy()).ok()?;
+                last_page(page.header(), &engine_header, header.payload_crc, boot_id?, board)
+            };
+            match boot_id.map(|id| newest(saved.chain(last()), &id, &board, &header, now())) {
+                None => eprintln!("thermal: no boot id; the state is not persisted"),
+                Some(Err(why)) => eprintln!("thermal: not restoring the saved state: {why}"),
+                Some(Ok(None)) => {}
+                Some(Ok(Some(p))) => {
+                    page.provide(&p.record, p.stamp_boottime_ns, engine_crc);
+                    last_stamp = p.stamp_boottime_ns;
+                    replace(&files[0], &p.encode());
+                    eprintln!(
+                        "thermal: offering the state saved {} s ago",
+                        now().saturating_sub(p.stamp_boottime_ns) / 1_000_000_000
+                    );
+                }
+            }
+        }
+        replace(&last_host, format!("{uid}\n").as_bytes());
+        let [file, _] = files;
         let _ = std::thread::Builder::new().name("sgv2-thermal".into()).spawn(move || {
             let Ok(page) = EnginePage::open(&page_path.to_string_lossy()) else {
                 eprintln!("thermal: cannot map the engine page; no hand-off across restarts");
                 return;
             };
-            let boot_id =
-                std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok().and_then(|t| parse_boot_id(&t));
-            let now = sgv2_lv2::handoff::boottime_ns;
-            // Live trust names the complete deployment; persistent thermal
-            // state remains tied to the protection payload across voicing updates.
-            let engine_header = sgv2_core::blob::Header { payload_crc: engine_crc, ..header };
-            match (boot_id, std::fs::read(&file).ok().and_then(|b| Persisted::decode(&b))) {
-                (Some(id), Some(p)) => match p.refusal(&id, &board, &header, now()) {
-                    None => {
-                        page.provide(&p.record, p.stamp_boottime_ns, engine_crc);
-                        eprintln!(
-                            "thermal: offering the state saved {} s ago",
-                            now().saturating_sub(p.stamp_boottime_ns) / 1_000_000_000
-                        );
-                    }
-                    Some(why) => eprintln!("thermal: not restoring the saved state: {why}"),
-                },
-                (None, _) => eprintln!("thermal: no boot id; the state is not persisted"),
-                _ => {}
-            }
-            let tmp = file.with_extension("new");
-            let mut last_stamp = 0u64;
             let mut last_write = 0u64;
             let (mut seen, mut seen_at) = (0u64, now());
             loop {
@@ -1105,7 +1135,7 @@ mod linux {
                         h.params_crc.load(Ordering::Acquire),
                         h.health.load(Ordering::Acquire),
                     );
-                    if ok && stamp != last_stamp {
+                    if ok && stamp > last_stamp && stamp <= now() {
                         last_stamp = stamp;
                         page.provide(&rec, stamp, engine_crc);
                         if let Some(id) = boot_id {
@@ -1118,14 +1148,7 @@ mod linux {
                                     stamp_boottime_ns: stamp,
                                     record: rec,
                                 };
-                                let written = std::fs::write(&tmp, p.encode())
-                                    .and_then(|()| {
-                                        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
-                                    })
-                                    .and_then(|()| std::fs::rename(&tmp, &file));
-                                if let Err(e) = written {
-                                    eprintln!("thermal: {e}");
-                                }
+                                replace(&file, &p.encode());
                             }
                         }
                     }
@@ -1275,7 +1298,10 @@ mod linux {
             }
         };
         let board_field = sgv2_core::blob::machine_field(&board).unwrap_or([0; 8]);
-        spawn_thermal(page_path.clone(), user_dir.join("thermal"), header, board_field, engine_crc);
+        // The second: where supervisors up to 1.0.0-alpha.2 kept it, for an
+        // upgrade in the middle of a boot.
+        let thermal = [run_dir.join("thermal"), user_dir.join("thermal")];
+        spawn_thermal(page_path.clone(), thermal, (run_dir.join("host"), uid), header, board_field, engine_crc);
         let helper = user_dir.join("helper");
         if let Err(e) = helper_dir(&helper, uid) {
             eprintln!("helper directory: {e}");

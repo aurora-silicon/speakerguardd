@@ -106,9 +106,14 @@ self-check and the supervisor, which both require it.
    `/etc/speakerguardd/provision.conf`; the user of seat0's active session;
    the last such user; the display manager's automatic login; the only
    regular user. With several users and none of those, there is no seat
-   user until the first login on seat0: `speakerguardd-seat.path` follows
-   seat0 and restarts the supervisor, which provisions again, whenever a
-   different regular user becomes active there.
+   user until the first login on seat0. `speakerguardd-seat.path` follows
+   seat0 and moves the speakers to whoever becomes active there: a login, or
+   the display manager's greeter at the login screen (logind session class
+   `greeter`), so speakers work before the login too, and come back to the
+   greeter at the logout. The move provisions nothing again: the old host's
+   audio session closes the speakers, `speakerguardd.conf` names the new
+   host, and the supervisor alone restarts. A greeter never provisions: on a
+   boot where provisioning has not passed it gets no graph.
 4. **Configure.** It writes `/etc/speakerguardd/speakerguardd.conf` (the
    machine, the seat user's name and uid, the supervisor's arguments with
    the speaker card and its PCM, and the self-check's). The file is

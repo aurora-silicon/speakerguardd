@@ -1029,6 +1029,17 @@ class Generated(unittest.TestCase):
                 self.assertIn("channelmix.max-volume = 1.0", voicing, m)
 
 
+    def test_voicing_sink_starts_quiet_where_no_volume_was_saved(self):
+        # WirePlumber starts a sink with no device route and no saved volume
+        # at 1.0 (100 %): full volume at the first login screen.
+        for m in gen.machines():
+            c, w = voiced(m)
+            conf = gen.pipewire_conf(m, c, w, voicing_pre=True)
+            sinks = conf.split(f'node.name = "sgv2.voicing.{m}"')[1:]
+            self.assertTrue(sinks, m)
+            for sink in sinks:
+                self.assertIn("state.default-volume = 0.064", sink.split("}", 1)[0], m)
+
     # speakerguardd#355: one speaker sink. A Mac with spatial audio lists
     # "<Mac> Speakers" once, with the spatial renderer in front of the
     # voicing; the protect stage, the amps, the sense and the hold are
