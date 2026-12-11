@@ -2,20 +2,84 @@ name: v2
 
 on:
   push:
-    branches: [v2, "v2-*/**", v2-switch-main]
+    branches: [main, v2, "v2-*/**", v2-switch-main]
   pull_request:
-    branches: [v2]
+    branches: [main, v2]
+  pull_request_target:
+    branches: [main, v2]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+# A newer push to a pull request cancels the run for its older head. The group is per event, so
+# the pull_request run whose jobs skip (same-repository pull requests run on pull_request_target)
+# never cancels the run that does the work. A newer push to main supersedes the older main run;
+# other pushes and manual runs get a group of their own.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number && format('pr{0}-{1}', github.event.pull_request.number, github.event_name) || (github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main-push') || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   clean:
     name: Clean-publish check
-    runs-on: ubuntu-24.04
+    outputs:
+      rust: ${{ steps.areas.outputs.rust }}
+      python: ${{ steps.areas.outputs.python }}
+      session: ${{ steps.areas.outputs.session }}
+      upgrade: ${{ steps.areas.outputs.upgrade }}
+      diffrig: ${{ steps.areas.outputs.diffrig }}
+    if: ${{ (github.event_name == 'pull_request_target' && vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]')) || (github.event_name == 'pull_request' && !(vars.AURORA_SELF_HOSTED == 'on' && github.event.pull_request.head.repo.full_name == github.repository && !endsWith(github.actor, '[bot]'))) || (github.event_name != 'pull_request' && github.event_name != 'pull_request_target') }}
+    runs-on: ${{ (vars.AURORA_SELF_HOSTED == 'on' && (github.event_name == 'pull_request_target' || (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')))) && fromJSON('["self-hosted","aurora-buildbox","x64"]') || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'pull_request_target' && format('refs/pull/{0}/merge', github.event.pull_request.number) || '' }}
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify the PR merge ref matches this event
+        if: github.event_name == 'pull_request_target'
+        env:
+          WANT: ${{ github.event.pull_request.head.sha }}
+        run: |
+          got=$(git cat-file -p HEAD | sed -n 's/^parent //p' | sed -n 2p)
+          [ "$got" = "$WANT" ] || { echo "::error::refs/pull merge ref is for head $got, this event is for $WANT (the PR moved or this is a stale re-run; the newest run covers the current head)"; exit 1; }
       - run: tools/check-clean.sh
+      # Which of the jobs below a pull request's files can affect. Anything not listed runs all of
+      # them; pushes and manual runs always run all of them. Cross-tree reads that decide the
+      # rows: crates read packaging/session/parity.json and fixtures/; the session tests read
+      # crates/; tools/diffrig reads packaging/upgrade and parity.json.
+      - name: Areas this change touches
+        id: areas
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          # Each output is 1 or 0; the jobs and steps below compare with '1'.
+          rust=0 python=0 session=0 upgrade=0 diffrig=0
+          all() { rust=1 session=1 upgrade=1 diffrig=1; }
+          if [ "$EVENT" != pull_request ] && [ "$EVENT" != pull_request_target ]; then
+            all
+          elif ! files=$(git diff --name-only HEAD^1 HEAD); then
+            all
+          else
+            printf '%s\n' "$files"
+            while IFS= read -r f; do
+              case "$f" in
+                '') ;;
+                docs/*|*.md|LICENSE|.gitignore|.hwfact-allow) ;;
+                crates/*|Cargo.toml|Cargo.lock|rustfmt.toml|.cargo/*) rust=1 session=1 ;;
+                packaging/session/parity.json|packaging/session/fixtures/*) rust=1 session=1 diffrig=1 ;;
+                packaging/upgrade/*) upgrade=1 diffrig=1 ;;
+                packaging/*) session=1 ;;
+                tools/diffrig/*) diffrig=1 ;;
+                tools/*) ;;
+                *) all ;;
+              esac
+            done <<< "$files"
+          fi
+          [ $((session + upgrade + diffrig)) -gt 0 ] && python=1
+          printf 'rust=%s\npython=%s\nsession=%s\nupgrade=%s\ndiffrig=%s\n' \
+            "$rust" "$python" "$session" "$upgrade" "$diffrig" | tee -a "$GITHUB_OUTPUT"
 
   rust:
     name: Rust (${{ matrix.runner }})
@@ -23,46 +87,91 @@ jobs:
       fail-fast: false
       matrix:
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
-    runs-on: ${{ matrix.runner }}
+    needs: clean
+    if: needs.clean.outputs.rust == '1'
+    runs-on: ${{ (vars.AURORA_SELF_HOSTED == 'on' && (github.event_name == 'pull_request_target' || (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'))) && (matrix.runner == 'ubuntu-24.04' || matrix.runner == 'ubuntu-latest')) && fromJSON('["self-hosted","aurora-buildbox","x64"]') || matrix.runner }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'pull_request_target' && format('refs/pull/{0}/merge', github.event.pull_request.number) || '' }}
+          persist-credentials: false
+      - name: Verify the PR merge ref matches this event
+        if: github.event_name == 'pull_request_target'
+        env:
+          WANT: ${{ github.event.pull_request.head.sha }}
+        run: |
+          got=$(git cat-file -p HEAD | sed -n 's/^parent //p' | sed -n 2p)
+          [ "$got" = "$WANT" ] || { echo "::error::refs/pull merge ref is for head $got, this event is for $WANT (the PR moved or this is a stale re-run; the newest run covers the current head)"; exit 1; }
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - run: cargo fmt --all --check
+      # On a pull request the Arm leg skips the format check (the x64 leg has it) and the debug
+      # test build: it keeps clippy (sgv2-core has aarch64-only NEON paths) and the release
+      # tests. Pushes run everything on both legs.
+      - name: Arm leg of a pull request skips fmt and the debug tests
+        id: legs
+        env:
+          ARM_PR: ${{ matrix.runner == 'ubuntu-24.04-arm' && startsWith(github.event_name, 'pull_request') }}
+        run: echo "full=$([ "$ARM_PR" = true ] && echo false || echo true)" | tee -a "$GITHUB_OUTPUT"
+      - if: steps.legs.outputs.full == 'true'
+        run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
+      - if: steps.legs.outputs.full == 'true'
+        run: cargo test --workspace
       - run: cargo test --workspace --release
+      # Thermal latch at the shipped SafeTlim TimeMin values (5 and 10 min of
+      # audio, about 10 s in release). Ignored in the default run for length.
+      - run: cargo test --release -p sgv2-core --test adversarial -- --ignored shipped
       - run: cargo build --workspace --release
 
-  diffrig:
-    name: Rig tools
-    runs-on: ubuntu-24.04
+  python:
+    # The three Python suites (rig tools, session side, aurora-speaker-upgrade) were three jobs of
+    # a minute or so each. One job runs the ones this change touches.
+    name: Python (rig tools, session side, aurora-speaker-upgrade)
+    needs: clean
+    if: needs.clean.outputs.python == '1'
+    runs-on: ${{ (vars.AURORA_SELF_HOSTED == 'on' && (github.event_name == 'pull_request_target' || (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')))) && fromJSON('["self-hosted","aurora-buildbox","x64"]') || 'ubuntu-24.04' }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
-      - run: python3 -m pip install numpy==2.2.6
-      - run: python3 -m py_compile tools/diffrig/compare.py
-      - run: python3 -I tools/diffrig/compare.py --self-test
-      - run: python3 -I tools/diffrig/run.py --self-test
-      - run: python3 -I tools/diffrig/macos/capture.py --self-test
-      - name: Replay synthetic native logs
-        run: python3 -I tools/diffrig/macos/test_lsm2logs.py --out "$RUNNER_TEMP/lsm2-log-replay"
+          ref: ${{ github.event_name == 'pull_request_target' && format('refs/pull/{0}/merge', github.event.pull_request.number) || '' }}
+          persist-credentials: false
+      - name: Verify the PR merge ref matches this event
+        if: github.event_name == 'pull_request_target'
+        env:
+          WANT: ${{ github.event.pull_request.head.sha }}
+        run: |
+          got=$(git cat-file -p HEAD | sed -n 's/^parent //p' | sed -n 2p)
+          [ "$got" = "$WANT" ] || { echo "::error::refs/pull merge ref is for head $got, this event is for $WANT (the PR moved or this is a stale re-run; the newest run covers the current head)"; exit 1; }
+      - name: Install the Python packages the rig tools and the upgrade suite import
+        if: needs.clean.outputs.diffrig == '1' || needs.clean.outputs.upgrade == '1'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q python3-numpy python3-cryptography liblzfse1
+      - name: Rig tools
+        if: needs.clean.outputs.diffrig == '1'
+        run: |
+          python3 -m py_compile tools/diffrig/compare.py
+          python3 -I tools/diffrig/compare.py --self-test
+          python3 -I tools/diffrig/run.py --self-test
+          python3 -I tools/diffrig/macos/capture.py --self-test
+          python3 -I tools/diffrig/aidgate/test_attest.py
+          python3 -I tools/diffrig/voicing/rig.py --self-test
+          python3 -I tools/diffrig/macos/test_lsm2logs.py --out "$RUNNER_TEMP/lsm2-log-replay"
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: always() && needs.clean.outputs.diffrig == '1'
         with:
           name: lsm2-log-replay
           path: ${{ runner.temp }}/lsm2-log-replay
           if-no-files-found: error
-
-  session:
-    name: Session side (wiring derivation, self-check verdicts, helper)
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - run: python3 -I packaging/session/gen.py --check
-      - run: python3 -I packaging/session/test_wiring.py
-      - run: python3 -I packaging/session/test_session.py
-      - run: python3 -I packaging/session/test_provision.py
+      - name: Session side (wiring derivation, self-check verdicts, helper)
+        if: needs.clean.outputs.session == '1'
+        run: |
+          python3 -I packaging/session/gen.py --check
+          python3 -I packaging/session/test_wiring.py
+          python3 -I packaging/session/test_session.py
+          python3 -I packaging/session/test_provision.py
+          python3 -I packaging/session/test_verify.py
+      - name: aurora-speaker-upgrade (AEA range port vs the Go reference vectors)
+        if: needs.clean.outputs.upgrade == '1'
+        run: python3 -I -m unittest discover -s packaging/upgrade/tests -v

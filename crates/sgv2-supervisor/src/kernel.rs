@@ -28,7 +28,14 @@
 //!   a dB TLV: the supervisor reads the operating point back (KERNEL.md 2.3).
 //! - "Speaker Playback Mux" names the front-end ("Primary" or "Secondary")
 //!   that drives the speakers: the supervisor watches that PCM only, so it
-//!   checks the mux every tick.
+//!   checks the mux every tick. Under a grant the kernel refuses every write
+//!   of it (`EBUSY`); before one, any file may write it. So a first grant
+//!   holds the mux's `SNDRV_CTL_IOCTL_ELEM_LOCK` on the owning file from its
+//!   last read of the route to the grant: no other file can re-route in
+//!   between, and the route granted is the route read. A kernel that saw
+//!   another file write the mux since its last grant decision refuses the
+//!   next grant with `EBUSY` too, as during a sleep: nothing is granted, and
+//!   the route is read again on the clean ticks before the next grant.
 //! - "Speaker Protection Crossover" (boolean): the owner declares, before a
 //!   grant, that the engine runs the Mac's own crossover and high-pass ahead
 //!   of the amps (the plugin's pre-stage, compiled from the tuning). The
@@ -74,7 +81,9 @@ pub enum KernelError {
     NotOwner,
     /// The lease ran out before this renewal, which granted nothing.
     Lapsed,
-    /// A system sleep is in progress (`EBUSY` on the write).
+    /// `EBUSY` on the write: a system sleep is in progress, or the kernel
+    /// saw another file write the speaker mux since its last grant decision.
+    /// Either way nothing was granted, and the checks run again.
     Sleeping,
     /// `EIO` on a grant or release: an amp write failed (the operating gain
     /// on a grant, the floor on a release; an I2C error either way). Fatal.
@@ -91,13 +100,24 @@ impl KernelError {
 
 /// One amp's level control, read back: its raw value and, from the
 /// control's dB TLV, the level in hundredths of a dB (`None`: no dB scale,
-/// or muted).
+/// or muted), the level at the control's maximum and the size of one
+/// control step.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AmpLevel {
     /// The amp's control prefix, for example "Left Woofer 1".
     pub amp: String,
     pub value: i64,
     pub centi_db: Option<i32>,
+    /// One control step in hundredths of a dB, from the same TLV (`None`:
+    /// no fixed-step dB scale). The operating-point match is held to half
+    /// of it, so the tolerance is the card's own, not an assumed step.
+    pub step_centi_db: Option<i32>,
+    /// The level at the control's current maximum, hundredths of a dB on
+    /// the same TLV (`None`: no dB scale there). Under a grant this is the
+    /// highest volume the kernel lets the amp reach: macaudio limits every
+    /// amp volume to 0 dB, or, on a machine whose speaker only a lease may
+    /// lift (spk_fixed_ceiling, the J873g), to that machine's ceiling.
+    pub max_centi_db: Option<i32>,
 }
 
 /// One amp's fault report.
@@ -144,6 +164,12 @@ pub trait Kernel {
     /// The front-end "Speaker Playback Mux" selects ("Primary", "Secondary"),
     /// or `None` if the card has no such mux.
     fn speaker_route(&mut self) -> Result<Option<String>, KernelError>;
+    /// Lock "Speaker Playback Mux" on this file, so that no other file can
+    /// write it until [`Kernel::free_route`]. `Ok(false)` if another file
+    /// holds its lock. A card without the mux has nothing to hold.
+    fn hold_route(&mut self) -> Result<bool, KernelError>;
+    /// Unlock the mux [`Kernel::hold_route`] locked.
+    fn free_route(&mut self) -> Result<(), KernelError>;
 }
 
 /// A level's raw value and centi-dB, for the double.
@@ -163,7 +189,28 @@ pub struct Recorder {
     pub volume: Option<(String, Level, Level)>,
     /// Analog gain per amp, as (value, centi-dB).
     pub gain: Option<(i64, i32)>,
+    /// The dB step every level control's TLV states, centi-dB.
+    pub step_centi_db: Option<i32>,
+    /// The dB at the volume control's maximum while held, when it is not
+    /// the held level's own (`None`, the default: the kernel holds a grant
+    /// at its limit, so the held level is the maximum). While released the
+    /// maximum is the released level, the kernel's floor.
+    pub ceiling: Option<Option<i32>>,
     pub route: Option<String>,
+    /// The route at each renewal, in order.
+    pub renewed_routes: Vec<Option<String>>,
+    /// The mux is locked on this file.
+    pub route_held: bool,
+    pub route_holds: u32,
+    /// Another file holds the mux's lock.
+    pub route_locked_elsewhere: bool,
+    /// Another file writes this route right after the n-th route read from
+    /// now (1: the next one), unless the mux is held on this file then.
+    pub reroute: Option<(u32, String)>,
+    /// Re-routes refused because the mux was held.
+    pub reroutes_refused: u32,
+    /// The error the next renewal fails with.
+    pub refuse_next: Option<KernelError>,
 }
 
 impl Recorder {
@@ -179,6 +226,8 @@ impl Recorder {
             amps,
             volume: Some(("Speaker Volume".into(), (201, Some(0)), (0, None))),
             gain: Some((15, 1850)),
+            // the tas2764 and macaudio TLVs: 0.5 dB a step
+            step_centi_db: Some(50),
             route: Some("Secondary".into()),
             ..Default::default()
         }
@@ -187,8 +236,12 @@ impl Recorder {
 
 impl Kernel for Recorder {
     fn renew(&mut self) -> Result<(), KernelError> {
+        if let Some(e) = self.refuse_next.take() {
+            return Err(e);
+        }
         self.held = true;
         self.renewals += 1;
+        self.renewed_routes.push(self.route.clone());
         Ok(())
     }
     fn release(&mut self) -> Result<(), KernelError> {
@@ -204,19 +257,55 @@ impl Kernel for Recorder {
     }
     fn levels(&mut self, suffix: &str) -> Result<Vec<AmpLevel>, KernelError> {
         let level = if suffix == GAIN_CONTROL_SUFFIX {
-            self.gain.map(|(v, d)| (v, Some(d)))
+            self.gain.map(|(v, d)| (v, Some(d), Some(d)))
         } else {
             match &self.volume {
-                Some((s, on, off)) if s == suffix => Some(if self.held { *on } else { *off }),
+                Some((s, on, _)) if s == suffix && self.held => Some((on.0, on.1, self.ceiling.unwrap_or(on.1))),
+                Some((s, _, off)) if s == suffix => Some((off.0, off.1, off.1)),
                 _ => None,
             }
         };
         Ok(level
-            .map(|(value, centi_db)| self.amps.iter().map(|a| AmpLevel { amp: a.clone(), value, centi_db }).collect())
+            .map(|(value, centi_db, max_centi_db)| {
+                self.amps
+                    .iter()
+                    .map(|a| AmpLevel {
+                        amp: a.clone(),
+                        value,
+                        centi_db,
+                        step_centi_db: self.step_centi_db,
+                        max_centi_db,
+                    })
+                    .collect()
+            })
             .unwrap_or_default())
     }
     fn speaker_route(&mut self) -> Result<Option<String>, KernelError> {
-        Ok(self.route.clone())
+        let route = self.route.clone();
+        if let Some((n, to)) = self.reroute.take() {
+            if n > 1 {
+                self.reroute = Some((n - 1, to));
+            } else if self.route_held {
+                self.reroutes_refused += 1;
+            } else {
+                self.route = Some(to);
+            }
+        }
+        Ok(route)
+    }
+    fn hold_route(&mut self) -> Result<bool, KernelError> {
+        assert!(!self.route_held, "the mux is locked twice");
+        if self.route_locked_elsewhere {
+            return Ok(false);
+        }
+        self.route_held = true;
+        self.route_holds += 1;
+        Ok(true)
+    }
+    fn free_route(&mut self) -> Result<(), KernelError> {
+        assert!(self.route_held, "the mux is unlocked without its lock");
+        self.route_held = false;
+        Ok(())
     }
 }
 
@@ -238,10 +327,57 @@ pub fn db_scale_centi(tlv: &[u32], value: i64, min_value: i64) -> Option<i32> {
     i32::try_from(steps).ok()?.checked_mul(step)?.checked_add(min)
 }
 
+/// One control step, hundredths of a dB, of a `SNDRV_CTL_TLVT_DB_SCALE` TLV.
+/// `None` for any other TLV (no fixed step) or a 0 dB step.
+pub fn db_scale_step(tlv: &[u32]) -> Option<i32> {
+    const DB_SCALE: u32 = 1;
+    if tlv.len() < 4 || tlv[0] != DB_SCALE || tlv[1] < 8 {
+        return None;
+    }
+    Some((tlv[3] & 0xffff) as i32).filter(|s| *s > 0)
+}
+
 #[cfg(target_os = "linux")]
 pub use alsa::Macaudio;
 
 /// The ALSA control-device implementation: raw ioctls, no alsa-lib.
+#[cfg(target_os = "linux")]
+trait SenseControls {
+    fn amp_names(&mut self, volume_suffix: &str) -> Result<Vec<String>, KernelError>;
+    fn sense_enabled(&mut self, name: &str) -> Result<bool, KernelError>;
+    fn enable_sense_switch(&mut self, name: &str) -> Result<(), KernelError>;
+}
+
+#[cfg(target_os = "linux")]
+fn initialize_sense(card: &mut impl SenseControls, machine: &crate::machine::Machine) -> Result<usize, KernelError> {
+    if !machine.amp.has_sense() {
+        return Ok(0);
+    }
+    let amps = card.amp_names(machine.amp.volume_suffix())?;
+    let unique: std::collections::BTreeSet<_> = amps.iter().collect();
+    if amps.len() != machine.amps || unique.len() != machine.amps {
+        return Err(KernelError::Control(format!("sense: expected {} distinct amps, found {:?}", machine.amps, amps)));
+    }
+    // Validate the complete set before changing any switch.
+    let mut switches = Vec::new();
+    for amp in amps {
+        for suffix in ["ISENSE Switch", "VSENSE Switch"] {
+            let name = if amp.is_empty() { suffix.to_owned() } else { format!("{amp} {suffix}") };
+            let enabled = card.sense_enabled(&name)?;
+            switches.push((name, enabled));
+        }
+    }
+    for (name, enabled) in &switches {
+        if !enabled {
+            card.enable_sense_switch(name)?;
+            if !card.sense_enabled(name)? {
+                return Err(KernelError::Control(format!("{name} stayed disabled after its write")));
+            }
+        }
+    }
+    Ok(switches.len())
+}
+
 #[cfg(target_os = "linux")]
 mod alsa {
     use super::*;
@@ -260,6 +396,7 @@ mod alsa {
     const EBUSY: i32 = 16;
     const ENODEV: i32 = 19;
     const ETIMEDOUT: i32 = 110;
+    const ELEM_TYPE_BOOLEAN: i32 = 1;
     const ELEM_TYPE_INTEGER: i32 = 2;
     const ELEM_TYPE_ENUMERATED: i32 = 3;
 
@@ -326,6 +463,7 @@ mod alsa {
     pub(super) const ELEM_READ: u64 = ioc(RW, 0x12, core::mem::size_of::<ElemValue>());
     pub(super) const ELEM_WRITE: u64 = ioc(RW, 0x13, core::mem::size_of::<ElemValue>());
     pub(super) const ELEM_LOCK: u64 = ioc(W, 0x14, core::mem::size_of::<ElemId>());
+    pub(super) const ELEM_UNLOCK: u64 = ioc(W, 0x15, core::mem::size_of::<ElemId>());
     #[cfg(test)]
     pub(super) const SUBSCRIBE_EVENTS: u64 = ioc(RW, 0x16, core::mem::size_of::<i32>());
 
@@ -395,6 +533,13 @@ mod alsa {
                 });
             }
             Ok(k)
+        }
+
+        /// Enable the proved V/I paths before the first grant, through the
+        /// same control file that owns protection. Other files cannot write
+        /// these switches while this file owns the card.
+        pub fn enable_sense(&mut self, machine: &crate::machine::Machine) -> Result<usize, KernelError> {
+            initialize_sense(self, machine)
         }
 
         /// Declare whether the engine runs the Mac's own crossover ahead of
@@ -523,6 +668,35 @@ mod alsa {
         }
     }
 
+    impl SenseControls for Macaudio {
+        fn amp_names(&mut self, volume_suffix: &str) -> Result<Vec<String>, KernelError> {
+            Ok(self.levels(volume_suffix)?.into_iter().map(|level| level.amp).collect())
+        }
+
+        fn sense_enabled(&mut self, name: &str) -> Result<bool, KernelError> {
+            let id = elem_id(name);
+            let info = self.info(id, 0)?;
+            if info.kind != ELEM_TYPE_BOOLEAN || info.count != 1 {
+                return Err(KernelError::Control(format!("{name} is not one boolean switch")));
+            }
+            match self.read(id)?.value[0] {
+                0 => Ok(false),
+                1 => Ok(true),
+                value => Err(KernelError::Control(format!("{name} returned invalid boolean {value}"))),
+            }
+        }
+
+        fn enable_sense_switch(&mut self, name: &str) -> Result<(), KernelError> {
+            let mut v = Self::value(elem_id(name));
+            v.value[0] = 1;
+            // SAFETY: the owning fd and a live, correctly sized ElemValue.
+            if unsafe { ioctl(self.fd(), ELEM_WRITE, &mut *v as *mut ElemValue) } < 0 {
+                return Err(KernelError::Control(format!("enable {name}: errno {}", errno())));
+            }
+            Ok(())
+        }
+    }
+
     impl Kernel for Macaudio {
         fn renew(&mut self) -> Result<(), KernelError> {
             self.write(LEASE_MS)
@@ -560,14 +734,47 @@ mod alsa {
                 if info.kind != ELEM_TYPE_INTEGER {
                     continue;
                 }
-                let min = info.value[0] as i64;
+                let (min, max) = (info.value[0] as i64, info.value[1] as i64);
                 let value = self.read(id)?.value[0];
-                let centi_db = self.tlv(id.numid).and_then(|t| db_scale_centi(&t, value, min));
-                out.push(AmpLevel { amp: amp.trim_end().to_owned(), value, centi_db });
+                let tlv = self.tlv(id.numid);
+                let centi_db = tlv.as_deref().and_then(|t| db_scale_centi(t, value, min));
+                let step_centi_db = tlv.as_deref().and_then(db_scale_step);
+                // the maximum as the driver limits it now (snd_soc_limit_volume)
+                let max_centi_db = tlv.as_deref().and_then(|t| db_scale_centi(t, max, min));
+                out.push(AmpLevel { amp: amp.trim_end().to_owned(), value, centi_db, step_centi_db, max_centi_db });
             }
             Ok(out)
         }
         fn speaker_route(&mut self) -> Result<Option<String>, KernelError> {
+            let Some((id, names)) = self.mux()? else { return Ok(None) };
+            // enumerated.item[0]: the low word of the first value
+            let item = self.read(id)?.value[0] as u32;
+            Ok(names.get(item as usize).cloned())
+        }
+        fn hold_route(&mut self) -> Result<bool, KernelError> {
+            let Some((id, _)) = self.mux()? else { return Ok(true) };
+            // SAFETY: the owning fd and a pointer to a live, correctly sized ElemId.
+            if unsafe { ioctl(self.fd(), ELEM_LOCK, &id as *const ElemId) } < 0 {
+                return match errno() {
+                    EBUSY => Ok(false),
+                    e => Err(KernelError::Control(format!("lock {SPEAKER_MUX}: errno {e}"))),
+                };
+            }
+            Ok(true)
+        }
+        fn free_route(&mut self) -> Result<(), KernelError> {
+            let Some((id, _)) = self.mux()? else { return Ok(()) };
+            // SAFETY: the owning fd and a pointer to a live, correctly sized ElemId.
+            if unsafe { ioctl(self.fd(), ELEM_UNLOCK, &id as *const ElemId) } < 0 {
+                return Err(KernelError::Control(format!("unlock {SPEAKER_MUX}: errno {}", errno())));
+            }
+            Ok(())
+        }
+    }
+
+    impl Macaudio {
+        /// The mux's id and item names, looked up once.
+        fn mux(&mut self) -> Result<Option<(ElemId, Vec<String>)>, KernelError> {
             if self.mux.is_none() {
                 let mut found = None;
                 for id in self.ids()? {
@@ -592,10 +799,7 @@ mod alsa {
                 }
                 self.mux = Some(found);
             }
-            let Some(Some((id, names))) = self.mux.clone() else { return Ok(None) };
-            // enumerated.item[0]: the low word of the first value
-            let item = self.read(id)?.value[0] as u32;
-            Ok(names.get(item as usize).cloned())
+            Ok(self.mux.clone().flatten())
         }
     }
 }
@@ -654,6 +858,7 @@ mod tests {
         assert_eq!(ELEM_READ, 0xc4c8_5512);
         assert_eq!(ELEM_WRITE, 0xc4c8_5513);
         assert_eq!(ELEM_LOCK, 0x4040_5514);
+        assert_eq!(ELEM_UNLOCK, 0x4040_5515);
         assert_eq!(SUBSCRIBE_EVENTS, 0xc004_5516);
     }
 
@@ -678,6 +883,15 @@ mod tests {
         assert_eq!(db_scale_centi(&dvc, 0, 0), None);
         assert_eq!(db_scale_centi(&[3, 8, 0, 0], 1, 0), None);
         assert_eq!(db_scale_centi(&gain, -1, 0), None);
+        // the step of both, and of the J700's "Speaker Playback Volume"
+        // (-63.5 dB + 0.5 dB a step, mute), as each Mac's kernel reports them
+        assert_eq!(db_scale_step(&gain), Some(50));
+        assert_eq!(db_scale_step(&dvc), Some(50));
+        assert_eq!(db_scale_step(&[1, 8, 0xffff_e732, 0x0001_0032]), Some(50));
+        // no fixed step: another TLV type, a 0 dB step, a short TLV
+        assert_eq!(db_scale_step(&[3, 8, 0, 0]), None);
+        assert_eq!(db_scale_step(&[1, 8, 1100, 0x1_0000]), None);
+        assert_eq!(db_scale_step(&[1, 4, 1100]), None);
     }
 
     #[cfg(target_os = "linux")]
@@ -703,5 +917,118 @@ mod tests {
         assert_eq!(k.levels(GAIN_CONTROL_SUFFIX).unwrap()[5].centi_db, Some(1850));
         assert_eq!(k.speaker_route().unwrap().as_deref(), Some("Secondary"));
         assert_eq!(k.faults().unwrap().len(), 6);
+    }
+
+    #[cfg(target_os = "linux")]
+    mod sense {
+        use super::*;
+        use crate::machine::{Amp, Machine};
+        use std::collections::BTreeMap;
+
+        #[derive(Default)]
+        struct Controls {
+            amps: Vec<String>,
+            switches: BTreeMap<String, bool>,
+            writes: Vec<String>,
+            reads: usize,
+            write_error: bool,
+            ineffective_write: bool,
+            readback_error: bool,
+        }
+
+        impl Controls {
+            fn off() -> Self {
+                let amps = vec!["Left".to_owned(), "Right".to_owned()];
+                let switches =
+                    ["Left ISENSE Switch", "Left VSENSE Switch", "Right ISENSE Switch", "Right VSENSE Switch"]
+                        .into_iter()
+                        .map(|s| (s.to_owned(), false))
+                        .collect();
+                Self { amps, switches, ..Self::default() }
+            }
+        }
+
+        impl SenseControls for Controls {
+            fn amp_names(&mut self, _: &str) -> Result<Vec<String>, KernelError> {
+                self.reads += 1;
+                Ok(self.amps.clone())
+            }
+            fn sense_enabled(&mut self, name: &str) -> Result<bool, KernelError> {
+                self.reads += 1;
+                if self.readback_error && self.writes.iter().any(|s| s == name) {
+                    return Err(KernelError::Control(format!("readback {name}")));
+                }
+                self.switches.get(name).copied().ok_or_else(|| KernelError::Control(format!("missing {name}")))
+            }
+            fn enable_sense_switch(&mut self, name: &str) -> Result<(), KernelError> {
+                self.writes.push(name.to_owned());
+                if self.write_error {
+                    return Err(KernelError::Control(format!("write {name}")));
+                }
+                if !self.ineffective_write {
+                    *self.switches.get_mut(name).unwrap() = true;
+                }
+                Ok(())
+            }
+        }
+
+        fn machine(amp: Amp) -> Machine {
+            Machine { board: "test", card_id: "Test", amps: 2, amp }
+        }
+
+        #[test]
+        fn enables_both_sense_switches_on_every_amp_and_reads_them_back() {
+            let mut c = Controls::off();
+            assert_eq!(initialize_sense(&mut c, &machine(Amp::Sn012776)), Ok(4));
+            assert!(c.switches.values().all(|on| *on));
+            assert_eq!(c.writes.len(), 4);
+            assert_eq!(c.reads, 9);
+        }
+
+        #[test]
+        fn already_enabled_switches_are_not_written() {
+            let mut c = Controls::off();
+            c.switches.insert("Left ISENSE Switch".into(), true);
+            initialize_sense(&mut c, &machine(Amp::Tas2770)).unwrap();
+            assert!(c.switches.values().all(|on| *on));
+            assert_eq!(c.writes.len(), 3);
+            assert!(!c.writes.iter().any(|name| name == "Left ISENSE Switch"));
+        }
+
+        #[test]
+        fn a_family_without_sense_never_touches_controls() {
+            let mut c = Controls::default();
+            assert_eq!(initialize_sense(&mut c, &machine(Amp::Max98360a)), Ok(0));
+            assert_eq!(c.reads, 0);
+            assert!(c.writes.is_empty());
+        }
+
+        #[test]
+        fn missing_or_duplicate_amps_are_refused_before_writes() {
+            for amps in [vec!["Left".into()], vec!["Left".into(), "Left".into()]] {
+                let mut c = Controls { amps, ..Controls::off() };
+                assert!(initialize_sense(&mut c, &machine(Amp::Sn012776)).is_err());
+                assert!(c.writes.is_empty());
+            }
+        }
+
+        #[test]
+        fn all_switches_must_exist_before_any_write() {
+            let mut c = Controls::off();
+            c.switches.remove("Right VSENSE Switch");
+            assert!(initialize_sense(&mut c, &machine(Amp::Sn012776)).is_err());
+            assert!(c.writes.is_empty());
+        }
+
+        #[test]
+        fn a_failed_write_or_readback_refuses_initialization() {
+            for mut c in [
+                Controls { write_error: true, ..Controls::off() },
+                Controls { ineffective_write: true, ..Controls::off() },
+                Controls { readback_error: true, ..Controls::off() },
+            ] {
+                assert!(initialize_sense(&mut c, &machine(Amp::Sn012776)).is_err());
+            }
+        }
     }
 }

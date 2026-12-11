@@ -8,7 +8,7 @@ mod common;
 
 use aurora_speaker_tuning::bundle::Bundle;
 use aurora_speaker_tuning::tuning::{Options, Tuning, UnitKind};
-use aurora_speaker_tuning::{Diagnostics, Error};
+use aurora_speaker_tuning::{Diagnostics, Error, Severity};
 use common::*;
 use std::io::Write;
 
@@ -28,11 +28,21 @@ fn directory_bundle_end_to_end() {
     let (t, d) = load(&b, None);
     let t = t.unwrap();
     assert!(!d.has_errors(), "{:?}", d.items);
-    // Only the speaker-ID warning: the build is a validated one.
-    assert!(d.items.iter().any(|x| x.code == "select-speaker-id-unknown"));
+    // No warnings: the build is a validated one, and a database with one
+    // configuration for every speaker vendor needs no speaker ID.
+    assert!(!d.items.iter().any(|x| x.code == "select-speaker-id-unknown"));
+    assert_eq!(d.count(Severity::Warning), 0, "{:?}", d.items);
     assert!(!d.items.iter().any(|x| x.code.starts_with("macos-build")));
 
     assert_eq!(t.aid, AID);
+    // The speaker volume law comes from the bundle's own device configuration.
+    let range = t.volume_range.as_ref().expect("speaker volume range");
+    assert_eq!((range.min_db, range.max_db), (FIXTURE_VOLUME_MIN_DB, 0.0));
+    assert_eq!(range.source, format!("Config/{AID}.plist"));
+    assert_eq!(
+        range.curve(),
+        Some(sgv2_core::voicing::volume::Curve::Hal { min_db: FIXTURE_VOLUME_MIN_DB, max_db: 0.0 })
+    );
     assert_eq!(t.selection.configuration.as_deref(), Some("48k - General"));
     assert_eq!(t.selection.substitutions.get("fs").map(String::as_str), Some("48000"));
     let p = &t.protection;
@@ -127,8 +137,10 @@ fn selection_by_speaker_id() {
     assert!(t.selection.strip.ends_with("_7.austrip"));
     assert!(!d.items.iter().any(|x| x.code == "select-speaker-id-unknown"));
     assert_eq!(t.selection.all.len(), 3);
-    let (t, _) = load(&b, None);
-    assert!(t.unwrap().selection.strip.ends_with("general.austrip"));
+    // No speaker ID for a database with one chain per vendor: refused,
+    // never the vendor-neutral chain (it may carry another vendor's
+    // protection).
+    assert!(load(&b, None).0.is_err());
     // An ID the database does not know is an error, not a fallback.
     assert!(load(&b, Some(3)).0.is_err());
 }
@@ -160,9 +172,11 @@ fn speaker_id_comes_from_the_manifest_then_the_device_tree() {
     let t = load_with(&b, Options::default()).unwrap();
     assert!(t.selection.strip.ends_with("_7.austrip"));
     assert_eq!((t.speaker_id, t.speaker_id_source), (Some(7), Some("manifest")));
-    // 65535 (invalid strap) takes the general route.
-    let t = load_with(&spid_bundle("e2e-spid-65535", Some(65535)), Options::default()).unwrap();
-    assert!(t.selection.strip.ends_with("general.austrip"));
+    // 65535 from the manifest (the loader's value for straps that are not a
+    // valid speaker ID) is no established assembly: refused like no ID.
+    let e = load_with(&spid_bundle("e2e-spid-65535", Some(65535)), Options::default())
+        .expect_err("65535 from the machine refuses on a by-vendor database");
+    assert!(e.to_string().contains("speaker ID unknown (the machine reports 65535"), "{e}");
     // An ID the database lacks is an error, not another vendor's strip.
     assert!(load_with(&spid_bundle("e2e-spid-3", Some(3)), Options::default()).is_err());
     // Without a manifest value, the device tree's export.
@@ -170,18 +184,58 @@ fn speaker_id_comes_from_the_manifest_then_the_device_tree() {
     let t = load_with(&b, Options { device_tree_speaker_id: Some(7), ..Options::default() }).unwrap();
     assert!(t.selection.strip.ends_with("_7.austrip"));
     assert_eq!(t.speaker_id_source, Some("device-tree"));
-    // Neither: the vendor-neutral fallback, with a warning.
+    // Neither: refused (no vendor-neutral fallback), so the Mac stays muted.
+    let e = load_with(&b, Options::default()).expect_err("an unknown speaker ID refuses");
+    assert!(e.to_string().contains("no speaker_id in the bundle manifest and no /chosen/asahi,speaker-id"), "{e}");
+    // The loader's 65535 in the device tree: refused the same way.
+    let e = load_with(&b, Options { device_tree_speaker_id: Some(65535), ..Options::default() })
+        .expect_err("65535 from the device tree refuses on a by-vendor database");
+    assert!(e.to_string().contains("speaker ID unknown (the machine reports 65535"), "{e}");
+    // An explicit override may still ask for the vendor-neutral chain (rigs).
+    let t = load_with(&b, Options { speaker_id: Some(65535), ..Options::default() }).unwrap();
+    assert!(t.selection.strip.ends_with("general.austrip"));
+    assert_eq!(t.speaker_id_source, Some("override"));
+    // The same database read as a raw macOS Tunings tree (offline tools; no
+    // manifest, never a Mac's bundle) still lists its vendor-neutral chain,
+    // with the warning, so attestation can enumerate every configuration.
+    let raw = Bundle::from_tunings_root(&b.source, ACOUSTIC_ID).unwrap();
+    assert!(!raw.verified);
     let mut d = Diagnostics::default();
-    let t = Tuning::load(&b, &Options::default(), &mut d).unwrap();
+    let t = Tuning::load(&raw, &Options::default(), &mut d).unwrap();
     assert!(t.selection.strip.ends_with("general.austrip"));
     assert!(d.items.iter().any(|x| x.code == "select-speaker-id-unknown"));
-    assert_eq!(t.speaker_id, None);
     // The manifest and the device tree disagree: not this Mac's bundle.
     let b = spid_bundle("e2e-spid-clash", Some(7));
     assert!(load_with(&b, Options { device_tree_speaker_id: Some(3), ..Options::default() }).is_err());
     // An explicit override wins.
-    let t = load_with(&b, Options { speaker_id: Some(65535), device_tree_speaker_id: Some(3) }).unwrap();
+    let t = load_with(&b, Options { speaker_id: Some(65535), device_tree_speaker_id: Some(3), ..Options::default() })
+        .unwrap();
     assert_eq!(t.speaker_id_source, Some("override"));
+}
+
+#[test]
+fn installer_bundle_without_its_database_entry_refuses() {
+    // Without the AID's entry the reader cannot tell whether the chain
+    // depends on the speaker vendor: a Mac's own bundle selects nothing.
+    let mut files = spp3_files(2);
+    files.insert(
+        "DeviceDSPDatabase.plist".into(),
+        aurora_speaker_tuning::plist::binary::write(&dict(vec![("AID999", dict(vec![]))])),
+    );
+    let dir = scratch("e2e-db-no-aid");
+    write_dir(&dir, &files, &manifest_json(&files, "25G83"));
+    let (t, _) = load(&Bundle::open(&dir).unwrap(), None);
+    let e = t.expect_err("an installer bundle without its AID entry refuses");
+    assert!(e.to_string().contains(&format!("has no {AID} entry")), "{e}");
+    // The same database in a development collector bundle keeps the
+    // warned file-name convention.
+    let dir = scratch("e2e-db-no-aid-collector");
+    write_dir(&dir, &files, "{}");
+    std::fs::remove_file(dir.join("manifest.json")).unwrap();
+    std::fs::write(dir.join("metadata.json"), collector_json(&files)).unwrap();
+    let (t, d) = load(&Bundle::open(&dir).unwrap(), None);
+    assert!(t.unwrap().selection.configuration.is_none());
+    assert!(d.items.iter().any(|x| x.code == "select-db-no-aid"));
 }
 
 #[test]
@@ -230,7 +284,8 @@ fn other_unit_kinds_expose_raw_state() {
         let t = t.unwrap();
         assert!(t.protection.spp3.is_none());
         assert_eq!(t.protection.state.elements(4).len(), 4);
-        assert!(d.items.iter().any(|x| x.code == "params-raw-ids"));
+        // atsp is named from the specification map; lsm2 is still raw.
+        assert_eq!(d.items.iter().any(|x| x.code == "params-raw-ids"), unit == "lsm2");
     }
 }
 
@@ -331,7 +386,10 @@ fn digest_is_the_bundle_identity() {
 fn identify_cli() {
     let files = spp3_files(2);
     let dir = scratch("identify-cli");
-    write_dir(&dir, &files, &manifest_json(&files, "25G83"));
+    let mut manifest: serde_json::Value = serde_json::from_str(&manifest_json(&files, "25G83")).unwrap();
+    manifest["board"] = "j316s".into();
+    manifest["unit_id"] = "ab".repeat(32).into();
+    write_dir(&dir, &files, &serde_json::to_string(&manifest).unwrap());
     let exe = env!("CARGO_BIN_EXE_aurora-speaker-tuning");
     let out = std::process::Command::new(exe).args(["identify", "--json"]).arg(&dir).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
@@ -340,6 +398,9 @@ fn identify_cli() {
     assert_eq!(v["macos_build"], "25G83");
     assert_eq!(v["aid"], AID);
     assert_eq!(v["verified"], true);
+    assert_eq!(v["board"], "j316s");
+    assert_eq!(v["unit_bound"], true);
+    assert_eq!(v["unit_id"], "ab".repeat(32));
     let out = std::process::Command::new(exe).args(["identify", "--json"]).arg(dir.join("absent")).output().unwrap();
     assert_eq!(out.status.code(), Some(1));
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -396,4 +457,46 @@ fn hard_links_in_the_firmware_archive() {
     assert!(t.is_ok() && !d.has_errors(), "{:?} {:?}", t.err(), d.items);
     let e = Bundle::from_tar(&build("hardlink-dangling", true), Some("apple/audio-tuning/")).unwrap_err();
     assert!(format!("{e}").contains("hard link"), "{e}");
+}
+
+/// A database with one General configuration for every speaker vendor (no
+/// `spid` but the generic one): any speaker ID, or none, selects it, with no
+/// warning. A device tree that exports a speaker ID must not make such a
+/// Mac fail to provision.
+#[test]
+fn single_vendor_database_needs_no_speaker_id() {
+    let files = spp3_files(2);
+    let dir = scratch("e2e-one-vendor");
+    write_dir(&dir, &files, &manifest_json(&files, "25G83"));
+    let b = Bundle::open(&dir).unwrap();
+    for spid in [None, Some(0), Some(3), Some(65535)] {
+        let (t, d) = load(&b, spid);
+        let t = t.unwrap_or_else(|e| panic!("spid {spid:?}: {e}"));
+        assert!(t.selection.strip.ends_with("general.austrip"));
+        assert_eq!(d.count(Severity::Warning), 0, "spid {spid:?}: {:?}", d.items);
+        assert_eq!(d.items.iter().any(|x| x.code == "select-speaker-id-unused"), spid.is_some());
+    }
+}
+
+#[test]
+fn a_configuration_without_a_speaker_range_keeps_the_cubic_law_and_warns() {
+    let mut files = spp3_files(4);
+    files.insert(format!("Config/{AID}.plist"), aurora_speaker_tuning::plist::binary::write(&dict(vec![])));
+    let dir = scratch("no-volume-range");
+    write_dir(&dir, &files, &manifest_json(&files, "25G83"));
+    let b = Bundle::open(&dir).unwrap();
+    let (t, d) = load(&b, None);
+    let t = t.unwrap();
+    assert_eq!(t.volume_range, None);
+    assert!(d.items.iter().any(|x| x.code == "hal-volume-absent" && x.severity == Severity::Warning), "{:?}", d.items);
+    // A range that would add drive at full scale is not used either.
+    let mut files = spp3_files(4);
+    let params = dict(vec![("OutputVolumeMax", i(3)), ("OutputVolumeMin", r(-40.0))]);
+    let bad = dict(vec![("DSP Devices", dict(vec![("Built-in Speaker", dict(vec![("Parameters", params)]))]))]);
+    files.insert(format!("Config/{AID}.plist"), aurora_speaker_tuning::plist::binary::write(&bad));
+    let dir = scratch("bad-volume-range");
+    write_dir(&dir, &files, &manifest_json(&files, "25G83"));
+    let (t, d) = load(&Bundle::open(&dir).unwrap(), None);
+    assert_eq!(t.unwrap().volume_range, None);
+    assert!(d.items.iter().any(|x| x.code == "hal-volume-invalid"), "{:?}", d.items);
 }

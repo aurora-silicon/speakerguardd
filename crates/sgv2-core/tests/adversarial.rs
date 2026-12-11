@@ -440,17 +440,24 @@ fn lsm2_params(seed: u64, n: usize, rate: u32, hot: bool) -> lsm2::Params {
         runtime_budget_w: [r.log(0.1, 50.0), r.log(0.1, 50.0), r.log(0.1, 50.0), r.log(0.1, 50.0)],
         ..lsm2::Params::default()
     };
-    // refused otherwise: no thermal axis (a blob must protect), or a
-    // look-ahead region (filterbank stage plus look-ahead) that is not whole
-    // substeps inside one controller frame
+    // refused otherwise: no thermal axis (a blob must protect), a look-ahead
+    // region (filterbank stage plus look-ahead) that does not fit inside one
+    // controller frame, or a latency shorter than one controller frame. The geometry sits on the native rate
+    // family's vectors: 16F-frame filterbank stages, 8F-frame look-ahead.
     if p.control_power == 0 && p.control_temperature == 0 {
         p.control_temperature = 1;
     }
     let cadence = lsm2::controller_frames(rate);
-    let sub = cadence / lsm2::SUBSTEPS;
-    let od = sub * (1 + (r.uni(0.0, 6.99) as usize));
-    let fb = (2 + (r.uni(0.0, 1.0) as f64 * (od - 2) as f64) as usize).min(od);
-    p.filterbank_latency_ms = (fb as f64 * 1e3 / rate as f64) as f32;
+    let family = ((rate as f64 / 48_000.0).round() as usize).max(1);
+    let (fbv, lav) = (2 * lsm2::SUBSTEPS * family, lsm2::SUBSTEPS * family);
+    let fb = fbv * (1 + r.uni(0.0, ((cadence - lav - 1) / fbv) as f64 - 0.01) as usize);
+    // and the latency (two filterbank stages plus the look-ahead) is at least
+    // one controller frame, or the unit refuses it
+    let lo = (cadence.saturating_sub(2 * fb)).div_ceil(lav).max(1);
+    let hi = (cadence - 1 - fb) / lav;
+    let od = fb + lav * (lo + r.uni(0.0, (hi - lo) as f64 + 0.99) as usize).min(hi);
+    // a quarter frame over the stage so a floor-rounded family (32 kHz) keeps it
+    p.filterbank_latency_ms = ((fb as f64 + 0.25) * 1e3 / rate as f64) as f32;
     p.speaker_response_lookahead_ms = ((od - fb) as f64 * 1e3 / rate as f64) as f32;
     let nyq = rate as f64 / 2.0;
     let src = r.perm(n);
@@ -1468,16 +1475,6 @@ impl HardOracle {
                 Some(false) => keep_or_disarm(prev),
                 None => (keep_or_disarm(prev) == Some(true)).then_some(true),
             };
-            // rig law 6a by policy: the feed-forward node above 1000 K holds
-            // the hard path (the unit flags MODEL_RANGE), undecided within
-            // rounding of the threshold
-            if c.ff_on {
-                c.armed = match cmp(c.theta_ff as f64, 1000.0) {
-                    Some(true) => Some(true),
-                    Some(false) => c.armed,
-                    None => (c.armed == Some(true)).then_some(true),
-                };
-            }
             // the virtual coil, independently: the unit's must agree
             let cs = &unit_cs[ci];
             if c.ff_on {
@@ -1488,6 +1485,15 @@ impl HardOracle {
                     c.src,
                     self.updates
                 );
+                // Rig law 6a by policy: the feed-forward node strictly above
+                // 1000 K forces the hard path. Use the published node for this
+                // controller decision, as for the candidates below: the
+                // independently checked recurrence can straddle 1000 K within
+                // its rounding error (issue #217). Unlike T_OL telemetry, this
+                // exposes the node exactly, so no comparison tolerance is needed.
+                if unit > 1000.0 {
+                    c.armed = Some(true);
+                }
             }
             let theta_mg = if cs[5].is_finite() { cs[5] } else { mag - self.amb };
             let num = limit - self.amb - theta_mg;
@@ -1557,7 +1563,13 @@ impl HardOracle {
                 base_used[ci],
                 self.updates - 1
             );
-            assert!(sel <= hb * (1.0 + 1e-4) + 1e-6, "spp3 hard path: group target {sel} above the hard target {hb}");
+            assert!(
+                sel <= hb * (1.0 + 1e-4) + 1e-6,
+                "spp3 hard path: group {} target {sel} above the hard target {hb} (update {}, frame {})",
+                c.group,
+                self.updates - 1,
+                (self.updates - 1) * self.frames
+            );
             if self.exact {
                 let want = self.sel[c.group];
                 assert!(
@@ -1675,6 +1687,40 @@ fn sine_drive(n: usize, secs: f64, rate: u32, amp: f32, f: f64) -> Vec<Vec<f32>>
     vec![x; n]
 }
 
+/// Exercise the same synthetic setup for randomized and pinned hard-path cases.
+fn spp3_hard_case(seed: u64, n: usize, rate: u32, ff: Ff, secs: f64, amp: f32, h: Hostility) -> (usize, usize) {
+    let mut p = spp3_params(seed, n, 512, rate, ff, true);
+    // short coil constants and low limits so the coil reaches the hard
+    // limit within the run; closed loop off (the corrected limit is
+    // internal)
+    for c in 0..n {
+        p.ch[c].tau_tvc = p.ch[c].tau_tvc.clamp(0.1, 0.2);
+        p.ch[c].tau_tmg = p.ch[c].tau_tmg.max(0.1);
+        p.ch[c].temperature_limit =
+            p.thermal_ambient_temp + 5.0 + (p.ch[c].temperature_limit - p.thermal_ambient_temp) / 8.0;
+        p.ch[c].hard_temp_limit_headroom = p.ch[c].hard_temp_limit_headroom.abs() / 4.0;
+        p.ch[c].cal_present = 0;
+    }
+    stable_spp3(&mut p);
+    // both start states; SafeTlim at shipped TimeMin (5, 10 min) and at
+    // short ones that latch within the run (the oracle models it)
+    p.thermal_state_override = if seed % 2 == 0 { spp3::THERMAL_STATE_COLD } else { 0 };
+    p.thermal_safe_tlim_time_min = [10.0, 5.0, 0.01, 0.02, 0.05, 0.002][(seed >> 8) as usize % 6];
+    let len = (secs * rate as f64) as usize;
+    let x = signal(seed ^ 1, n, len, amp, h);
+    let (armed, exact, _, _) = spp3_hard_render(&p, &x);
+    (armed, exact)
+}
+
+/// Issue #217: the property input seed, not proptest's runner seed.
+#[test]
+fn spp3_hard_path_issue_217() {
+    let (armed, exact) =
+        spp3_hard_case(10_374_819_889_551_966_816, 8, 48_000, Ff::On, 7.952000980109578, 1.9866279, Hostility::Large);
+    assert!(armed > 0 && exact > 0, "the regression must exercise armed and exact controller checks");
+    eprintln!("issue #217: {armed} armed updates, {exact} exact controller checks");
+}
+
 proptest! {
     #![proptest_config(cfg(32))]
 
@@ -1686,25 +1732,7 @@ proptest! {
         seed in any::<u64>(), n in 1usize..=8, rate in prop_oneof![Just(48_000u32), 8_000u32..=192_000],
         ff in ff(), secs in 1.0f64..8.0, amp in 0.5f32..4.0, h in hostility(),
     ) {
-        let mut p = spp3_params(seed, n, 512, rate, ff, true);
-        // short coil constants and low limits so the coil reaches the hard
-        // limit within the run; closed loop off (the corrected limit is
-        // internal)
-        for c in 0..n {
-            p.ch[c].tau_tvc = p.ch[c].tau_tvc.clamp(0.1, 0.2);
-            p.ch[c].tau_tmg = p.ch[c].tau_tmg.max(0.1);
-            p.ch[c].temperature_limit = p.thermal_ambient_temp + 5.0 + (p.ch[c].temperature_limit - p.thermal_ambient_temp) / 8.0;
-            p.ch[c].hard_temp_limit_headroom = p.ch[c].hard_temp_limit_headroom.abs() / 4.0;
-            p.ch[c].cal_present = 0;
-        }
-        stable_spp3(&mut p);
-        // both start states; SafeTlim at shipped TimeMin (5, 10 min) and at
-        // short ones that latch within the run (the oracle models it)
-        p.thermal_state_override = if seed % 2 == 0 { spp3::THERMAL_STATE_COLD } else { 0 };
-        p.thermal_safe_tlim_time_min = [10.0, 5.0, 0.01, 0.02, 0.05, 0.002][(seed >> 8) as usize % 6];
-        let len = (secs * rate as f64) as usize;
-        let x = signal(seed ^ 1, n, len, amp, h);
-        let _ = spp3_hard_render(&p, &x);
+        let _ = spp3_hard_case(seed, n, rate, ff, secs, amp, h);
     }
 
     #[test]
@@ -1751,7 +1779,9 @@ proptest! {
         let settle = 256 + (10.0 * p.attack_time_ms as f64 * 1e-3 * rate as f64) as usize;
         let rr = render(&mut u, &x, None, &[256], &mut no_sense, true);
         // spec 15.5: the applied slow gain follows the temperature axis's
-        // candidate (0.99 below it on a cut, at most it on a release)
+        // candidate (0.99 below it on a cut, at most it on a release); the
+        // logged candidate is not capped, the applied gain is held at
+        // MaxTemperatureAttenuation (25G83 rig)
         let window = settle.div_ceil(256) + 1;
         for (k, (done, t)) in rr.tele.iter().enumerate() {
             if *done < settle || k < window {
@@ -1759,7 +1789,7 @@ proptest! {
             }
             for c in &p.ch[..n] {
                 let s = &t.channels[c.source as usize];
-                let mut most = 0.0f64;
+                let mut most = libm::pow(10.0, -(c.max_temperature_attenuation_db as f64) / 20.0);
                 for (_, w) in &rr.tele[k - window..=k] {
                     most = most.max(w.channels[c.source as usize].axis_gain[4] as f64);
                 }
@@ -1984,10 +2014,10 @@ proptest! {
     ) {
         let mut p = spp3_params(seed, n, blk, 48_000, ff, true);
         // every channel uses telemetry, with valid sense ports
-        for c in 0..n {
-            p.ch[c].ignore_telemetry = 0;
-            p.ch[c].sense_i = 2 * c as u32;
-            p.ch[c].sense_v = 2 * c as u32 + 1;
+        for (c, ch) in p.ch[..n].iter_mut().enumerate() {
+            ch.ignore_telemetry = 0;
+            ch.sense_i = 2 * c as u32;
+            ch.sense_v = 2 * c as u32 + 1;
         }
         let cl = p.ch[..n].iter().any(|c| c.cal_present != 0);
         let x = signal(seed ^ 1, n, len, amp, Hostility::Clean);
@@ -2591,32 +2621,41 @@ fn hostile_but_valid_blobs_do_not_pass_through() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
-/// FINDING 8 (decision for lane B): lsm2 parses and validates
-/// `TemperatureHardLimit` but never uses it: there is no hard path. With
-/// `MaxTemperatureAttenuation = 0 dB` (accepted) the coil runs past the hard
-/// limit at unity gain.
+/// FINDING 8, as decided: lsm2's temperature axis (candidate and the output
+/// ceiling at `TemperatureHardLimit` + headroom) cuts at most
+/// `MaxTemperatureAttenuation`, as the reference does (25G83 rig: a capped
+/// drive holds the cap while the model coil passes the hard limit). Within
+/// a cap that is deep enough the ceiling holds the coil at the hard limit;
+/// a 0 dB cap (accepted) means the axis applies no cut at all.
 #[test]
-fn lsm2_enforces_the_hard_temperature_limit() {
-    let mut p = lsm2_params(3, 1, 48_000, true);
-    (p.control_sample_peak, p.control_displacement, p.control_velocity, p.control_power) = (0, 0, 0, 0);
-    p.control_temperature = 1;
-    p.ch[0].max_temperature_attenuation_db = 0.0;
-    p.ch[0].temperature_soft_limit = p.ch[0].ambient + 5.0;
-    p.ch[0].temperature_hard_limit = p.ch[0].ambient + 10.0;
-    let mut u = lsm2::Unit::new(p);
-    assert!(!u.is_failsafe());
-    let x = vec![signal(9, 1, 48_000 * 20, 1.0, Hostility::Clean)[0].iter().map(|v| v.signum()).collect::<Vec<_>>()];
-    let rr = render(&mut u, &x, None, &[512], &mut no_sense, true);
-    let over = rr.tele.iter().filter(|(_, t)| t.channels[0].coil_temp_c > p.ch[0].temperature_hard_limit).count();
-    let (_, last) = rr.tele.last().unwrap();
-    assert!(over > 0, "precondition: the drive must reach the hard limit");
-    assert!(
-        last.channels[0].gain <= FAILSAFE_GAIN,
-        "coil {} C past the {} C hard limit for {over} calls at gain {}",
-        last.channels[0].coil_temp_c,
-        p.ch[0].temperature_hard_limit,
-        last.channels[0].gain
-    );
+fn lsm2_hard_temperature_limit_holds_within_the_cap() {
+    let run = |cap_db: f32| {
+        let mut p = lsm2_params(3, 1, 48_000, true);
+        (p.control_sample_peak, p.control_displacement, p.control_velocity, p.control_power) = (0, 0, 0, 0);
+        p.control_temperature = 1;
+        p.ch[0].max_temperature_attenuation_db = cap_db;
+        p.ch[0].temperature_soft_limit = p.ch[0].ambient + 5.0;
+        p.ch[0].temperature_hard_limit = p.ch[0].ambient + 10.0;
+        let mut u = lsm2::Unit::new(p);
+        assert!(!u.is_failsafe());
+        let x =
+            vec![signal(9, 1, 48_000 * 20, 1.0, Hostility::Clean)[0].iter().map(|v| v.signum()).collect::<Vec<_>>()];
+        let rr = render(&mut u, &x, None, &[512], &mut no_sense, true);
+        let limit = p.ch[0].temperature_hard_limit + p.ch[0].temperature_headroom.max(0.0);
+        let n = rr.tele.len();
+        let tail = &rr.tele[2 * n / 3..];
+        let peak = tail.iter().map(|(_, t)| t.channels[0].coil_temp_c).fold(f32::MIN, f32::max);
+        let low = rr.tele.iter().map(|(_, t)| t.channels[0].gain).fold(1.0f32, f32::min);
+        (peak, limit, low)
+    };
+    // a deep cap: the ceiling holds the coil at the hard limit + headroom
+    let (peak, limit, low) = run(60.0);
+    assert!(peak <= limit + 0.5, "coil {peak} C past the {limit} C ceiling inside a 60 dB cap (gain {low})");
+    assert!(low < 1.0);
+    // 0 dB: no temperature cut, the model passes the limit at unity
+    let (peak, limit, low) = run(0.0);
+    assert!(peak > limit, "precondition: the drive must reach the hard limit ({peak} C)");
+    assert!(low >= 0.99 * (1.0 - 1e-5), "a 0 dB cap cut to {low}");
 }
 
 /// FINDING 9 (high): the thermal filters are the linear-decay recurrence

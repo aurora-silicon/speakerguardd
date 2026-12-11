@@ -25,8 +25,8 @@ fn params() -> Params {
         thermal_state_override: spp3::THERMAL_STATE_COLD,
         ..Params::default()
     };
-    for c in 0..4 {
-        p.ch[c] = ChannelParams {
+    for (c, ch) in p.ch[..4].iter_mut().enumerate() {
+        *ch = ChannelParams {
             source: c as u32,
             group: if c < 2 { 7 } else { 3 },
             ignore_telemetry: 0,
@@ -406,10 +406,10 @@ fn limiting_holds_below_the_limit_and_links_the_group() {
 #[test]
 fn hard_path_arms_above_headroom_and_bypasses_the_attack() {
     let mut p = params();
-    for c in 0..4 {
+    for ch in &mut p.ch[..4] {
         // a slow attack and a feed-forward pole equal to the coil's, so the
         // ordinary path lets the coil overshoot into the hard path
-        p.ch[c].thermal_ff_speedup_factor = 1.0;
+        ch.thermal_ff_speedup_factor = 1.0;
     }
     p.thermal_gain_attack_time_s = 60.0;
     let mut u = spp3::Unit::new(p);
@@ -441,8 +441,8 @@ fn hard_path_arms_above_headroom_and_bypasses_the_attack() {
 #[test]
 fn zero_speedup_factor_holds_the_feed_forward_reduction_at_unity() {
     let mut p = params();
-    for c in 0..4 {
-        p.ch[c].thermal_ff_speedup_factor = 0.0;
+    for ch in &mut p.ch[..4] {
+        ch.thermal_ff_speedup_factor = 0.0;
     }
     let mut u = spp3::Unit::new(p);
     // steady state between the limit and the hard limit
@@ -455,8 +455,8 @@ fn zero_speedup_factor_holds_the_feed_forward_reduction_at_unity() {
 #[test]
 fn pilot_mode_reserves_program_headroom_from_the_first_sample() {
     let mut p = params();
-    for c in 0..4 {
-        p.ch[c].pilot_tone_enabled = 1;
+    for ch in &mut p.ch[..4] {
+        ch.pilot_tone_enabled = 1;
     }
     let mut u = spp3::Unit::new(p);
     let mut x = vec![0.0f32; 512];
@@ -524,10 +524,10 @@ fn run_cl(u: &mut spp3::Unit, x: f32, tele: &[Vec<f32>], from: usize, to: usize)
 
 fn cl_params(rc: f32, tc: f32) -> Params {
     let mut p = params();
-    for c in 0..4 {
-        p.ch[c].cal_present = 1;
-        p.ch[c].cal_r = rc;
-        p.ch[c].cal_t = tc;
+    for ch in &mut p.ch[..4] {
+        ch.cal_present = 1;
+        ch.cal_r = rc;
+        ch.cal_t = tc;
     }
     p
 }
@@ -738,8 +738,8 @@ fn safe_tlim_setup_clamps() {
 #[test]
 fn pilot_gates_on_drive_power_and_selects_by_t_ol() {
     let mut p = cl_params(4.0, 25.0);
-    for c in 0..4 {
-        p.ch[c].pilot_tone_enabled = 1;
+    for ch in &mut p.ch[..4] {
+        ch.pilot_tone_enabled = 1;
     }
     let mut u = spp3::Unit::new(p);
     // Pdrv = elec * x^2 for DC: the gate is >= PilotEnableThres (0.03 W)
@@ -782,8 +782,7 @@ fn fast_poles_settle_without_a_limit_cycle() {
     p.thermal_ambient_temp = 50.0;
     p.thermal_gain_attack_time_s = 2.0;
     p.thermal_gain_release_time_s = 5.0;
-    for c in 0..4 {
-        let ch = &mut p.ch[c];
+    for ch in &mut p.ch[..4] {
         ch.tau_tvc = 0.5;
         ch.tau_tmg = 5.0;
         ch.t_sett_vc = 26.06;
@@ -837,8 +836,7 @@ fn full_scale_drive_never_lowers_t_ol_abruptly() {
     p.thermal_ambient_temp = 50.0;
     p.thermal_gain_attack_time_s = 4.6;
     p.thermal_gain_release_time_s = 20.0;
-    for c in 0..4 {
-        let ch = &mut p.ch[c];
+    for ch in &mut p.ch[..4] {
         (ch.t_sett_vc, ch.t_sett_mg, ch.tau_tvc, ch.tau_tmg) = (26.06, 25.55, 5.532, 197.25);
         (ch.temperature_limit, ch.hard_temp_limit_headroom) = (140.0, 10.0);
         (ch.reb_ref, ch.rshunt, ch.ag, ch.thermal_ff_speedup_factor) = (2.7, 0.09, 11.89, 0.25);
@@ -879,9 +877,9 @@ fn full_scale_drive_never_lowers_t_ol_abruptly() {
 /// seconds as in the live incident.
 fn slow_cl_params() -> Params {
     let mut p = cl_params(4.0, 25.0);
-    for c in 0..4 {
-        p.ch[c].tau_tvc = 3.0;
-        p.ch[c].tau_tmg = 30.0;
+    for ch in &mut p.ch[..4] {
+        ch.tau_tvc = 3.0;
+        ch.tau_tmg = 30.0;
     }
     p
 }
@@ -970,8 +968,8 @@ fn plausibility_guard_allows_a_cold_start_below_a_warm_calibration() {
 fn plausibility_guard_bound_follows_cal_temp_range_min() {
     let mut p = cl_params(4.0, 31.0);
     p.thermal_ambient_temp = 50.0;
-    for c in 0..4 {
-        p.ch[c].cal_temp_range_min = 28.0;
+    for ch in &mut p.ch[..4] {
+        ch.cal_temp_range_min = 28.0;
     }
     let mut u = spp3::Unit::new(p);
     let n = 48_000 * 6;
@@ -1147,4 +1145,441 @@ fn plausibility_guard_trend_ignores_the_r_cal_seed_after_a_cold_start() {
         let o = replay_window(&mut rp, upw, coil_r(tc, 16.0 + 0.5 * k as f64), 50.0 + 1.5 * k as f64);
         assert!(!o.2, "window {k}: T_CL {}", o.1);
     }
+}
+
+// Tweeter lanes on a six-channel MacBook Pro layout (synthetic values):
+// woofers 0..3 in one group, tweeters 4 and 5 in another, sense pairs in
+// the bus order (V on 2c, I on 2c + 1), every channel configured for the
+// pilot-tone closed loop. The sense comes from a resistive plant driven by
+// the unit's own output (pilot included), so a lane's pilot reaches its
+// own V/I pair only if the lane mapping and the sense indexing are right.
+
+const TW_N: usize = 6;
+const TW_WOOFER_HZ: f64 = 200.0;
+const TW_TWEETER_HZ: f64 = 5_000.0;
+
+fn tweeter_layout() -> Params {
+    let base = cl_params(4.0, 25.0).ch[0];
+    let mut p = Params { channels: TW_N as u32, ..cl_params(4.0, 25.0) };
+    for (c, ch) in p.ch[..TW_N].iter_mut().enumerate() {
+        *ch = ChannelParams {
+            source: c as u32,
+            group: if c < 4 { 1 } else { 0 },
+            sense_v: 2 * c as u32,
+            sense_i: 2 * c as u32 + 1,
+            pilot_tone_enabled: 1,
+            // the power floors gate the pilot bin; programme leakage into it
+            // stays far below them
+            v_pwr_thres: 1e-3,
+            i_pwr_thres: 1e-5,
+            tau_tvc: if c < 4 { 3.0 } else { 2.0 },
+            tau_tmg: if c < 4 { 30.0 } else { 20.0 },
+            ..base
+        };
+    }
+    p
+}
+
+/// The coil resistance (net Rshunt 0.2 ohm) of a coil at `t` C for the
+/// tuning's alpha at T_cal 25 C.
+fn tw_r_at(t: f64) -> f64 {
+    let alpha = 0.004 + (25.0 - 20.0) * (0.0038 - 0.004) / 15.0;
+    0.2 + (4.0 - 0.2) * (1.0 + alpha * (t - 25.0))
+}
+
+/// Drive the layout for `seconds`: woofers a 200 Hz sine of peak `aw`,
+/// tweeters a 5 kHz sine of peak `at`. Each block's sense is the plant's
+/// answer to the previous block's output (V = out * ag / VMONScale, I =
+/// V_volts / R / IMONScale), coils at `t_coil[c]` C; with `sense` false the
+/// bus carries nothing (open loop).
+fn tw_drive(u: &mut spp3::Unit, aw: f32, at: f32, t_coil: [f64; TW_N], seconds: f64, sense: bool) -> Telemetry {
+    let p = *u.params();
+    let blocks = (seconds * RATE as f64 / 512.0) as usize;
+    let mut prev = vec![vec![0.0f32; 512]; TW_N];
+    let mut out = vec![vec![0.0f32; 512]; TW_N];
+    let mut tele = vec![vec![0.0f32; 512]; 2 * TW_N];
+    let mut k = 0usize;
+    for _ in 0..blocks {
+        let ins: Vec<Vec<f32>> = (0..TW_N)
+            .map(|c| {
+                let (a, f) = if c < 4 { (aw, TW_WOOFER_HZ) } else { (at, TW_TWEETER_HZ) };
+                (0..512)
+                    .map(|j| a * (2.0 * std::f64::consts::PI * f * (k + j) as f64 / RATE as f64).sin() as f32)
+                    .collect()
+            })
+            .collect();
+        for c in 0..TW_N {
+            let ch = &p.ch[c];
+            let r = tw_r_at(t_coil[c]);
+            for j in 0..512 {
+                let volts = prev[c][j] as f64 * ch.ag as f64;
+                tele[ch.sense_v as usize][j] = (volts / ch.vmon_scale as f64) as f32;
+                tele[ch.sense_i as usize][j] = (volts / r / ch.imon_scale as f64) as f32;
+            }
+        }
+        let in_refs: Vec<&[f32]> = ins.iter().map(|b| &b[..]).collect();
+        let sense_refs: Vec<&[f32]> = if sense { tele.iter().map(|b| &b[..]).collect() } else { Vec::new() };
+        let mut outs: Vec<&mut [f32]> = out.iter_mut().map(|b| &mut b[..]).collect();
+        u.process(Io { frames: 512, input: &in_refs, sense: &sense_refs, output: &mut outs });
+        for c in 0..TW_N {
+            prev[c].copy_from_slice(&out[c]);
+        }
+        k += 512;
+    }
+    let mut t = Telemetry::new();
+    u.telemetry(&mut t);
+    t
+}
+
+/// The sine peak whose pre-gain drive power sits `db` above the pilot's
+/// enable threshold (Pdrv = elec * a^2 / 2).
+fn tw_peak(p: &Params, c: usize, db: f64) -> f32 {
+    let x = (2.0 * p.ch[c].pilot_enable_thres as f64 / elec(p, c)).sqrt();
+    (x * 10f64.powf(db / 20.0)) as f32
+}
+
+/// The field report's shape: the woofers carry enough programme to turn
+/// their pilot on, the tweeters' high band does not reach the pilot's
+/// enable threshold. The tweeters' T_CL then holds its calibration value
+/// (no window passes the pilot-bin floors), it is published as not fresh,
+/// and their open-loop model and gain keep running.
+#[test]
+fn tweeter_below_the_pilot_threshold_holds_t_cal_and_is_not_fresh() {
+    let p = tweeter_layout();
+    let mut u = spp3::Unit::new(p);
+    let (aw, at) = (tw_peak(&p, 0, 12.0), tw_peak(&p, 4, -6.0));
+    let coils = [60.0, 60.0, 60.0, 60.0, 70.0, 70.0];
+    let t = tw_drive(&mut u, aw, at, coils, 20.0, true);
+    for (c, ch) in t.channels[..4].iter().enumerate() {
+        assert_eq!(u.pilot_state(c).map(|s| s.0), Some(true), "woofer {c} pilot on");
+        assert!(u.cl_fresh(c), "woofer {c} fresh");
+        assert_eq!(ch.cl_fresh, 1, "woofer {c} published fresh");
+        assert!((ch.cl_temp_c - 60.0).abs() < 2.0, "woofer {c} T_CL {}", ch.cl_temp_c);
+    }
+    for (c, ch) in t.channels[..TW_N].iter().enumerate().skip(4) {
+        assert_eq!(u.pilot_state(c).map(|s| s.0), Some(false), "tweeter {c} pilot off");
+        assert!(ch.closed_loop, "tweeter {c} has a closed-loop estimator");
+        assert!(!u.cl_fresh(c), "tweeter {c} not fresh");
+        assert_eq!(ch.cl_fresh, 0, "tweeter {c} published stale");
+        assert_eq!(ch.cl_temp_c, 25.0, "tweeter {c} T_CL holds T_cal");
+        // the open-loop model runs: it heats above the ambient from the
+        // cold start
+        assert!(ch.ol_temp_c > 40.1, "tweeter {c} T_OL {}", ch.ol_temp_c);
+        // no relaxation from a stale estimate
+        assert_eq!(ch.tlim_adj_c, 0.0);
+        assert_eq!(u.effective_limit(c), 120.0);
+    }
+}
+
+/// The same tweeter lanes with programme above the threshold: their pilot
+/// turns on, reaches their own V/I pair through the plant and the estimate
+/// moves to the coil's temperature, apart from the woofers'.
+#[test]
+fn tweeter_above_the_pilot_threshold_reads_its_own_coil() {
+    let p = tweeter_layout();
+    let mut u = spp3::Unit::new(p);
+    let (aw, at) = (tw_peak(&p, 0, 12.0), tw_peak(&p, 4, 6.0));
+    let coils = [60.0, 60.0, 60.0, 60.0, 75.0, 85.0];
+    let t = tw_drive(&mut u, aw, at, coils, 20.0, true);
+    for (c, &coil) in coils.iter().enumerate() {
+        assert_eq!(u.pilot_state(c).map(|s| s.0), Some(true), "channel {c} pilot on");
+        assert!(u.cl_fresh(c), "channel {c} fresh");
+        assert_eq!(t.channels[c].cl_fresh, 1);
+        assert!(
+            (t.channels[c].cl_temp_c as f64 - coil).abs() < 2.0,
+            "channel {c} T_CL {} for a {coil} C coil",
+            t.channels[c].cl_temp_c
+        );
+    }
+}
+
+/// Open-loop protection of the tweeter lanes alone: no sense at all, the
+/// tweeters driven at full scale, the woofers silent. The tweeters' model
+/// heats toward the limit, their group's gain comes down and holds T_OL at
+/// the limit, and the woofer group is untouched.
+#[test]
+fn tweeter_open_loop_model_limits_without_sense() {
+    let mut p = tweeter_layout();
+    for ch in &mut p.ch[..TW_N] {
+        ch.cal_present = 0;
+    }
+    let mut u = spp3::Unit::new(p);
+    let t = tw_drive(&mut u, 0.0, 1.0, [25.0; TW_N], 30.0, false);
+    for (c, ch) in t.channels[..TW_N].iter().enumerate().skip(4) {
+        assert!(!ch.closed_loop, "tweeter {c} open loop");
+        assert_eq!(ch.cl_fresh, 0);
+        let tol = ch.ol_temp_c;
+        assert!(tol > 100.0 && tol <= 120.0 + 8.0, "tweeter {c} T_OL {tol}");
+        assert!(ch.gain < 0.9, "tweeter {c} gain {}", ch.gain);
+    }
+    for (c, ch) in t.channels[..4].iter().enumerate() {
+        assert_eq!(ch.gain, 1.0, "woofer {c} untouched");
+    }
+}
+
+#[test]
+fn a_drive_scale_models_the_capped_amps_exactly_and_unity_is_the_reference() {
+    // The kernel's gain cap at -20 dB: the amps put out k = 0.1 of the
+    // blob's operating point, so the modelled power is k^2 of it.
+    let p = params();
+    let k = 10f32.powf(-20.0 / 20.0);
+    let mut capped = spp3::Unit::new(p);
+    assert!(capped.set_drive_scale(k));
+    assert!((capped.drive_scale() - k).abs() < 1e-6);
+    let (t, _) = drive(&mut capped, [0.5; 4], 60.0, 1024);
+    for c in 0..4 {
+        let pw = elec(&p, c) * f64::from(k) * f64::from(k) * 0.25;
+        let want = 40.0 + pw * (p.ch[c].t_sett_vc as f64 + p.ch[c].t_sett_mg as f64);
+        let got = t.channels[c].ol_temp_c as f64;
+        assert!((got - want).abs() < 0.01, "ch{c} {got} {want}");
+    }
+    // back to unity: bit for bit the unscaled unit from here on
+    let mut a = spp3::Unit::new(p);
+    let mut b = spp3::Unit::new(p);
+    assert!(b.set_drive_scale(0.25));
+    assert!(b.set_drive_scale(1.0));
+    let (ta, oa) = drive(&mut a, [0.3; 4], 5.0, 512);
+    let (tb, ob) = drive(&mut b, [0.3; 4], 5.0, 512);
+    assert_eq!(oa, ob);
+    for c in 0..4 {
+        assert_eq!(ta.channels[c].ol_temp_c.to_bits(), tb.channels[c].ol_temp_c.to_bits());
+    }
+    // nonsense is the most drive (the blob's own operating point), and a
+    // scale below the floor is held at it
+    for bad in [f32::NAN, f32::INFINITY, 0.0, -1.0, 2.0] {
+        let mut u = spp3::Unit::new(p);
+        assert!(u.set_drive_scale(bad));
+        assert_eq!(u.drive_scale(), 1.0, "{bad}");
+    }
+    let mut u = spp3::Unit::new(p);
+    u.set_drive_scale(1e-6);
+    assert!((u.drive_scale() - spp3::MIN_DRIVE_SCALE).abs() < 1e-9);
+}
+
+/// The J615 full-sweep ladder shape (SGV2-AIRS 11-28, volume 1.0, S100
+/// then F100): a loud episode leaves the smoothed resistance hot, then no
+/// window is accepted for tens of seconds (another speaker's sweep) while
+/// the honest coil cools unseen. The next sweep's first windows read the
+/// cooler coil and rise as its bass heats it; a smoother left at the stale
+/// hot value falls toward them while the model climbs, which read as a fall
+/// and tripped SENSE_IMPLAUSIBLE on two woofers 3.6 s into the sweep. After
+/// such a gap the trend restarts at the first window: no trip.
+#[test]
+fn plausibility_guard_restarts_the_trend_after_a_gap() {
+    let tc = 25.0;
+    let p = cl_params(4.0, tc as f32);
+    let mut rp = spp3::ClReplay::new(&p, 0, true).unwrap();
+    let upw = rp.updates_per_window().round() as usize;
+    gap_episode(&mut rp, upw);
+    // the next sweep's bass: the model climbs 2.3 K per window from 55 C,
+    // the coil from 40 C honestly warms 1.5 K per window
+    for k in 0..30 {
+        let o = replay_window(&mut rp, upw, coil_r(tc, 40.0 + 1.5 * k as f64), 55.0 + 2.3 * k as f64);
+        assert!(!o.2, "an honest coil warming after a gap tripped at window {k}: T_CL {}", o.1);
+    }
+}
+
+/// Heat the coil honestly to 75 C (the model to 130 C), then 25 s without
+/// an accepted window while the model cools to 55 C.
+fn gap_episode(rp: &mut spp3::ClReplay, upw: usize) {
+    let tc = 25.0;
+    for k in 0..40 {
+        let t = tc + 50.0 * k as f64 / 39.0;
+        let (_, _, bad) = replay_window(rp, upw, coil_r(tc, t), tc + 105.0 * k as f64 / 39.0);
+        assert!(!bad, "heating, window {k}");
+    }
+    let n = (25.0 * 48_000.0 / 256.0) as usize;
+    for k in 0..n {
+        if k % upw == 0 {
+            assert!(!rp.window(0.0, 0.0), "a silent window is rejected");
+        }
+        let (_, _, bad) = rp.update(130.0 - 75.0 * k as f64 / n as f64, 0.0);
+        assert!(!bad, "gap, update {k}");
+    }
+}
+
+/// Window index at which a [V,I]-swap-shaped reading (falling `fall` K-
+/// equivalent per window from 40 C while the model climbs 2.3 K per
+/// window from 55 C) trips, after `gap_episode` or straight from a fresh
+/// kernel.
+fn swap_trip(after_gap: bool, fall: f64) -> Option<usize> {
+    let tc = 25.0;
+    let p = cl_params(4.0, tc as f32);
+    let mut rp = spp3::ClReplay::new(&p, 0, true).unwrap();
+    let upw = rp.updates_per_window().round() as usize;
+    if after_gap {
+        gap_episode(&mut rp, upw);
+    }
+    (0..40).find(|&k| {
+        let o = replay_window(&mut rp, upw, coil_r(tc, 40.0 - fall * k as f64), 55.0 + 2.3 * k as f64);
+        if o.2 {
+            assert_eq!(o.0, 0.0, "a tripped guard drops the relaxation");
+        }
+        o.2
+    })
+}
+
+/// A sense that is not reading the coil still trips after the gap, on the
+/// same window as from a fresh kernel (the trend restarts as after a
+/// rebuild), and without a gap nothing changes (the pinned window).
+#[test]
+fn plausibility_guard_still_trips_a_swap_after_a_gap() {
+    for (fall, pinned) in [(0.6, 13), (1.0, 7), (2.0, 7)] {
+        let fresh = swap_trip(false, fall).expect("the falling sense trips");
+        assert_eq!(swap_trip(true, fall), Some(fresh), "fall {fall} K/window");
+        assert_eq!(fresh, pinned, "fall {fall} K/window: no gap, the trip window is unchanged");
+    }
+}
+
+/// Forced over-temperature across the same gap: a coil that honestly runs
+/// 10 K hotter than the model, driven at full scale, cooled 25 s with no
+/// accepted window, then driven at full scale until the model is far past
+/// its limit. The closed loop never trips and the limiter engages. On an
+/// unproven board the gain is the same, block for block, as a unit whose
+/// sense bus carries nothing, the limit never above the base. On a
+/// relaxing board (which may relax by the reference law while its T_CL
+/// lags the model) the post-gap limiter trace is pinned and no looser than
+/// before the change: the re-qualification hold only keeps the limit at
+/// the base longer.
+#[test]
+fn over_temperature_after_a_gap_limits_as_the_open_loop() {
+    let p = slow_cl_params();
+    // live and silent on an unproven board, live on the relaxing board
+    let mut units = [spp3::Unit::new(p), spp3::Unit::new(p), spp3::Unit::for_machine(p, Some("j616s"))];
+    let n = 8192.0;
+    let m = (43.0664f64 * n / RATE as f64).round();
+    let (mut ob, zeros) = (vec![vec![0.0f32; 512]; 4], vec![0.0f32; 512]);
+    let (mut min_gain, mut max_tol, mut f) = (1.0f32, 0.0f32, 0usize);
+    let mut t_ol = [p.thermal_ambient_temp; 3];
+    // the relaxing board after the gap: sum of gains, highest limit
+    let mut trace = (0.0f64, 0.0f64);
+    for (phase, (secs, x)) in [(6.0, 1.0f32), (25.0, 0.0), (20.0, 1.0)].into_iter().enumerate() {
+        let xs = vec![x; 512];
+        for _ in 0..(secs * RATE as f64 / 512.0) as usize {
+            let (mut gains, mut lims) = ([0.0f32; 3], [0.0f64; 3]);
+            for (j, u) in units.iter_mut().enumerate() {
+                // the coil 10 K above the model; nothing on the bus while
+                // silent, nor ever for the open-loop twin
+                let r = coil_r(25.0, t_ol[j] as f64 + 10.0);
+                let v: Vec<f32> = (f..f + 512)
+                    .map(|k| (0.05 * (2.0 * std::f64::consts::PI * m * k as f64 / n).sin()) as f32)
+                    .collect();
+                let i: Vec<f32> = v.iter().map(|&s| ((s as f64 * 12.0 / r) / 2.0) as f32).collect();
+                let live = x > 0.0 && j != 1;
+                let sense: Vec<&[f32]> = (0..8)
+                    .map(|k| {
+                        if !live {
+                            &zeros[..]
+                        } else if k % 2 == 0 {
+                            &i[..]
+                        } else {
+                            &v[..]
+                        }
+                    })
+                    .collect();
+                let ins: Vec<&[f32]> = (0..4).map(|_| &xs[..]).collect();
+                let mut outs: Vec<&mut [f32]> = ob.iter_mut().map(|b| &mut b[..]).collect();
+                u.process(Io { frames: 512, input: &ins, sense: &sense, output: &mut outs });
+                let mut t = Telemetry::new();
+                u.telemetry(&mut t);
+                t_ol[j] = t.channels[0].ol_temp_c;
+                gains[j] = t.channels[0].gain;
+                lims[j] = u.effective_limit(0);
+                assert!(!u.sense_implausible(0), "unit {j}: an honest coil tripped");
+            }
+            assert!(lims[0] <= 120.0 && lims[1] <= 120.0, "unproven board relaxed: {lims:?}");
+            assert_eq!(gains[0], gains[1], "unproven board: gain differs from the open loop at frame {f}");
+            if phase == 2 {
+                min_gain = min_gain.min(gains[0]).min(gains[2]);
+                trace.0 += gains[2] as f64;
+                trace.1 = trace.1.max(lims[2]);
+            }
+            max_tol = max_tol.max(t_ol[0]);
+            f += 512;
+        }
+    }
+    assert!(max_tol > 120.0, "the model went past its limit: {max_tol}");
+    assert!(min_gain < 0.5, "the limiter engaged after the gap: {min_gain}");
+    assert!(units[0].controller_state(0)[9] == 1.0, "the closed loop was live at the end");
+    // the pre-restart limiter (no trend restart, no re-qualification hold)
+    // traced gains summing to 0x4087_0a9c_75d0_0000 with a highest limit of
+    // 0x405f_64c5_0f87_fa40: after the gap the hold keeps the limit at the
+    // base until a full ring is judged, so the trace may only be stricter
+    let before = (f64::from_bits(0x4087_0a9c_75d0_0000), f64::from_bits(0x405f_64c5_0f87_fa40));
+    assert!(trace.0 <= before.0 && trace.1 <= before.1, "looser than before the change: {trace:?} vs {before:?}");
+    assert_eq!((trace.0.to_bits(), trace.1.to_bits()), (0x4086_f3ee_d4a0_0000, 0x405e_1de3_9946_b08b), "{trace:?}");
+}
+
+/// Repeated gaps on a relaxing board (App review of the trend restart): a
+/// sense that is not reading the coil (it reads a falling coil while the
+/// model climbs, the [V,I]-swap shape) comes back in bursts shorter than a
+/// trend ring, each after a gap long enough to restart the trend. No ring
+/// is ever full, so the guard never judges it; the correction must not
+/// relax on it meanwhile. The limit stays at the base through every burst.
+#[test]
+fn repeated_gaps_never_relax_on_an_unjudged_sense() {
+    let tc = 25.0;
+    let p = cl_params(4.0, tc as f32);
+    let mut rp = spp3::ClReplay::new(&p, 0, true).unwrap();
+    let upw = rp.updates_per_window().round() as usize;
+    gap_episode(&mut rp, upw);
+    let gap = (25.0 * 48_000.0 / 256.0) as usize;
+    let mut max_adj = 0.0f64;
+    for burst in 0..12 {
+        // five windows (shorter than the ring): the model climbs 2.3 K per
+        // window from 55 C, the sense reads 0.6 K-equivalent colder each
+        for k in 0..5 {
+            let o = replay_window(&mut rp, upw, coil_r(tc, 40.0 - 0.6 * k as f64), 55.0 + 2.3 * k as f64);
+            assert!(!o.2, "burst {burst} window {k}: a short burst is not judged");
+            max_adj = max_adj.max(o.0);
+        }
+        // a gap long enough to restart the trend
+        for k in 0..gap {
+            if k % upw == 0 {
+                assert!(!rp.window(0.0, 0.0), "a silent window is rejected");
+            }
+            let o = rp.update(60.0, 0.0);
+            max_adj = max_adj.max(o.0);
+        }
+    }
+    assert_eq!(max_adj, 0.0, "the correction relaxed on a sense the guard never judged");
+}
+
+/// REVIEW6 on #290: a second gap while a restarted trend re-qualifies must
+/// restart the trend again. Burst B (half a ring) after the first gap reads
+/// a cool coil, burst C (half a ring) after a second gap a hot one, the
+/// model rising monotonically across both. Sharing one ring across the
+/// second gap, B + C would judge as an honest rise and end the
+/// re-qualification, so C would relax on windows the guard never judged
+/// together; restarted at C, half a ring is not judged and nothing relaxes.
+#[test]
+fn second_gap_during_requalification_restarts_the_trend() {
+    let tc = 25.0;
+    let p = cl_params(4.0, tc as f32);
+    let mut rp = spp3::ClReplay::new(&p, 0, true).unwrap();
+    let upw = rp.updates_per_window().round() as usize;
+    gap_episode(&mut rp, upw);
+    let gap = (25.0 * 48_000.0 / 256.0) as usize;
+    let mut max_adj = 0.0f64;
+    // burst B: four windows, coil 40 C, model 55 -> 61.9 C
+    for k in 0..4 {
+        let o = replay_window(&mut rp, upw, coil_r(tc, 40.0), 55.0 + 2.3 * k as f64);
+        assert!(!o.2, "burst B window {k}");
+        max_adj = max_adj.max(o.0);
+    }
+    // second gap, the model held at its last value (monotonic overall)
+    for k in 0..gap {
+        if k % upw == 0 {
+            assert!(!rp.window(0.0, 0.0), "a silent window is rejected");
+        }
+        let o = rp.update(61.9, 0.0);
+        max_adj = max_adj.max(o.0);
+    }
+    // burst C: four windows, coil 80 C, model 70 -> 76.9 C
+    for k in 0..4 {
+        let o = replay_window(&mut rp, upw, coil_r(tc, 80.0), 70.0 + 2.3 * k as f64);
+        assert!(!o.2, "burst C window {k}");
+        max_adj = max_adj.max(o.0);
+    }
+    assert_eq!(max_adj, 0.0, "a ring spanning the second gap re-qualified the trend");
 }

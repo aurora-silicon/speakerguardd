@@ -12,9 +12,14 @@
 //!   `PilotToneEnabled` (else 1), `g[n]` the group's dezippered gain.
 //! - **Powers.** On each update's own 256 frames (no history shift):
 //!   `Pcoil = elec * mean(out^2)` drives the coil and magnet, `Pdrv = elec *
-//!   mean(in^2)` drives the feed-forward node and the pilot gate, with
-//!   `elec = ag^2 Reb / (Reb + Rshunt + Rampout)^2` (Rampout fractional,
-//!   unrounded). See `PDRV_WITH_HEADROOM` and `PCOIL_WITH_PILOT`.
+//!   mean(in^2)` drives the feed-forward node and the pilot gate. The native
+//!   order is a Float32 eight-vector fused sum of squares followed by a
+//!   halves/adjacent-pair reduction. The electrical factor is associated as
+//!   `ageff = f32(f32(ag * Reb) / f32(Reb + series))`. Its square, followed
+//!   by `f32(1 / Reb)`, `f32(1 / frames)` and the Float32 sum, is multiplied
+//!   left to right in Float64 and rounded once to Float32 (`series = Rshunt
+//!   + Rampout`; Rampout fractional and unrounded). See `PDRV_WITH_HEADROOM`
+//!   and `PCOIL_WITH_PILOT`.
 //! - **Thermal filters.** Trapezoidal-input, linear-decay recurrences at
 //!   `dt = 256/fs` for the coil, the magnet and the feed-forward node
 //!   (`tau_ff = ThermalFFSpeedupFactor * tau_Tvc`). `T_OL = ambient +
@@ -109,6 +114,10 @@ use crate::{
     gap_or_zero, release_toward_unity, ChannelState, HandOff, Health, Io, ProtectionUnit, Telemetry, UnitKind,
     FAILSAFE_GAIN, MAX_CHANNELS,
 };
+
+/// The smallest drive scale [`Unit::set_drive_scale`] takes: -40 dB, below
+/// the lowest level the engine page can ask for (-20 dB).
+pub const MIN_DRIVE_SCALE: f32 = 0.01;
 
 /// CL temperature reported before any valid measurement (spec section 10).
 const T_CL_UNMEASURED: f32 = 20.0;
@@ -296,12 +305,12 @@ impl Params {
             thermal_state_override: g("ThermalStateOverride")? as u32,
             ch: [ChannelParams::default(); MAX_CHANNELS],
         };
-        for c in 0..n {
+        for (c, ch) in p.ch[..n].iter_mut().enumerate() {
             let f = |k: &'static str| {
                 t.channel(c, k).filter(|v| v.is_finite()).map(|v| v as f32).ok_or(InitError::Invalid(k))
             };
             let (si, sv) = t.sense(c).ok_or(InitError::Invalid("sense order"))?;
-            p.ch[c] = ChannelParams {
+            *ch = ChannelParams {
                 source: t.source(c).ok_or(InitError::Invalid("channel source"))?,
                 group: f("SpeakerGroup")? as u32,
                 // Nonessential: a malformed ignore list is ignored, so
@@ -805,6 +814,11 @@ struct Cl {
     /// [`ClReplay`] chooses. False until the unit says otherwise.
     relax: bool,
     implausible: bool,
+    /// The trend restarted after a gap and has not yet judged a full ring
+    /// against a rising model: no relaxation (the limit stays at the base)
+    /// until it has, so bursts shorter than a ring between gaps never relax
+    /// on a sense the guard has not judged.
+    requalify: bool,
 }
 
 /// The Goertzel period `N = next_power_of_two(round(TempSenseWindowTime *
@@ -912,6 +926,7 @@ impl Cl {
             cold_floor: (c.cal_temp_range_min as f64).min(ambient) - COLD_MARGIN_K,
             relax: false,
             implausible: false,
+            requalify: false,
         })
     }
 
@@ -935,6 +950,7 @@ impl Cl {
         self.r_trend = f32::NAN;
         self.cold_n = 0;
         self.implausible = false;
+        self.requalify = false;
     }
 
     /// `AudioUnitReset`: the estimator restarts (the window grid from this
@@ -946,11 +962,13 @@ impl Cl {
     /// 177.630 C at the first accepted window, which is the pre-reset
     /// smoother 177.612 C stepped once toward 200 C).
     fn host_reset(&mut self) {
-        let (keep, verdict) = (self.limit_s, self.implausible);
+        let (keep, verdict, requalify) = (self.limit_s, self.implausible, self.requalify);
         self.reset(keep);
         self.limit_s = keep;
-        // the guard's verdict holds until the kernel is rebuilt
+        // the guard's verdict holds until the kernel is rebuilt, and so
+        // does a pending re-qualification
         self.implausible = verdict;
+        self.requalify = requalify;
     }
 
     /// `T_CL` of the current smoothed resistance: `fmaf(invTempCo, (Rw -
@@ -1008,6 +1026,21 @@ impl Cl {
         let r = libm::sqrtf(pv / pi);
         self.r_window = r;
         self.r_s += self.k_r * (r - self.r_s);
+        // after a ring's worth of windows without an accepted one (frames
+        // the unit processed: another speaker's sweep, a pilot that
+        // stopped) the coil has moved unseen and the ring holds another
+        // episode: the trend restarts at this window, as after a rebuild.
+        // A smoother left at the stale value would fall toward a coil that
+        // cooled meanwhile while the model climbs again (J615 ladder at
+        // volume 1.0, S100 -> F100: both right woofers tripped 3.6 s into
+        // the sweep, their windows rising throughout). Windows that keep
+        // coming are judged as before. Until the restarted trend has judged
+        // a full ring, the correction does not relax (`requalify`).
+        if self.age >= TREND_N * self.window {
+            self.trend_n = 0;
+            self.r_trend = f32::NAN;
+            self.requalify = true;
+        }
         self.r_trend = if self.r_trend.is_finite() { self.r_trend + self.k_r * (r - self.r_trend) } else { r };
         // T_CL = fmaf(invTempCo, (Rw - Rshunt)/(R_cal - Rshunt) - 1, T_cal) in
         // Float32, Rw = RdcScale * R_s, the logged window resistance (rig
@@ -1078,6 +1111,9 @@ impl Cl {
                 let honest = (self.cal_r - self.rshunt as f64) / (self.inv_temp_co as f64 * self.rdc_scale);
                 if slope < -TREND_SLOPE_FRAC * honest {
                     self.implausible = true;
+                } else {
+                    // a full ring judged honest: the trend is qualified again
+                    self.requalify = false;
                 }
             }
         }
@@ -1088,9 +1124,10 @@ impl Cl {
     }
 
     /// The correction may relax the limit: never while capped, never after
-    /// the plausibility guard has tripped.
+    /// the plausibility guard has tripped, never while a post-gap trend is
+    /// re-qualifying.
     fn relax_allowed(&self) -> bool {
-        self.relax && !self.implausible
+        self.relax && !self.implausible && !self.requalify
     }
 
     /// Per thermal update: the smoothed corrected limit for `base`.
@@ -1102,21 +1139,27 @@ impl Cl {
             self.fresh = false;
             self.guard(t_ol, driven);
         }
-        // a tripped guard drops any relaxation at once (TlimAdj -> 0)
-        if self.implausible {
+        // a measurement older than one window (plus this update) is stale:
+        // only a fresh T_CL relaxes (the raw target returns to the base at
+        // once; the smoother then decays with TlimErrDecayTime, the
+        // reference law), and the guard only runs on accepted windows. The
+        // age advances while the limit is held below too: a second gap
+        // during a re-qualification must restart the trend again, not let
+        // the next burst share a ring with the one before the gap.
+        if self.active {
+            self.age = self.age.saturating_add(self.upd);
+            if self.age > self.window.saturating_add(self.upd) {
+                self.valid = false;
+            }
+        }
+        // a tripped guard drops any relaxation at once (TlimAdj -> 0), and
+        // so does a trend that restarted after a gap until it re-qualifies
+        if self.implausible || self.requalify {
             self.limit_s = base;
             return base;
         }
         if !self.active {
             return base;
-        }
-        // a measurement older than one window (plus this update) is stale:
-        // only a fresh T_CL relaxes (the raw target returns to the base at
-        // once; the smoother then decays with TlimErrDecayTime, the
-        // reference law), and the guard only runs on accepted windows
-        self.age = self.age.saturating_add(self.upd);
-        if self.age > self.window.saturating_add(self.upd) {
-            self.valid = false;
         }
         // max/min, not clamp: a NaN error falls back to the plain base.
         let relax = if self.relax_allowed() { (t_ol - self.t_cl).max(0.0).min(self.cap) } else { 0.0 };
@@ -1286,7 +1329,15 @@ struct Chan {
     /// A non-finite program sample in the current thermal update: the rest
     /// of the update gets the meter-failure 20 dB.
     meter_failed: bool,
-    elec: f64,
+    /// The modelled volts at full scale into the coil: the blob's
+    /// `loaded_amp_gain_full` times the host's drive scale
+    /// ([`Unit::set_drive_scale`]).
+    loaded_amp_gain: f32,
+    /// `ag * Reb / (Reb + series)` from the parameters: the operating point
+    /// at the amps' 0 dB volume.
+    loaded_amp_gain_full: f32,
+    inv_reb: f32,
+    frame_recip: f32,
     headroom2: f64,
     safe: SafeTlim,
     headroom_c: f64,
@@ -1302,8 +1353,8 @@ struct Chan {
     p_prev: f64,
     p_ff_prev: f64,
     /// Post-gain coil drive (before the pilot) and pre-gain drive.
-    acc: dsp::LaneAcc,
-    acc_in: dsp::LaneAcc,
+    acc: dsp::PowerAcc,
+    acc_in: dsp::PowerAcc,
     sense: Option<(usize, usize)>,
     vi_scale: f64,
     acc_vi: dsp::LaneAcc,
@@ -1352,6 +1403,18 @@ impl Chan {
         self.out_of_range = false;
         self.vi_power = f64::NAN;
     }
+}
+
+/// The open-loop meter's final association. The sum and electrical inputs
+/// are Float32 values, but the products are evaluated in Float64 and rounded
+/// once to Float32 for the model state.
+#[inline]
+fn open_loop_power(sum_sq: f32, loaded_amp_gain: f32, inv_reb: f32, frame_recip: f32) -> f64 {
+    let mut p = loaded_amp_gain as f64 * loaded_amp_gain as f64;
+    p *= inv_reb as f64;
+    p *= frame_recip as f64;
+    p *= sum_sq as f64;
+    (p as f32) as f64
 }
 
 /// The release hold of the ordinary candidate (rig law 5): when the fresh
@@ -1510,6 +1573,38 @@ impl Unit {
     pub fn lookahead_frames(&self) -> usize {
         self.run.as_ref().map_or(0, |r| r.look)
     }
+    /// The drive scale the model runs at (1: the blob's own operating
+    /// point). See [`Unit::set_drive_scale`].
+    pub fn drive_scale(&self) -> f32 {
+        self.run.as_ref().and_then(|r| r.ch.first()).map_or(1.0, |c| {
+            if c.loaded_amp_gain_full > 0.0 {
+                c.loaded_amp_gain / c.loaded_amp_gain_full
+            } else {
+                1.0
+            }
+        })
+    }
+    /// The amps run `k` (0 < k <= 1) of the operating point the parameters
+    /// were compiled for: a kernel gain cap below the amps' 0 dB volume
+    /// (a kernel "Speaker Protection Gain Cap" control, as on the J804).
+    /// Every channel's modelled volts at full scale is the blob's `ag`
+    /// operating point times `k`,
+    /// so the open-loop power is exact under the cap (without this the
+    /// model overestimates it, which only protects more). Returns true. `k` is
+    /// clamped to [`MIN_DRIVE_SCALE`]..1; anything else (non-finite, <= 0)
+    /// is 1, the blob's own operating point, which only overestimates the
+    /// power. At 1 the arithmetic is the reference's, bit for bit. The
+    /// thermal state is kept: a scale change never cools the model.
+    /// Real-time safe; takes effect at the next thermal update.
+    pub fn set_drive_scale(&mut self, k: f32) -> bool {
+        let k = if k.is_finite() && k > 0.0 { k.clamp(MIN_DRIVE_SCALE, 1.0) } else { 1.0 };
+        if let Some(run) = self.run.as_mut() {
+            for c in run.ch.iter_mut() {
+                c.loaded_amp_gain = if k == 1.0 { c.loaded_amp_gain_full } else { c.loaded_amp_gain_full * k };
+            }
+        }
+        true
+    }
     /// The accepted program-to-sense delay, in frames.
     pub fn sense_delay(&self) -> Option<u32> {
         self.run.as_ref().and_then(|r| r.estimator.delay())
@@ -1646,19 +1741,26 @@ impl Run {
             };
             // the series resistance includes the amplifier output
             // resistance, fractional and unrounded (spec 12)
-            let (reb, series, ag) = (c.reb_ref as f64, c.rshunt as f64 + c.rampout as f64, c.ag as f64);
+            let series = c.rshunt + c.rampout;
+            let loaded_amp_gain = c.ag * c.reb_ref / (c.reb_ref + series);
             let ff_factor = c.thermal_ff_speedup_factor as f64;
             let ff_on = ff_factor > 0.0;
             let ff_tau = if ff_on { c.thermal_ff_speedup_factor * c.tau_tvc } else { c.tau_tvc };
             let dt32 = upd as f32 / p.sample_rate as f32;
             let ff = Thermal::new(c.t_sett_vc, ff_tau, dt32);
-            let (tvc, tmg) = (c.t_sett_vc as f64, c.t_sett_mg as f64);
-            // hot fallback: the steady-state split at the ordinary limit
+            // hot fallback: the steady-state split at the ordinary limit, in
+            // the reference's Float32 arithmetic, left to right: `(Tlim -
+            // ambient) * T_sett / (T_sett_vc + T_sett_mg)` per node (the
+            // macOS bit-8 controller record of an AID9 hot start: coil and
+            // feed-forward nodes exact from the first update with this
+            // order, one ulp high on every update with the f64 split)
             let seed = if cold {
                 (0.0, 0.0, 0.0)
             } else {
-                let p0 = (c.temperature_limit as f64 - ambient) / (tvc + tmg);
-                (p0 * tvc, p0 * tmg, p0 * tvc)
+                let rise = c.temperature_limit - p.thermal_ambient_temp;
+                let sum = c.t_sett_vc + c.t_sett_mg;
+                let vc = rise * c.t_sett_vc / sum;
+                (vc as f64, (rise * c.t_sett_mg / sum) as f64, vc as f64)
             };
             let headroom = if c.pilot_tone_enabled != 0 { 1.0 - pilot_amplitude(c.pilot_ampl_hi_db) } else { 1.0 };
             let pilot_cfg = c.pilot_tone_enabled != 0
@@ -1671,7 +1773,10 @@ impl Run {
                 headroom,
                 scratch: vec![0.0; MODEL_SCRATCH],
                 meter_failed: false,
-                elec: ag * ag * reb / ((reb + series) * (reb + series)),
+                loaded_amp_gain,
+                loaded_amp_gain_full: loaded_amp_gain,
+                inv_reb: 1.0 / c.reb_ref,
+                frame_recip: 1.0 / upd as f32,
                 headroom2: (headroom as f64) * (headroom as f64),
                 safe: SafeTlim::new(c.temperature_limit, p.thermal_safe_tlim, p.thermal_safe_tlim_offset, safe_init),
                 headroom_c: c.hard_temp_limit_headroom as f64,
@@ -1682,8 +1787,8 @@ impl Run {
                 seed,
                 p_prev: 0.0,
                 p_ff_prev: 0.0,
-                acc: dsp::LaneAcc::new(),
-                acc_in: dsp::LaneAcc::new(),
+                acc: dsp::PowerAcc::new(),
+                acc_in: dsp::PowerAcc::new(),
                 sense: if c.ignore_telemetry != 0 { None } else { Some((c.sense_i as usize, c.sense_v as usize)) },
                 vi_scale: c.imon_scale as f64 * c.vmon_scale as f64,
                 acc_vi: dsp::LaneAcc::new(),
@@ -1888,12 +1993,12 @@ impl Run {
         let mut hard_t = [1.0f64; MAX_CHANNELS];
         for c in self.ch.iter_mut() {
             c.meter_failed = false;
-            let p = c.elec * c.acc.total() / n;
+            let p = open_loop_power(c.acc.total(), c.loaded_amp_gain, c.inv_reb, c.frame_recip);
             c.acc.clear();
             c.p_model = p;
             c.vc.step(p, c.p_prev);
             c.mg.step(p, c.p_prev);
-            let mut p_ff = c.elec * c.acc_in.total() / n;
+            let mut p_ff = open_loop_power(c.acc_in.total(), c.loaded_amp_gain, c.inv_reb, c.frame_recip);
             if PDRV_WITH_HEADROOM {
                 p_ff *= c.headroom2;
             }
@@ -1956,13 +2061,19 @@ impl Run {
             }
         }
         for (gi, g) in self.groups.iter_mut().enumerate() {
-            let t = ff_t[gi];
-            let k = if t < g.g { self.k_attack } else { self.k_release };
-            g.g += k * (t - g.g);
+            // Float32 state and arithmetic, `g + k * (t - g)` (the macOS
+            // bit-8 controller record: this law reproduces every selected
+            // gain from the previous one and the candidates, 10461/10461
+            // updates on both AID9 groups; the f64 state it replaces drifts
+            // off by an ulp within seconds whenever the gain moves)
+            let t = ff_t[gi] as f32;
+            let g32 = g.g as f32;
+            let k = (if t < g32 { self.k_attack } else { self.k_release }) as f32;
+            let next = g32 + k * (t - g32);
             // the smoother's state is the selected minimum (spec 6)
-            let sel = min_nan(g.g, hard_t[gi]);
-            g.g = sel;
-            g.sel = sel as f32;
+            let sel = min_nan(next as f64, hard_t[gi]) as f32;
+            g.g = sel as f64;
+            g.sel = sel;
         }
         let complete = self.sums.complete
             && !self.sense_bad
@@ -2119,6 +2230,7 @@ impl ProtectionUnit for Unit {
                 Some(cl) => {
                     s.cl_temp_c = cl.t_cl as f32;
                     s.closed_loop = true;
+                    s.cl_fresh = cl.valid as u8;
                     s.sense_v_ms = cl.last_pv;
                     s.sense_i_ms = cl.last_pi;
                     s.sense_r_ohm = cl.r_window;
@@ -2185,8 +2297,8 @@ impl ProtectionUnit for Unit {
         }
         let k = 1.0 - run.k_release;
         for (gi, grp) in run.groups.iter_mut().enumerate() {
-            let v = release_toward_unity(g[gi], k, updates);
-            *grp = Group { g: v, sel: v as f32, z1: v as f32, z2: v as f32 };
+            let v = release_toward_unity(g[gi], k, updates) as f32;
+            *grp = Group { g: v as f64, sel: v, z1: v, z2: v };
         }
         run.curve.iter_mut().for_each(|v| *v = 1.0);
         true
@@ -2219,8 +2331,8 @@ mod fault_tests {
             thermal_safe_tlim_time_min: 10.0,
             ..Params::default()
         };
-        for c in 0..2 {
-            p.ch[c] = ChannelParams {
+        for (c, ch) in p.ch[..2].iter_mut().enumerate() {
+            *ch = ChannelParams {
                 source: c as u32,
                 t_sett_vc: 20.0,
                 t_sett_mg: 10.0,

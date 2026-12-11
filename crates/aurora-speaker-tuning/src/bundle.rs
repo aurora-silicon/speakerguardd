@@ -235,8 +235,8 @@ impl Bundle {
     }
 
     /// Development only: an `AID<n>` folder read in place from a macOS
-    /// `Tunings` directory, plus its `DeviceDSPDatabase.plist` entry if the
-    /// directory has one.  Nothing is verified.
+    /// `Tunings` directory, plus its `DeviceDSPDatabase.plist` and
+    /// `Config/AID<n>.plist` if the directory has them.  Nothing is verified.
     pub fn from_tunings_root(root: &Path, acoustic_id: u32) -> Result<Bundle> {
         let aid = format!("AID{acoustic_id}");
         let base = root.join(&aid);
@@ -261,6 +261,13 @@ impl Bundle {
         if db.is_file() {
             files.insert(DSP_DATABASE.to_string(), std::fs::read(&db).map_err(|e| io(&db, e))?);
         }
+        // The device configuration (the speaker volume range), as the
+        // installer collects it.
+        let config = format!("Config/{aid}.plist");
+        let cpath = root.join(&config);
+        if cpath.is_file() {
+            files.insert(config, std::fs::read(&cpath).map_err(|e| io(&cpath, e))?);
+        }
         let manifest = Manifest {
             source: Source::Collector,
             acoustic_id,
@@ -275,6 +282,9 @@ impl Bundle {
             files: Vec::new(),
             shared: Vec::new(),
             mask_lattice: None,
+            param_fill: None,
+            param_fill_unit_versions: Vec::new(),
+            buzzkill_quadrature: None,
         };
         Ok(Bundle { manifest, files, source: root.to_owned(), verified: false, unlisted: Vec::new() })
     }
@@ -335,5 +345,10 @@ impl Bundle {
     /// The lsm2 masker lattice's bytes, when the manifest lists it.
     pub fn mask_lattice(&self) -> Option<&[u8]> {
         self.manifest.mask_lattice.as_ref().and_then(|r| self.file(&r.path))
+    }
+
+    /// The BuzzKill quadrature matrix's bytes, when the manifest lists it.
+    pub fn buzzkill_quadrature(&self) -> Option<&[u8]> {
+        self.manifest.buzzkill_quadrature.as_ref().and_then(|r| self.file(&r.path))
     }
 }

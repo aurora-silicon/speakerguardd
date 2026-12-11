@@ -66,6 +66,14 @@ pub struct Stage {
     pub state: Option<ParamState>,
     /// Preset keys beyond the saved state (unit-specific dictionaries).
     pub preset_extra_keys: Vec<String>,
+    /// Unit-specific ClassInfo values. Kept out of dumps: consumers expose
+    /// only fields they have validated and interpreted.
+    #[serde(skip)]
+    pub preset_extra: crate::plist::Dict,
+    /// Properties the property strip sets on this box.
+    pub strip_properties: Vec<crate::strip::Property>,
+    /// Parsed files named by `Path` properties on this box.
+    pub property_files: Vec<PropertyFile>,
     pub before_protection: bool,
 }
 
@@ -142,6 +150,10 @@ pub struct Tuning {
     pub aid: String,
     pub acoustic_id: u32,
     pub macos_build: Option<String>,
+    /// The build whose laws compile this tuning and whose parity block
+    /// checks it: the reference (25G83) when the speaker files equal
+    /// 25G83's, else `macos_build` ([`crate::reference`]).
+    pub law_build: Option<String>,
     /// The collecting Mac's board and unit ID, from the manifest
     /// ([`crate::manifest::Manifest::board`], [`crate::manifest::Manifest::unit_id`]).
     pub board: Option<String>,
@@ -157,6 +169,8 @@ pub struct Tuning {
     pub refusals: Vec<crate::error::Diagnostic>,
     pub selection: Selection,
     pub graph_name: Option<String>,
+    pub lsid: Option<crate::lsid::Companion>,
+    pub eliminated_controls: Vec<String>,
     /// Boxes in processing order.
     pub chain: Vec<Stage>,
     pub protection: Protection,
@@ -166,7 +180,18 @@ pub struct Tuning {
     /// dumps; `mask_lattice_present` says whether it is there.
     #[serde(skip)]
     pub mask_lattice: Option<[u32; crate::lattice::ENTRIES]>,
+    /// The BuzzKill detector's quadrature matrix from the bundle (or the
+    /// development override), validated ([`crate::buzzmatrix`]); `None`
+    /// when there is none. Kept out of dumps.
+    #[serde(skip)]
+    pub buzzkill: Option<crate::buzzmatrix::Matrix>,
     pub mask_lattice_present: bool,
+    /// Private owner-local missing records; excluded from tuning dumps.
+    #[serde(skip)]
+    pub lsm2_param_fill: Option<Vec<(u32, f32)>>,
+    /// The speaker volume control's dB range from the bundle's device
+    /// configuration ([`crate::hal_volume`]); `None` keeps the cubic law.
+    pub volume_range: Option<crate::hal_volume::VolumeRange>,
     #[serde(skip)]
     pub graph: Graph,
 }
@@ -179,6 +204,10 @@ pub struct Options {
     /// The speaker ID the loader exported into the device tree
     /// ([`crate::machine::speaker_id`]), used when the manifest has none.
     pub device_tree_speaker_id: Option<u32>,
+    /// A BuzzKill quadrature matrix for trees without an installer bundle
+    /// (rigs, the parity gate): [`crate::buzzmatrix::from_env`]. A bundle's
+    /// own matrix wins.
+    pub buzzkill_matrix: Option<crate::buzzmatrix::Matrix>,
 }
 
 /// The speaker ID for selection: the override, then the manifest, then the
@@ -216,6 +245,28 @@ fn out_channels(g: &Graph, node: &str) -> Option<u32> {
         .map(|c| c as u32)
 }
 
+fn property_files(
+    b: &Bundle,
+    properties: &[crate::strip::Property],
+    box_name: &str,
+    diags: &mut Diagnostics,
+) -> Result<Vec<PropertyFile>> {
+    let mut files = Vec::new();
+    for sp in properties {
+        if let PropValue::Path(p) = &sp.value {
+            let rel = bundle_path(b, p)?;
+            let bytes = need(b, &rel, &format!("{box_name} property {} file", sp.number))?;
+            let (value, _) = crate::plist::parse(bytes).map_err(|e| Error::plist(&rel, e))?;
+            let keys = value.as_dict().map(|d| d.keys().map(str::to_string).collect()).unwrap_or_default();
+            files.push(PropertyFile { number: sp.number, path: rel, keys, value });
+        }
+    }
+    if !files.is_empty() {
+        diags.info("box-property-files", box_name, format!("loaded {} property-list sidecar(s)", files.len()));
+    }
+    Ok(files)
+}
+
 fn link(l: &dspg::Link) -> GraphLink {
     GraphLink { name: l.name.clone(), id: l.target.id.value(), rest: l.target.rest.clone() }
 }
@@ -240,7 +291,7 @@ impl Tuning {
         }
         versions::check(b.manifest.macos_build.as_deref(), diags);
         let (speaker_id, speaker_id_source) = resolve_speaker_id(b, opts)?;
-        let sel = select::speaker_chain(b, speaker_id, diags)?;
+        let sel = select::speaker_chain(b, speaker_id, speaker_id_source == Some("override"), diags)?;
 
         let gtext = std::str::from_utf8(need(b, &sel.graph, "graph")?)
             .map_err(|_| Error::format(&sel.graph, "graph is not UTF-8 text"))?;
@@ -258,6 +309,15 @@ impl Tuning {
             Some(p) => Some(PropStrip::parse(need(b, p, "property strip")?, p)?),
             None => None,
         };
+
+        let eliminated_controls = crate::lsid::eliminate_dbcontrol(&graph, &strip, props.as_ref())?;
+        for name in &eliminated_controls {
+            diags.info(
+                "dbcontrol-eliminated",
+                name,
+                "zero audio/control/parameter/property connectivity proven; orphan eliminated",
+            );
+        }
 
         // The protection unit: exactly one known protection box.
         let prot: Vec<(&dspg::GraphBox, UnitKind)> = graph
@@ -310,6 +370,9 @@ impl Tuning {
                     format!("{name}: AudioUnit box has no preset in the strip"),
                 );
             }
+            let stage_properties =
+                props.as_ref().and_then(|p| p.get(name)).map(|p| p.properties.clone()).unwrap_or_default();
+            let stage_property_files = property_files(b, &stage_properties, name, diags)?;
             chain.push(Stage {
                 name: name.clone(),
                 kind: kindtxt,
@@ -321,6 +384,9 @@ impl Tuning {
                 preset_name: effect.and_then(|e| e.preset.name.clone()),
                 state: effect.map(|e| e.preset.state.clone()),
                 preset_extra_keys: effect.map(|e| e.preset.extra_keys()).unwrap_or_default(),
+                preset_extra: effect.map(|e| e.preset.extra.clone()).unwrap_or_default(),
+                strip_properties: stage_properties,
+                property_files: stage_property_files,
                 before_protection: i < ppos,
             });
         }
@@ -341,6 +407,10 @@ impl Tuning {
         }
 
         let lanes = analysis::lanes_into(&graph, &Endpoint { node: pbox.name.clone(), port: 0 })?;
+        let lsid = crate::lsid::load(&graph, &strip, &pbox.name, lanes.len(), diags)?;
+        if lsid.is_some() && kind != UnitKind::Lsm2 {
+            return Err(Error::format("lsid", "estimator companion requires LSM2"));
+        }
         let block_size = wire_into(&graph, &pbox.name, 0)
             .and_then(|w| graph.wire_format(w))
             .and_then(|f: &FormatSpec| f.block_size.as_ref())
@@ -359,7 +429,7 @@ impl Tuning {
         let params = graph.param_links.iter().filter(|l| l.target.node == pbox.name).map(link).collect();
         let properties = graph.property_links.iter().filter(|l| l.target.node == pbox.name).map(link).collect();
         let pprops = props.as_ref().and_then(|p| p.get(&pbox.name));
-        let strip_properties = pprops.map(|p| p.properties.clone()).unwrap_or_default();
+        let strip_properties = chain[ppos].strip_properties.clone();
 
         let spp3 = if kind == UnitKind::Spp3 {
             let path = match pprops.and_then(|p| p.property(PROP_SPP3_SIDECAR)) {
@@ -413,7 +483,7 @@ impl Tuning {
             }
             Some(s)
         } else {
-            if kind == UnitKind::Atsp || kind == UnitKind::Lsm2 {
+            if kind == UnitKind::Lsm2 {
                 diags.info(
                     "params-raw-ids",
                     &pbox.name,
@@ -423,24 +493,9 @@ impl Tuning {
             None
         };
 
-        let mut property_files = Vec::new();
-        for sp in &strip_properties {
-            if let PropValue::Path(p) = &sp.value {
-                let rel = bundle_path(b, p)?;
-                let bytes = need(b, &rel, &format!("property {} file", sp.number))?;
-                let (value, _) = crate::plist::parse(bytes).map_err(|e| Error::plist(&rel, e))?;
-                let keys = value.as_dict().map(|d| d.keys().map(str::to_string).collect()).unwrap_or_default();
-                if sp.number != PROP_SPP3_SIDECAR {
-                    diags.info(
-                        "protection-property-file",
-                        &rel,
-                        format!("property {} names this file; TODO(SPEC) its meaning", sp.number),
-                    );
-                }
-                property_files.push(PropertyFile { number: sp.number, path: rel, keys, value });
-            }
-        }
+        let property_files = chain[ppos].property_files.clone();
 
+        let volume_range = crate::hal_volume::speaker_range(b, diags);
         let spts = match b.spts() {
             Some(bytes) => Some(spts::decode(bytes, crate::manifest::SPTS_NAME, diags)?),
             None => {
@@ -472,6 +527,19 @@ impl Tuning {
         // The masker lattice: checked again with the installer's rule.  A
         // listed lattice that fails it makes the tuning unsafe to run; an
         // absent one leaves lsm2 without masking credit.
+        // The BuzzKill matrix: checked again with the installer's rule. A
+        // listed matrix that fails it is an error; an absent one leaves Buzz
+        // boxes uncompiled (the voicing reports a gap).
+        let buzzkill = match b.buzzkill_quadrature() {
+            Some(bytes) => match crate::buzzmatrix::parse(bytes) {
+                Ok(m) => Some(m),
+                Err(e) => {
+                    diags.error("buzzkill-matrix-invalid", crate::buzzmatrix::NAME, e.to_string());
+                    None
+                }
+            },
+            None => opts.buzzkill_matrix,
+        };
         let mask_lattice = match b.mask_lattice() {
             Some(bytes) => match crate::lattice::parse(bytes) {
                 Ok(l) => Some(l),
@@ -493,10 +561,28 @@ impl Tuning {
             }
         };
 
+        let lsm2_param_fill = if kind == UnitKind::Lsm2 {
+            match &b.manifest.param_fill {
+                Some(record) => {
+                    let bytes = need(b, &record.path, "lsm2 fill")?;
+                    let saved = peffect
+                        .preset
+                        .state
+                        .global()
+                        .ok_or_else(|| Error::format(crate::param_fill::NAME, "no global lsm2 state"))?;
+                    crate::param_fill::read(bytes, b, &sel.strip, saved)?
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+
         Ok(Tuning {
             aid: b.manifest.aid.clone(),
             acoustic_id: b.manifest.acoustic_id,
             macos_build: b.manifest.macos_build.clone(),
+            law_build: crate::reference::law_build(&b.manifest.aid, &b.files, b.manifest.macos_build.as_deref()),
             board: b.manifest.board.clone(),
             unit_id: b.manifest.unit_id.clone(),
             verified: b.verified,
@@ -504,6 +590,8 @@ impl Tuning {
             speaker_id_source,
             refusals: Vec::new(),
             graph_name: graph.name.clone(),
+            lsid,
+            eliminated_controls,
             selection: sel,
             chain,
             protection: Protection {
@@ -523,7 +611,10 @@ impl Tuning {
             },
             spts,
             mask_lattice_present: mask_lattice.is_some(),
+            lsm2_param_fill,
+            volume_range,
             mask_lattice,
+            buzzkill,
             graph,
         })
     }

@@ -39,6 +39,16 @@ pub fn s(x: &str) -> Value {
     Value::String(x.to_string())
 }
 
+/// The fixture speaker volume range's floor: synthetic, not any Mac's.
+pub const FIXTURE_VOLUME_MIN_DB: f64 = -48.5;
+
+/// A device configuration (`Config/AID<n>.plist`) whose speaker states a
+/// volume range of `[min_db, 0]`.
+pub fn device_config(min_db: f64) -> Value {
+    let params = dict(vec![("OutputVolumeMax", i(0)), ("OutputVolumeMin", r(min_db))]);
+    dict(vec![("DSP Devices", dict(vec![("Built-in Speaker", dict(vec![("Parameters", params)]))]))])
+}
+
 /// A four-channel graph: stereo duplicated to [L, L, R, R] lanes, permuted
 /// to [L, R, L, R] before the protection unit, with an 8-channel telemetry
 /// bus through a converter.  Names are this test's own.
@@ -54,7 +64,7 @@ in in
 in sense
 out out
 box Guard nfnp 1 1
-box Eq (aufx tst1) 1 1
+box Eq (aufx vrq2) 1 1
 box Spl split 1 2
 box Up join 4 1
 box Mid split 1 4
@@ -151,7 +161,7 @@ pub fn strip_with_state(unit: &str, state: &ParamState) -> Vec<u8> {
         Value::Array(vec![dict(vec![(
             "effects",
             Value::Array(vec![
-                effect("Eq", "tst1", preset("tst1", "eq_test", &eq)),
+                effect("Eq", "vrq2", preset("vrq2", "eq_test", &eq)),
                 builtin_effect,
                 effect("Prot", unit, preset(unit, "prot_test", state)),
             ]),
@@ -334,7 +344,7 @@ pub fn spp3_files(channels: usize) -> BTreeMap<String, Vec<u8>> {
     f.insert(format!("{AID}/DSP/Strips/builtin_speaker_out_general.propstrip"), propstrip(&sc));
     f.insert(format!("{AID}/DSP/Strips/{sc}"), binary::write(&sidecar_value(channels)));
     f.insert("DeviceDSPDatabase.plist".into(), database(&[(65535, "builtin_speaker_out_general.austrip")]));
-    f.insert(format!("Config/{AID}.plist"), binary::write(&dict(vec![])));
+    f.insert(format!("Config/{AID}.plist"), binary::write(&device_config(FIXTURE_VOLUME_MIN_DB)));
     let recs: Vec<(FourCc, u16, u16)> =
         (0..channels).map(|c| (FourCc::from_str_exact(&format!("spA{c}")).unwrap(), 3000 + c as u16, 3100)).collect();
     f.insert("speaker-thiele-small.bin".into(), spts::encode(&recs, 0xBEEF));
@@ -343,6 +353,22 @@ pub fn spp3_files(channels: usize) -> BTreeMap<String, Vec<u8>> {
 
 /// Bundle path of the installer's lsm2 masker lattice.
 pub const LATTICE: &str = "lsm2-mask-lattice.bin";
+/// The installer's BuzzKill quadrature matrix file.
+pub const BUZZKILL: &str = "buzzkill-quadrature.bin";
+
+/// Made-up sections with the matrix's structure only (not macOS's values).
+pub fn synthetic_buzzkill() -> [[f32; 5]; 4] {
+    [
+        [0.25, -0.5, 1.0, 0.125, 0.25],
+        [0.375, -0.25, 1.0, -0.25, 0.375],
+        [0.75, 0.5, 1.0, 0.5, -0.125],
+        [1.125, -1.875, 0.875, -1.75, 0.8125],
+    ]
+}
+
+pub fn buzzkill_bytes(m: &[[f32; 5]; 4]) -> Vec<u8> {
+    m.iter().flatten().flat_map(|v| v.to_le_bytes()).collect()
+}
 
 /// A synthetic lsm2 masker lattice (not the macOS one): the 64 single bins,
 /// then 36 evenly widening ends up to 321, as 100 little-endian u64.
@@ -397,9 +423,30 @@ pub fn manifest_json_ident(
             sha256_hex(d)
         )
     });
+    let fill_name = aurora_speaker_tuning::param_fill::NAME;
+    let fill = files.get(fill_name).map_or(String::new(), |d| {
+        let data: serde_json::Value = serde_json::from_slice(d).unwrap();
+        let mut versions: Vec<_> =
+            data["presets"].as_array().unwrap().iter().map(|p| p["unit_version"].as_u64().unwrap()).collect();
+        versions.sort_unstable();
+        versions.dedup();
+        let field = serde_json::json!({"path": fill_name, "bytes": d.len(), "sha256": sha256_hex(d),
+            "version": aurora_speaker_tuning::param_fill::VERSION, "format": aurora_speaker_tuning::param_fill::FORMAT,
+            "aid": data["aid"], "macos_build": data["macos_build"], "unit_id": data["unit_id"],
+            "unit_versions": versions});
+        format!(",\"lsm2_param_fill\":{field}")
+    });
+    // The installer's BuzzKill matrix record, when the files hold one.
+    let buzzkill = files.get(BUZZKILL).map_or(String::new(), |d| {
+        format!(
+            r#","buzzkill_quadrature":{{"path":"{BUZZKILL}","bytes":{},"sha256":"{}","version":1,"format":"f32le-sos4-output-major","sections":4}}"#,
+            d.len(),
+            sha256_hex(d)
+        )
+    });
     let list: Vec<String> = files
         .iter()
-        .filter(|(p, _)| *p != "speaker-thiele-small.bin" && *p != LATTICE)
+        .filter(|(p, _)| *p != "speaker-thiele-small.bin" && *p != LATTICE && *p != fill_name && *p != BUZZKILL)
         .map(|(p, d)| rec(p, d))
         .collect();
     let count = files.keys().filter(|p| p.starts_with(&format!("{AID}/"))).count();
@@ -410,7 +457,7 @@ pub fn manifest_json_ident(
         r#"{{"schema":2,"kind":"aurora-audio-tuning","source_file_count":{count},"complete":true,
 "acoustic_id":{ACOUSTIC_ID},"aid":"{AID}","macos_build":"{build}",
 "speaker_thiele_small":{},"device_dsp_database":"DeviceDSPDatabase.plist","config":"Config/{AID}.plist",
-"files":[{}],"based_on":"test"{spid}{ident}{lattice}}}"#,
+"files":[{}],"based_on":"test"{spid}{ident}{lattice}{fill}{buzzkill}}}"#,
         spts.unwrap_or_else(|| "null".into()),
         list.join(",")
     )
@@ -441,4 +488,100 @@ pub fn write_dir(dir: &Path, files: &BTreeMap<String, Vec<u8>>, manifest: &str) 
         std::fs::write(full, d).unwrap();
     }
     std::fs::write(dir.join("manifest.json"), manifest).unwrap();
+}
+
+/// A representable synthetic LSM2 model (generated values only) for eight
+/// lanes: every mechanism the engine runs, nothing it would refuse.
+#[allow(dead_code)]
+pub fn lsm2_model(m: &mut BTreeMap<u32, f32>) {
+    use aurora_speaker_tuning::compile::lsm2_ids as id;
+    m.insert(id::ENABLE_CLOSED_LOOP_TEMPERATURE, 0.0);
+    m.insert(id::BYPASS_SYS_ID, 1.0);
+    // type-A PilotToneAmplitude_dB: the peak axis reserves it
+    m.insert(1024 + 2, -40.0);
+    for c in 0..8 {
+        m.insert(id::CH_TUNING + c, 0.0);
+        m.insert(id::CH_SPEAKER_TYPE + c, 0.0);
+    }
+    for mgr in 0..5 {
+        for ty in 0..3 {
+            for k in 0..37 {
+                m.insert(id::model(mgr, ty, k), 0.0);
+            }
+            let set = |m: &mut BTreeMap<u32, f32>, k, v| {
+                m.insert(id::model(mgr, ty, k), v);
+            };
+            set(m, id::M_RDC, 5.0 + mgr as f32);
+            set(m, id::M_ENABLE_RES1, 1.0);
+            set(m, id::M_BL, 0.9);
+            set(m, id::M_MMS_G, 0.3);
+            set(m, id::M_RMS, 0.2);
+            set(m, id::M_KMS, 1500.0 + 10.0 * mgr as f32);
+        }
+    }
+    for ty in 0..3 {
+        for (k, v) in [(id::T_RTH_VC, 30.0), (id::T_TAU_VC, 3.0), (id::T_RTH_MG, 20.0), (id::T_TAU_MG, 80.0)] {
+            m.insert(id::thermal(ty, k), v);
+        }
+        m.insert(id::thermal(ty, id::T_AMBIENT), 45.0);
+        m.insert(id::thermal(ty, id::T_ENABLE), 1.0);
+    }
+    for k in 0..23 {
+        m.insert(id::controller(k), 1.0);
+    }
+    for (k, v) in [
+        (id::C_ATTACK, 4.0),
+        (id::C_FAST_RELEASE, 150.0),
+        (id::C_SLOW_RELEASE, 15000.0),
+        (id::C_LATENCY, 22.0 / 3.0),
+        (id::C_FILTERBANK_LATENCY, 10.0 / 3.0),
+        (id::C_LOOKAHEAD, 2.0 / 3.0),
+        (id::C_UNLINK_TEMPERATURE, 0.0),
+        (id::C_COMPENSATE_RESONATORS, 0.0),
+        (id::C_USE_FAST_PEAK, 0.0),
+    ] {
+        m.insert(id::controller(k), v);
+    }
+    for k in 0..37 {
+        m.insert(id::amp0(k), 0.0);
+    }
+    for j in 0..4 {
+        m.insert(id::amp0(id::A_TIME_SCALE + j), [0.01, 0.2, 2.0, 30.0][j as usize]);
+        m.insert(id::amp0(id::A_HARD_LIMIT + j), [50.0, 8.0, 3.0, 2.0][j as usize]);
+        m.insert(id::amp0(id::A_SOFT_LIMIT + j), 100.0);
+    }
+    m.insert(id::amp0(id::A_LOW_IDLE), 0.02);
+    m.insert(id::amp0(id::A_LOW_RATIO), 1.2);
+    m.insert(id::amp0(id::A_MAX_ATTENUATION), 4.0);
+    for c in 0..8 {
+        for k in 0..33 {
+            m.insert(id::channel(c, k), 1.0);
+        }
+        m.insert(id::channel(c, id::CH_VOLTS_FS), 11.89);
+        m.insert(id::channel(c, id::CH_PARASITIC), 0.2);
+        m.insert(id::channel(c, id::CH_DISPLACEMENT_LIMIT), 0.0005);
+        m.insert(id::channel(c, id::CH_TEMP_HARD), 130.0);
+        m.insert(id::channel(c, id::CH_TEMP_SOFT), 115.0);
+        m.insert(id::channel(c, id::CH_VELOCITY_LIMIT0), 0.5);
+        m.insert(id::channel(c, id::CH_MAX_VELOCITY_ATTEN), 18.0);
+        m.insert(id::channel(c, id::CH_MAX_TEMP_ATTEN), 10.0);
+        m.insert(id::channel(c, id::CH_TEMP_HEADROOM), 4.0);
+        m.insert(id::channel(c, id::CH_POWER_AMP_MODEL), 0.0);
+        m.insert(id::channel(c, id::CH_MASK_BAND_MIN), 8000.0);
+        m.insert(id::channel(c, id::CH_MASK_BAND_MAX), 12000.0);
+        m.insert(id::channel(c, id::CH_MASK_ATTACK), 0.01);
+        m.insert(id::channel(c, id::CH_MASK_RELEASE), 0.1);
+        m.insert(id::channel(c, id::CH_MASK_ATTACK_FAST_MS), 5.0);
+        m.insert(id::channel(c, id::CH_MASK_ATTACK_RANGE), 70.0);
+        m.insert(id::channel(c, id::CH_BANDWIDTH), 0.0);
+        for (j, v) in [0.5, 0.6, 0.9].into_iter().enumerate() {
+            m.insert(id::channel(c, id::CH_VELOCITY_LIMIT0 + j as u32), v);
+        }
+        for (j, v) in [10.0, 20.0, 30.0, 40.0].into_iter().enumerate() {
+            m.insert(id::channel(c, id::CH_MASK_ENERGY0 + j as u32), v);
+        }
+        for (j, v) in [60.0, 300.0, 650.0, 1600.0, 5000.0].into_iter().enumerate() {
+            m.insert(id::channel(c, id::CH_BAND_CENTER0 + j as u32), v);
+        }
+    }
 }

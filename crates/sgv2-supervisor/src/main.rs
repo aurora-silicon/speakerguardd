@@ -36,10 +36,15 @@
 //!   poll instead of at the next 10 ms tick (B2 measured 11.7 ms from XRUN
 //!   to release, 31.0 ms to the floor, on 0d7ee6c). An XRUN is now held
 //!   for the sink's recovery, up to the heartbeat bound (see `observe`).
+//! - With nothing playing (no grant, no demand) for half a second it goes
+//!   idle (see `pace`): the pollers read every second and the loop ticks
+//!   every 250 ms or when the helper renames a new report into place, and
+//!   the loop drops its frequency floor. A demand wakes everything to full
+//!   rate before it can lead to a grant.
 //! - Exits on losing ownership or any kernel error: closing the control file
 //!   withdraws protection at once.
 //!
-//! TODO(lane A): compile the blob from the bundle instead of `--params`.
+//! TODO(lane A, #209): compile the blob from the bundle instead of `--params`.
 
 #[cfg(target_os = "linux")]
 fn main() {
@@ -57,28 +62,55 @@ mod linux {
     use std::io::Read;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::Arc;
 
     use sgv2_lv2::page::{EnginePage, LAYOUT, MAGIC, PAGE_BYTES};
     use sgv2_supervisor::kernel::{Kernel, KernelError, Macaudio};
+    use sgv2_supervisor::lease::{Observation, Regrant};
     use sgv2_supervisor::machine::{blob_full_scales, board_from_compatible, Machine};
     use sgv2_supervisor::observe::{
         combine, helper_is, owner_to_tgid, parse_pcm_info, parse_pcm_status, parse_session, parse_tgid,
         speaker_pcm_problem, EngineState, EngineView, Observer, PcmInfo, PcmState, PcmView, SessionReport, SessionView,
     };
+    use sgv2_supervisor::pace::{self, Change, Pace, ReadyNote, Spell};
     use sgv2_supervisor::selfcheck;
     use sgv2_supervisor::supervise::{Event, Expect, Fatal, Supervisor};
 
     const TICK_NS: u64 = 10_000_000;
+    // The idle tick refreshes the engine page's Amps::Held word; keep it
+    // within half of AMPS_STALE_NS so pre-roll never sees an expired word.
+    const _: () = assert!(pace::IDLE_TICK_NS * 2 <= sgv2_lv2::page::AMPS_STALE_NS);
+    /// How long the speaker PCM runs before the plugin lets a wake's held
+    /// frames out: two quanta, about the lead macOS gives its speaker engine
+    /// before a client's first frame (1172 frames at 48 kHz,
+    /// traces/audio/20261111-m1pro-macos-speaker-wake).
+    const AMPS_SETTLE_FRAMES: u64 = 1024;
     const EX_CONFIG: i32 = 78;
     const EX_UNAVAILABLE: i32 = 69;
     /// The PCM reader's period.
     const PCM_POLL_NS: u64 = 1_000_000;
     /// A PCM snapshot whose read started longer ago than this is Unknown.
     const PCM_SNAPSHOT_MAX_NS: u64 = 12_000_000;
+    /// How long a status read blocked behind an open in progress reads as
+    /// Opening: no stream can start before that open returns, and the read
+    /// that follows it proves the owner at once. The J700's speaker PCM takes
+    /// ~190 ms to open (its first open after a grant).
+    const PCM_OPENING_MAX_NS: u64 = sgv2_supervisor::observe::OPENING_GRACE_NS;
     /// A helper liveness check older than this vouches for nothing.
-    const HELPER_CHECK_MAX_NS: u64 = 12_000_000;
+    ///
+    /// The checker thread runs every millisecond, so a helper that died is
+    /// seen dead within one poll, and a "dead" verdict counts at once
+    /// however fresh it is. This bound only decides how long an "alive"
+    /// verdict stands while the checker itself is late: under host load
+    /// (j414s, load 16-38) the checker can miss its slot, and at 12 ms the
+    /// report counted as absent, released a live grant and refused the
+    /// next starts. The report carries only the graph's links, the
+    /// carrier and the demand, and is itself accepted for up to
+    /// `SESSION_STALE_NS` (500 ms) from a live but slow helper; the engine
+    /// heartbeat, the PCM's state and owner and the kernel-side checks,
+    /// which protect the speakers, are unchanged. Half that report bound.
+    const HELPER_CHECK_MAX_NS: u64 = sgv2_supervisor::observe::SESSION_STALE_NS / 2;
     /// Waiting for the card: 50 ms doubling to 2 s.
     const BACKOFF_MIN_MS: u64 = 50;
     const BACKOFF_MAX_MS: u64 = 2_000;
@@ -107,6 +139,19 @@ mod linux {
         }
         let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
         selfcheck::parse(&text).map_err(|e| format!("{path}: {e}"))
+    }
+
+    /// The plugin's report on the sense binding, for the journal (`None`:
+    /// a plugin that does not report it).
+    fn sense_bound_words(state: u32) -> Option<&'static str> {
+        use sgv2_lv2::page::{SENSE_BOUND, SENSE_NO_COMPANION, SENSE_REFUSED, SENSE_UNBOUND};
+        match state {
+            SENSE_UNBOUND => Some("none"),
+            SENSE_BOUND => Some("bound to the LSID companion (its release gates still apply)"),
+            SENSE_NO_COMPANION => Some("not bound: the unit has no LSID companion"),
+            SENSE_REFUSED => Some("refused by the unit's LSID companion"),
+            _ => None,
+        }
     }
 
     struct Page(EnginePage);
@@ -146,18 +191,89 @@ mod linux {
     struct PcmSnapshot {
         state: AtomicU64,
         taken_ns: AtomicU64,
+        /// When the read in progress began, 0 between reads.
+        reading_ns: AtomicU64,
+    }
+
+    /// What the RT loop may take from the reader: the snapshot while it is
+    /// fresh; while a read has been blocked since right after a Closed
+    /// snapshot (the PCM's `/proc` status waits for an open in progress),
+    /// Opening for at most `PCM_OPENING_MAX_NS` (the observer then tolerates
+    /// the heartbeat pause the open causes); otherwise Unknown, which is no
+    /// proof. Before this, the first open after a grant (its status read
+    /// blocked ~190 ms on the J700) read as Unknown and released the grant
+    /// it had just given, and PipeWire's start hit the floor.
+    fn snapshot_view(state: PcmState, taken: u64, reading: u64, now: u64) -> PcmState {
+        if taken != 0 && now.saturating_sub(taken) <= PCM_SNAPSHOT_MAX_NS {
+            return state;
+        }
+        let opening = matches!(state, PcmState::Closed)
+            && taken != 0
+            && reading >= taken
+            && reading - taken <= PCM_SNAPSHOT_MAX_NS
+            && now.saturating_sub(reading) <= PCM_OPENING_MAX_NS;
+        if opening {
+            PcmState::Opening
+        } else {
+            PcmState::Unknown
+        }
     }
 
     /// The RT side: never touches /proc.
     struct PcmLatest(Arc<PcmSnapshot>);
     impl PcmView for PcmLatest {
         fn read(&mut self) -> PcmState {
+            let reading = self.0.reading_ns.load(Ordering::Acquire);
             let taken = self.0.taken_ns.load(Ordering::Acquire);
             let state = PcmState::unpack(self.0.state.load(Ordering::Acquire));
-            if taken == 0 || now_ns().saturating_sub(taken) > PCM_SNAPSHOT_MAX_NS {
-                return PcmState::Unknown;
+            snapshot_view(state, taken, reading, now_ns())
+        }
+    }
+
+    /// The pollers' pace, set by the loop: every millisecond, or every
+    /// `pace::IDLE_POLL_NS` while idle. Leaving idle stores `idle` false and
+    /// kicks both pollers' eventfds, so a poller asleep at the idle pace
+    /// reads at once.
+    struct PollPace {
+        idle: AtomicBool,
+        kick_pcm: i32,
+        kick_helper: i32,
+        /// The PCM reader's wake for the loop (an extra tick at once).
+        wake_loop: i32,
+    }
+
+    impl PollPace {
+        fn new() -> std::io::Result<Self> {
+            let fd = || {
+                // SAFETY: a plain eventfd, non-blocking and close-on-exec.
+                let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+                if fd < 0 {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(fd)
+                }
+            };
+            Ok(PollPace { idle: AtomicBool::new(false), kick_pcm: fd()?, kick_helper: fd()?, wake_loop: fd()? })
+        }
+
+        fn set_idle(&self, idle: bool) {
+            self.idle.store(idle, Ordering::Release);
+            if !idle {
+                let one: u64 = 1;
+                for fd in [self.kick_pcm, self.kick_helper] {
+                    // SAFETY: an eventfd we own; an 8-byte counter write.
+                    unsafe { libc::write(fd, (&one as *const u64).cast(), 8) };
+                }
             }
-            state
+        }
+
+        /// A poller's sleep after a read that began at `started`.
+        fn sleep(&self, started: u64, kick: i32) {
+            if self.idle.load(Ordering::Acquire) {
+                wait_until(started + pace::IDLE_POLL_NS, &[kick]);
+            } else {
+                sleep_until(started + PCM_POLL_NS);
+            }
         }
     }
 
@@ -172,11 +288,12 @@ mod linux {
         dir: String,
         subs: u32,
         out: Arc<PcmSnapshot>,
-        wake: i32,
         report: std::ffi::CString,
         uid: u32,
         live: Arc<HelperLive>,
+        pace: Arc<PollPace>,
     ) -> std::io::Result<()> {
+        let pace2 = pace.clone();
         std::thread::Builder::new().name("sgv2-pcm".into()).spawn(move || {
             // SCHED_FIFO 10, below the loop's 70: desktop load (SCHED_OTHER)
             // cannot starve the snapshots the loop needs every tick. A
@@ -186,7 +303,7 @@ mod linux {
             if unsafe { libc::sched_setscheduler(0, libc::SCHED_FIFO, &sp) } != 0 {
                 eprintln!("PCM reader: SCHED_FIFO unavailable; normal priority");
             }
-            let mut hbuf = String::with_capacity(1024);
+            no_frequency_floor();
             let paths: Vec<String> = (0..subs).map(|s| format!("{dir}/sub{s}/status")).collect();
             let mut buf = String::with_capacity(1024);
             let mut tbuf = String::with_capacity(2048);
@@ -194,6 +311,7 @@ mod linux {
             let mut last = PcmState::Closed;
             loop {
                 let started = now_ns();
+                out.reading_ns.store(started, Ordering::Release);
                 states.clear();
                 for p in &paths {
                     let st = if read_small(p, &mut buf) { parse_pcm_status(&buf) } else { PcmState::Unknown };
@@ -205,14 +323,31 @@ mod linux {
                 let now = combine(&states);
                 out.state.store(now.pack(), Ordering::Release);
                 out.taken_ns.store(started, Ordering::Release);
+                out.reading_ns.store(0, Ordering::Release);
                 if wakes(last, now) {
                     let one: u64 = 1;
                     // SAFETY: an eventfd we own; an 8-byte counter write.
-                    unsafe { libc::write(wake, (&one as *const u64).cast(), 8) };
+                    unsafe { libc::write(pace.wake_loop, (&one as *const u64).cast(), 8) };
                 }
                 last = now;
+                pace.sleep(started, pace.kick_pcm);
+            }
+        })?;
+        // The helper's liveness on its own thread: a PCM status read blocked
+        // behind an open or close must not leave the report unvouched (the
+        // J700 released its first grant of every boot and wake that way).
+        std::thread::Builder::new().name("sgv2-helper".into()).spawn(move || {
+            let sp = libc::sched_param { sched_priority: 10 };
+            // SAFETY: this thread's own policy; failure is tolerated.
+            if unsafe { libc::sched_setscheduler(0, libc::SCHED_FIFO, &sp) } != 0 {
+                eprintln!("helper checker: SCHED_FIFO unavailable; normal priority");
+            }
+            no_frequency_floor();
+            let mut hbuf = String::with_capacity(1024);
+            loop {
+                let started = now_ns();
                 check_helper(&report, uid, &live, &mut hbuf);
-                sleep_until(started + PCM_POLL_NS);
+                pace2.sleep(started, pace2.kick_helper);
             }
         })?;
         Ok(())
@@ -226,8 +361,15 @@ mod linux {
         (bad(b) && !bad(a)) || (owner(b).is_some() && owner(a).is_some() && owner(a) != owner(b))
     }
 
-    /// Sleep until `deadline` or a wake from the PCM reader. True if woken.
-    fn wait_until(deadline: u64, wake: i32) -> bool {
+    /// Sleep until `deadline` or until one of `fds` (eventfds, or the
+    /// inotify watch) is readable; whatever is readable is drained. True if
+    /// woken.
+    fn wait_until(deadline: u64, fds: &[i32]) -> bool {
+        let mut pfds = [libc::pollfd { fd: -1, events: libc::POLLIN, revents: 0 }; 2];
+        let n = fds.len().min(pfds.len());
+        for (p, fd) in pfds.iter_mut().zip(fds) {
+            p.fd = *fd;
+        }
         loop {
             let now = now_ns();
             if now >= deadline {
@@ -235,15 +377,291 @@ mod linux {
             }
             let left = deadline - now;
             let ts = libc::timespec { tv_sec: (left / 1_000_000_000) as i64, tv_nsec: (left % 1_000_000_000) as i64 };
-            let mut pfd = libc::pollfd { fd: wake, events: libc::POLLIN, revents: 0 };
-            // SAFETY: one live pollfd and a valid timeout.
-            let r = unsafe { libc::ppoll(&mut pfd, 1, &ts, core::ptr::null()) };
-            if r > 0 && pfd.revents & libc::POLLIN != 0 {
-                let mut v: u64 = 0;
-                // SAFETY: clearing our eventfd's counter into a live u64.
-                unsafe { libc::read(wake, (&mut v as *mut u64).cast(), 8) };
-                return true;
+            // SAFETY: n live pollfds and a valid timeout.
+            let r = unsafe { libc::ppoll(pfds.as_mut_ptr(), n as libc::nfds_t, &ts, core::ptr::null()) };
+            if r > 0 {
+                let mut woke = false;
+                for p in &mut pfds[..n] {
+                    if p.revents & libc::POLLIN != 0 {
+                        drain(p.fd);
+                        woke = true;
+                    }
+                    p.revents = 0;
+                }
+                if woke {
+                    return true;
+                }
             }
+        }
+    }
+
+    /// Empty a non-blocking eventfd or inotify descriptor.
+    fn drain(fd: i32) {
+        let mut buf = [0u8; 512];
+        // SAFETY: reading into a live buffer from a non-blocking fd we own;
+        // an eventfd yields its 8-byte counter, inotify whole events.
+        while unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) } > 0 {}
+    }
+
+    const WATCH_RETRY_NS: u64 = 1_000_000_000;
+
+    fn libc_inotify_add_watch(fd: i32, path: *const libc::c_char, mask: u32) -> i32 {
+        // SAFETY: plain inotify syscall on a descriptor and NUL-terminated path we own.
+        unsafe { libc::inotify_add_watch(fd, path, mask) }
+    }
+
+    /// A watch on the helper's directory and its ancestors up to the
+    /// supervisor's own runtime root (so system directories like `/run` are
+    /// never watched under SELinux): a new report renamed into place wakes the
+    /// idle loop at once. Ancestors above the runtime root still have their
+    /// `(dev, ino)` identity checked on every tick. If any watched or checked
+    /// directory is removed, moved, or the queue overflows, the watch drops to
+    /// inactive so the loop keeps its 10 ms tick until `rearm()` binds the
+    /// replacement directory. Failed rearm attempts back off to at most once
+    /// per second (`WATCH_RETRY_NS`).
+    struct ReportWatch {
+        dir: PathBuf,
+        stop_at: PathBuf,
+        fd: Option<i32>,
+        watched: Vec<(PathBuf, (u64, u64))>,
+        checked: Vec<(PathBuf, (u64, u64))>,
+        retry_after_ns: u64,
+        add_watch: fn(i32, *const libc::c_char, u32) -> i32,
+    }
+
+    fn dir_identity(dir: &Path) -> Option<(u64, u64)> {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::symlink_metadata(dir).ok()?;
+        (!m.file_type().is_symlink() && m.is_dir()).then(|| (m.dev(), m.ino()))
+    }
+
+    /// Adjust the next tick's deadline after leaving slow idle (e.g. watch
+    /// loss on an unscheduled wake), after re-arming a previously lost watch
+    /// (to catch reports written before the new watch bound), or on leaving
+    /// idle for a demand.
+    fn adjust_deadline(mut deadline: u64, now: u64, slow: bool, rearmed: bool, woke: bool) -> u64 {
+        if !slow && deadline > now.saturating_add(TICK_NS) {
+            deadline = now.saturating_add(TICK_NS);
+        }
+        if rearmed {
+            deadline = now;
+        }
+        if woke {
+            deadline = now.saturating_add(pace::WAKE_TICK_NS);
+        }
+        deadline
+    }
+
+    /// Drain an inotify fd; true if any watched directory moved, was deleted,
+    /// was ignored, or the queue overflowed.
+    fn drain_inotify_invalidated(fd: i32) -> bool {
+        let mut buf = [0u8; 4096];
+        let mut invalidated = false;
+        let hdr = core::mem::size_of::<libc::inotify_event>();
+        loop {
+            // SAFETY: reading into our own buffer from a non-blocking inotify fd.
+            let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+            if n <= 0 {
+                break;
+            }
+            let mut off = 0usize;
+            let end = n as usize;
+            while off + hdr <= end {
+                // SAFETY: `off + hdr <= end`, unaligned read of POD struct.
+                let ev = unsafe { core::ptr::read_unaligned(buf.as_ptr().add(off).cast::<libc::inotify_event>()) };
+                if ev.mask & (libc::IN_DELETE_SELF | libc::IN_MOVE_SELF | libc::IN_IGNORED | libc::IN_Q_OVERFLOW) != 0 {
+                    invalidated = true;
+                }
+                let step = hdr.saturating_add(ev.len as usize);
+                if step == 0 || off + step > end {
+                    break;
+                }
+                off += step;
+            }
+        }
+        invalidated
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum WatchState {
+        Down,
+        Retained,
+        Rebuilt,
+    }
+
+    impl ReportWatch {
+        fn new(dir: PathBuf, stop_at: PathBuf) -> Self {
+            Self::with_add_watch(dir, stop_at, libc_inotify_add_watch, now_ns())
+        }
+
+        fn with_add_watch(
+            dir: PathBuf,
+            stop_at: PathBuf,
+            add_watch: fn(i32, *const libc::c_char, u32) -> i32,
+            now: u64,
+        ) -> Self {
+            let mut w =
+                Self { dir, stop_at, fd: None, watched: Vec::new(), checked: Vec::new(), retry_after_ns: 0, add_watch };
+            let _ = w.rearm(now);
+            w
+        }
+
+        fn fd(&self) -> Option<i32> {
+            self.fd
+        }
+
+        fn close(&mut self) {
+            if let Some(fd) = self.fd.take() {
+                // SAFETY: closing our own inotify fd.
+                unsafe { libc::close(fd) };
+            }
+            self.watched.clear();
+            self.checked.clear();
+        }
+
+        fn valid(&self) -> bool {
+            self.fd.is_some()
+                && !self.watched.is_empty()
+                && self.checked.iter().all(|(d, id)| dir_identity(d) == Some(*id))
+        }
+
+        fn rearm(&mut self, now: u64) -> WatchState {
+            use std::os::unix::ffi::OsStrExt;
+            if self.valid() {
+                self.retry_after_ns = 0;
+                return WatchState::Retained;
+            }
+            self.close();
+            if now < self.retry_after_ns {
+                return WatchState::Down;
+            }
+            let fail = |w: &mut Self| -> WatchState {
+                w.retry_after_ns = now.saturating_add(WATCH_RETRY_NS);
+                WatchState::Down
+            };
+            if !self.dir.is_absolute()
+                || !self.stop_at.is_absolute()
+                || self.stop_at == Path::new("/")
+                || !self.dir.starts_with(&self.stop_at)
+                || self.dir.components().any(|c| matches!(c, std::path::Component::ParentDir))
+                || self.stop_at.components().any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return fail(self);
+            }
+            let mut watched = Vec::new();
+            let mut seen_watched = Vec::new();
+            let mut checked = Vec::new();
+            let mut seen_checked = Vec::new();
+            let mut past_stop = false;
+            for anc in self.dir.ancestors() {
+                if anc.as_os_str().is_empty() || anc == Path::new("/") {
+                    break;
+                }
+                let Some(id) = dir_identity(anc) else { return fail(self) };
+                if !seen_checked.contains(&id) {
+                    seen_checked.push(id);
+                    checked.push((anc.to_path_buf(), id));
+                }
+                if !past_stop {
+                    if !seen_watched.contains(&id) {
+                        seen_watched.push(id);
+                        watched.push((anc.to_path_buf(), id));
+                    }
+                    if anc == self.stop_at {
+                        past_stop = true;
+                    }
+                }
+            }
+            if !past_stop || watched.is_empty() {
+                return fail(self);
+            }
+            // SAFETY: plain inotify syscalls on descriptors we own.
+            unsafe {
+                let fd = libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC);
+                if fd < 0 {
+                    return fail(self);
+                }
+                let leaf_mask = libc::IN_MOVED_TO | libc::IN_CLOSE_WRITE | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF;
+                let anc_mask = libc::IN_DELETE_SELF | libc::IN_MOVE_SELF;
+                for (i, (dir, id)) in watched.iter().enumerate() {
+                    let Ok(path) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
+                        libc::close(fd);
+                        return fail(self);
+                    };
+                    let mask = if i == 0 { leaf_mask } else { anc_mask };
+                    if (self.add_watch)(fd, path.as_ptr(), mask) < 0 || dir_identity(dir) != Some(*id) {
+                        libc::close(fd);
+                        return fail(self);
+                    }
+                }
+                if !checked.iter().all(|(d, id)| dir_identity(d) == Some(*id)) {
+                    libc::close(fd);
+                    return fail(self);
+                }
+                self.fd = Some(fd);
+                self.watched = watched;
+                self.checked = checked;
+                self.retry_after_ns = 0;
+                WatchState::Rebuilt
+            }
+        }
+
+        fn drain(&mut self) {
+            let Some(fd) = self.fd else { return };
+            if drain_inotify_invalidated(fd) || !self.valid() {
+                self.close();
+            }
+        }
+
+        /// Wait until `deadline`, `wake` eventfd, or a report event; drops and
+        /// invalidates the watch if the helper directory or an ancestor went
+        /// away so the caller immediately falls back to the 10 ms tick.
+        fn wait_until(&mut self, deadline: u64, wake: i32) -> bool {
+            let Some(rfd) = self.fd else {
+                return wait_until(deadline, &[wake]);
+            };
+            let mut pfds = [
+                libc::pollfd { fd: wake, events: libc::POLLIN, revents: 0 },
+                libc::pollfd { fd: rfd, events: libc::POLLIN, revents: 0 },
+            ];
+            loop {
+                let now = now_ns();
+                if now >= deadline {
+                    return false;
+                }
+                let left = deadline - now;
+                let ts =
+                    libc::timespec { tv_sec: (left / 1_000_000_000) as i64, tv_nsec: (left % 1_000_000_000) as i64 };
+                // SAFETY: two live pollfds and a valid timeout.
+                let r = unsafe { libc::ppoll(pfds.as_mut_ptr(), 2, &ts, core::ptr::null()) };
+                if r > 0 {
+                    let mut woke = false;
+                    if pfds[0].revents & libc::POLLIN != 0 {
+                        drain(wake);
+                        woke = true;
+                    }
+                    if pfds[1].revents != 0 {
+                        if pfds[1].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0
+                            || drain_inotify_invalidated(rfd)
+                            || !self.valid()
+                        {
+                            self.close();
+                        }
+                        woke = true;
+                    }
+                    pfds[0].revents = 0;
+                    pfds[1].revents = 0;
+                    if woke {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    impl Drop for ReportWatch {
+        fn drop(&mut self) {
+            self.close();
         }
     }
 
@@ -278,16 +696,50 @@ mod linux {
             let v = self.verdict.load(Ordering::Acquire);
             v == verdict_word(pid, start, true) && now.saturating_sub(at) <= HELPER_CHECK_MAX_NS
         }
+
+        /// Whether `helper` is missing or was already checked dead within
+        /// `SESSION_STALE_NS`.
+        fn vouched_dead(&self, helper: Option<(u32, u64)>, now: u64) -> bool {
+            let Some((pid, start)) = helper else { return true };
+            let at = self.checked_ns.load(Ordering::Acquire);
+            let v = self.verdict.load(Ordering::Acquire);
+            v == verdict_word(pid, start, false) && now.saturating_sub(at) <= sgv2_supervisor::observe::SESSION_STALE_NS
+        }
+    }
+
+    /// Whether an idle tick's raw session report carries a fresh demand that
+    /// should wake the pollers from their idle pace so the next active tick
+    /// can vouch for the writer at full rate. Never grants on its own.
+    fn wake_for_demand(r: &SessionReport, live: &HelperLive, now: u64) -> bool {
+        r.present
+            && r.demand
+            && r.mono_ns <= now.saturating_add(sgv2_supervisor::observe::SESSION_SKEW_NS)
+            && now.saturating_sub(r.mono_ns) <= sgv2_supervisor::observe::SESSION_STALE_NS
+            && !live.vouched_dead(r.helper, now)
     }
 
     /// The helper's report and its writer's liveness. The report is read on
     /// the RT path (a tmpfs file, never blocking); the writer is checked
     /// against /proc by the reader thread.
-    struct Session(std::ffi::CString, Arc<HelperLive>);
+    struct Session {
+        path: std::ffi::CString,
+        live: Arc<HelperLive>,
+        last_raw: SessionReport,
+    }
+    impl Session {
+        fn new(path: std::ffi::CString, live: Arc<HelperLive>) -> Self {
+            Self { path, live, last_raw: SessionReport::default() }
+        }
+
+        fn wake_demand(&self, now: u64) -> bool {
+            wake_for_demand(&self.last_raw, &self.live, now)
+        }
+    }
     impl SessionView for Session {
         fn read(&mut self) -> SessionReport {
-            let mut r = read_report(&self.0);
-            r.helper_alive = self.1.vouches(r.helper, now_ns());
+            let mut r = read_report(&self.path);
+            self.last_raw = r;
+            r.helper_alive = self.live.vouches(r.helper, now_ns());
             r
         }
     }
@@ -345,6 +797,139 @@ mod linux {
         // SAFETY: valid out-pointer.
         unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
         ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+    }
+
+    /// The supervisor's own hang watch. systemd's service watchdog runs on
+    /// CLOCK_MONOTONIC, which keeps counting while a system sleep freezes
+    /// userspace (the freezer, the device suspend and resume, a pm_test
+    /// delay), so a frozen supervisor looks hung at the thaw however long
+    /// WatchdogSec is. This watch counts a stall only when no system sleep
+    /// happened since it last looked (the kernel's suspend counters), and
+    /// aborts a supervisor whose loop really stopped; systemd then restarts
+    /// it (Restart=on-failure). The unit's WatchdogSec stays as a last
+    /// resort for a wedged process, set far above any freeze.
+    pub(crate) const HANG_NS: u64 = 10_000_000_000;
+    static HEARTBEAT_NS: AtomicU64 = AtomicU64::new(0);
+
+    /// The loop is alive: feed systemd and the hang watch.
+    fn alive(notify: &Notify) {
+        HEARTBEAT_NS.store(now_ns(), Ordering::Relaxed);
+        notify.send("WATCHDOG=1");
+    }
+
+    /// Every suspend attempt the kernel finished, successful or not
+    /// (/sys/power/suspend_stats); None without the counters.
+    fn sleeps() -> Option<u64> {
+        let n =
+            |f: &str| std::fs::read_to_string(format!("/sys/power/suspend_stats/{f}")).ok()?.trim().parse::<u64>().ok();
+        Some(n("success")? + n("fail")?)
+    }
+
+    /// CLOCK_BOOTTIME minus CLOCK_MONOTONIC: grows by the time the system
+    /// spent suspended (not by a freeze with the clock running).
+    fn suspended_ns() -> u64 {
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: valid out-pointer.
+        unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) };
+        (ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64).saturating_sub(now_ns())
+    }
+
+    /// The watch thread wakes every second. A wake that comes this much
+    /// later means the whole process was frozen (the system's freezer during
+    /// a sleep, including a pm_test sleep whose clocks keep running and which
+    /// the suspend counters do not count), not that the loop hung: a hung
+    /// loop leaves this thread running.
+    pub(crate) const FROZEN_GAP_NS: u64 = 3_000_000_000;
+
+    /// Whether the watch's own wake gap shows the process was frozen.
+    pub(crate) fn frozen(gap_ns: u64) -> bool {
+        gap_ns > FROZEN_GAP_NS
+    }
+
+    /// The watch's decision: hung only when the heartbeat is older than the
+    /// limit and no sleep happened since the last look (`slept`).
+    pub(crate) fn hung(now: u64, heartbeat: u64, limit: u64, slept: bool) -> bool {
+        heartbeat != 0 && !slept && now.saturating_sub(heartbeat) > limit
+    }
+
+    fn spawn_hang_watch() -> std::io::Result<()> {
+        std::thread::Builder::new().name("hang-watch".into()).spawn(|| {
+            let (mut seen, mut asleep) = (sleeps(), suspended_ns());
+            let mut woke = now_ns();
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                let (count, susp, now) = (sleeps(), suspended_ns(), now_ns());
+                // a sleep since the last look, or a freeze of the whole
+                // process (this thread too): its stall is not the loop's
+                let slept = count != seen || susp > asleep + 500_000_000 || frozen(now.saturating_sub(woke));
+                woke = now;
+                if slept {
+                    // the loop gets a full limit after the thaw
+                    HEARTBEAT_NS.store(now_ns(), Ordering::Relaxed);
+                }
+                seen = count;
+                asleep = susp;
+                let hb = HEARTBEAT_NS.load(Ordering::Relaxed);
+                if hung(now_ns(), hb, HANG_NS, slept) {
+                    eprintln!("supervisor loop stalled for over {} s outside any system sleep; aborting for a restart (the kernel floor holds)", HANG_NS / 1_000_000_000);
+                    std::process::abort();
+                }
+            }
+        })?;
+        Ok(())
+    }
+
+    /// The kernel's `sched_attr` up to the utilization clamps (size 56).
+    #[repr(C)]
+    struct SchedAttr {
+        size: u32,
+        sched_policy: u32,
+        sched_flags: u64,
+        sched_nice: i32,
+        sched_priority: u32,
+        sched_runtime: u64,
+        sched_deadline: u64,
+        sched_period: u64,
+        sched_util_min: u32,
+        sched_util_max: u32,
+    }
+    const SCHED_FLAG_KEEP_POLICY: u64 = 0x08;
+    const SCHED_FLAG_KEEP_PARAMS: u64 = 0x10;
+    const SCHED_FLAG_UTIL_CLAMP_MIN: u64 = 0x20;
+    /// `sched_util_min` = -1: reset the clamp to the default.
+    const UTIL_MIN_DEFAULT: u32 = u32::MAX;
+
+    /// Drop this thread's utilization floor to 0, keeping its policy and
+    /// priority. A real-time thread with no clamp of its own inherits
+    /// `sched_util_clamp_min_rt_default` (1024), and schedutil then runs its
+    /// cluster at the top frequency every time it wakes. The pollers wake
+    /// every millisecond for a few microseconds of /proc reads, which held
+    /// the M2's performance cluster at 2.4-3.2 GHz with nothing playing.
+    /// They need the CPU on time, not fast. Failure (no uclamp support) is
+    /// harmless and ignored.
+    fn no_frequency_floor() {
+        set_util_min(0);
+    }
+
+    /// This thread's utilization floor: `UTIL_MIN_DEFAULT` gives it back
+    /// to the kernel's default (for a real-time thread
+    /// `sched_util_clamp_min_rt_default`). Failure is harmless and ignored.
+    fn set_util_min(util_min: u32) {
+        let attr = SchedAttr {
+            size: core::mem::size_of::<SchedAttr>() as u32,
+            sched_policy: 0,
+            sched_flags: SCHED_FLAG_KEEP_POLICY | SCHED_FLAG_KEEP_PARAMS | SCHED_FLAG_UTIL_CLAMP_MIN,
+            sched_nice: 0,
+            sched_priority: 0,
+            sched_runtime: 0,
+            sched_deadline: 0,
+            sched_period: 0,
+            sched_util_min: util_min,
+            sched_util_max: 0,
+        };
+        // SAFETY: this thread's own attributes; a valid, fully initialised
+        // sched_attr whose size field matches the struct.
+        unsafe { libc::syscall(libc::SYS_sched_setattr, 0, &attr as *const SchedAttr, 0u32) };
     }
 
     fn sleep_until(t: u64) {
@@ -463,47 +1048,96 @@ mod linux {
     }
 
     /// The thermal hand-off across engine and PipeWire restarts (see the
-    /// `thermal` module): every 100 ms take the engine's `saved` record if it
-    /// is trusted, offer it in the page's `provided` slot, and persist it to
-    /// `<user dir>/thermal` (root's, 0600) at most once a second. At start,
-    /// offer the persisted record if this boot, board, blob and geometry
-    /// match and it is at most ten minutes old. Normal priority, off the RT
-    /// loop.
-    fn spawn_thermal(page_path: PathBuf, file: PathBuf, header: sgv2_core::blob::Header, board: [u8; 8]) {
-        use sgv2_supervisor::thermal::{parse_boot_id, trusted, Persisted};
+    /// `thermal` module): every 100 ms (every second once the engine has
+    /// published nothing new for a second: it is not running) take the
+    /// engine's `saved` record if it is trusted, offer it in the page's
+    /// `provided` slot, and persist it to `files[0]` (root's, 0600) at most
+    /// once a second. Before it returns (so before the unit is ready, and any
+    /// session is started on it), offer the newest record of `files` and of
+    /// the page the last supervisor ran on (`last_host` names its user: the
+    /// file may be a second behind that page) if this boot, board, blob and
+    /// geometry match and it is at most ten minutes old. The page outlives the session that ran it: a `saved` record not
+    /// newer than the one offered is an earlier session's of this user, from
+    /// before another had the speakers. Normal priority, off the RT loop.
+    fn spawn_thermal(
+        page_path: PathBuf,
+        files: [PathBuf; 2],
+        (last_host, uid): (PathBuf, u32),
+        header: sgv2_core::blob::Header,
+        board: [u8; 8],
+        engine_crc: u32,
+    ) {
+        use sgv2_supervisor::thermal::{last_page, newest, parse_boot_id, trusted, Persisted};
+        let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok().and_then(|t| parse_boot_id(&t));
+        let now = sgv2_lv2::handoff::boottime_ns;
+        let mut last_stamp = 0u64;
+        // Live trust names the complete deployment; persistent thermal
+        // state remains tied to the protection payload across voicing updates.
+        let engine_header = sgv2_core::blob::Header { payload_crc: engine_crc, ..header };
+        let tmp = files[0].with_extension("new");
+        let replace = move |file: &Path, bytes: &[u8]| {
+            let written = std::fs::write(&tmp, bytes)
+                .and_then(|()| std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)))
+                .and_then(|()| std::fs::rename(&tmp, file));
+            if let Err(e) = written {
+                eprintln!("thermal: {e}");
+            }
+        };
+        {
+            let Ok(page) = EnginePage::open(&page_path.to_string_lossy()) else {
+                eprintln!("thermal: cannot map the engine page; no hand-off across restarts");
+                return;
+            };
+            let saved = files.iter().filter_map(|f| std::fs::read(f).ok()).filter_map(|b| Persisted::decode(&b));
+            let last = || {
+                let host: u32 = std::fs::read_to_string(&last_host).ok()?.trim().parse().ok()?;
+                let path = last_host.with_file_name(host.to_string()).join("engine");
+                let m = std::fs::symlink_metadata(&path).ok()?;
+                if !m.file_type().is_file() || m.len() != PAGE_BYTES as u64 {
+                    return None;
+                }
+                let page = EnginePage::open(&path.to_string_lossy()).ok()?;
+                last_page(page.header(), &engine_header, header.payload_crc, boot_id?, board)
+            };
+            match boot_id.map(|id| newest(saved.chain(last()), &id, &board, &header, now())) {
+                None => eprintln!("thermal: no boot id; the state is not persisted"),
+                Some(Err(why)) => eprintln!("thermal: not restoring the saved state: {why}"),
+                Some(Ok(None)) => {}
+                Some(Ok(Some(p))) => {
+                    page.provide(&p.record, p.stamp_boottime_ns, engine_crc);
+                    last_stamp = p.stamp_boottime_ns;
+                    replace(&files[0], &p.encode());
+                    eprintln!(
+                        "thermal: offering the state saved {} s ago",
+                        now().saturating_sub(p.stamp_boottime_ns) / 1_000_000_000
+                    );
+                }
+            }
+        }
+        replace(&last_host, format!("{uid}\n").as_bytes());
+        let [file, _] = files;
         let _ = std::thread::Builder::new().name("sgv2-thermal".into()).spawn(move || {
             let Ok(page) = EnginePage::open(&page_path.to_string_lossy()) else {
                 eprintln!("thermal: cannot map the engine page; no hand-off across restarts");
                 return;
             };
-            let boot_id =
-                std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok().and_then(|t| parse_boot_id(&t));
-            let now = sgv2_lv2::handoff::boottime_ns;
-            match (boot_id, std::fs::read(&file).ok().and_then(|b| Persisted::decode(&b))) {
-                (Some(id), Some(p)) => match p.refusal(&id, &board, &header, now()) {
-                    None => {
-                        page.provide(&p.record, p.stamp_boottime_ns, header.payload_crc);
-                        eprintln!(
-                            "thermal: offering the state saved {} s ago",
-                            now().saturating_sub(p.stamp_boottime_ns) / 1_000_000_000
-                        );
-                    }
-                    Some(why) => eprintln!("thermal: not restoring the saved state: {why}"),
-                },
-                (None, _) => eprintln!("thermal: no boot id; the state is not persisted"),
-                _ => {}
-            }
-            let tmp = file.with_extension("new");
-            let mut last_stamp = 0u64;
             let mut last_write = 0u64;
+            let (mut seen, mut seen_at) = (0u64, now());
             loop {
                 let h = page.header();
                 if let Some((rec, stamp)) = h.saved.read() {
-                    let ok =
-                        trusted(&rec, &header, h.params_crc.load(Ordering::Acquire), h.health.load(Ordering::Acquire));
-                    if ok && stamp != last_stamp {
+                    if stamp != seen {
+                        (seen, seen_at) = (stamp, now());
+                    }
+                    let ok = trusted(
+                        &rec,
+                        &engine_header,
+                        h.params_crc.load(Ordering::Acquire),
+                        h.health.load(Ordering::Acquire),
+                    );
+                    if ok && stamp > last_stamp && stamp <= now() {
                         last_stamp = stamp;
-                        page.provide(&rec, stamp, header.payload_crc);
+                        page.provide(&rec, stamp, engine_crc);
                         if let Some(id) = boot_id {
                             if now().saturating_sub(last_write) >= 1_000_000_000 {
                                 last_write = now();
@@ -514,19 +1148,13 @@ mod linux {
                                     stamp_boottime_ns: stamp,
                                     record: rec,
                                 };
-                                let written = std::fs::write(&tmp, p.encode())
-                                    .and_then(|()| {
-                                        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
-                                    })
-                                    .and_then(|()| std::fs::rename(&tmp, &file));
-                                if let Err(e) = written {
-                                    eprintln!("thermal: {e}");
-                                }
+                                replace(&file, &p.encode());
                             }
                         }
                     }
                 }
-                std::thread::sleep(std::time::Duration::from_millis(100));
+                let quiet = now().saturating_sub(seen_at) >= 1_000_000_000;
+                std::thread::sleep(std::time::Duration::from_millis(if quiet { 1000 } else { 100 }));
             }
         });
     }
@@ -615,6 +1243,9 @@ mod linux {
         }
         // The Mac's own filtering ahead of the unit: the plugin runs it and
         // refuses a blob whose pre-stage is bad, so the supervisor does too.
+        if let Err(e) = sgv2_core::blob::voicing(&blob) {
+            return refuse(format!("voicing rejected ({e:?})"));
+        }
         let crossover = match sgv2_core::blob::prestage(&blob, header.sample_rate as f64) {
             Ok(p) => p.from_tuning(),
             Err(e) => return refuse(format!("pre-stage rejected ({e:?})")),
@@ -622,6 +1253,10 @@ mod linux {
         let full_scales = match blob_full_scales(&blob) {
             Ok(v) => v,
             Err(why) => return refuse(why),
+        };
+        let engine_crc = match sgv2_core::blob::engine_crc(&blob) {
+            Ok(crc) if crc != 0 => crc,
+            _ => return refuse("invalid deployment identity".into()),
         };
         let params_sha256 = aurora_speaker_tuning::manifest::sha256_hex(&blob);
         let Some(kernel_rel) = kernel_release() else {
@@ -663,7 +1298,10 @@ mod linux {
             }
         };
         let board_field = sgv2_core::blob::machine_field(&board).unwrap_or([0; 8]);
-        spawn_thermal(page_path.clone(), user_dir.join("thermal"), header, board_field);
+        // The second: where supervisors up to 1.0.0-alpha.2 kept it, for an
+        // upgrade in the middle of a boot.
+        let thermal = [run_dir.join("thermal"), user_dir.join("thermal")];
+        spawn_thermal(page_path.clone(), thermal, (run_dir.join("host"), uid), header, board_field, engine_crc);
         let helper = user_dir.join("helper");
         if let Err(e) = helper_dir(&helper, uid) {
             eprintln!("helper directory: {e}");
@@ -680,12 +1318,24 @@ mod linux {
         // Up, holding nothing: the kernel floor is the state. The watchdog
         // guards the wait for the card as well as the loop.
         let notify = Notify::new();
+        HEARTBEAT_NS.store(now_ns(), Ordering::Relaxed);
+        if let Err(e) = spawn_hang_watch() {
+            eprintln!("hang watch: {e}");
+            return EX_UNAVAILABLE;
+        }
         notify.send("READY=1\nSTATUS=waiting for the speaker card");
         let mut attempt = 0u32;
         let mut last_why = String::new();
         let (mut kernel, index, info) = loop {
             match try_card(machine, &card, pcm) {
                 Ok((mut k, index, info)) => {
+                    match k.enable_sense(machine) {
+                        Ok(n) => eprintln!("V/I sense initialized: {n} switches enabled and read back"),
+                        Err(e) => {
+                            eprintln!("initializing V/I sense: {e:?}; exiting (the kernel floor stays)");
+                            return EX_CONFIG;
+                        }
+                    }
                     // Before any grant: the tweeters' amp high-pass opens
                     // only for an engine that runs the Mac's crossover.
                     match k.declare_crossover(crossover) {
@@ -714,7 +1364,7 @@ mod linux {
                     attempt += 1;
                     let until = now_ns() + ms * 1_000_000;
                     loop {
-                        notify.send("WATCHDOG=1");
+                        alive(&notify);
                         let now = now_ns();
                         if now >= until {
                             break;
@@ -731,20 +1381,32 @@ mod linux {
 
         let snapshot = Arc::new(PcmSnapshot::default());
         let live = Arc::new(HelperLive::default());
-        // SAFETY: a plain eventfd, non-blocking and close-on-exec.
-        let wake = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
-        if wake < 0 {
-            eprintln!("eventfd: {}", std::io::Error::last_os_error());
-            return EX_UNAVAILABLE;
+        let poll_pace = match PollPace::new() {
+            Ok(p) => Arc::new(p),
+            Err(e) => {
+                eprintln!("eventfd: {e}");
+                return EX_UNAVAILABLE;
+            }
+        };
+        let mut reports = ReportWatch::new(helper.clone(), run_dir.to_path_buf());
+        if reports.fd().is_none() {
+            eprintln!("cannot watch {}: the loop keeps its 10 ms tick while idle", helper.display());
         }
         // before SCHED_FIFO: the reader runs at normal priority
         let pcm_dir = format!("/proc/asound/card{index}/pcm{pcm}p");
-        if let Err(e) =
-            spawn_pcm_reader(pcm_dir, info.subdevices, snapshot.clone(), wake, session_path.clone(), uid, live.clone())
-        {
+        if let Err(e) = spawn_pcm_reader(
+            pcm_dir,
+            info.subdevices,
+            snapshot.clone(),
+            session_path.clone(),
+            uid,
+            live.clone(),
+            poll_pace.clone(),
+        ) {
             eprintln!("PCM reader: {e}");
             return EX_UNAVAILABLE;
         }
+        let wake = poll_pace.wake_loop;
         // SAFETY: process-wide calls; failure is tolerated and logged.
         unsafe {
             if libc::mlockall(libc::MCL_CURRENT | libc::MCL_FUTURE) != 0 {
@@ -757,39 +1419,191 @@ mod linux {
         }
         let mut engine = Page(page);
         let mut pcm_view = PcmLatest(snapshot);
-        let mut session = Session(session_path, live);
-        let mut observer = Observer::new(header.payload_crc, header.sample_rate, TICK_NS);
+        let mut session = Session::new(session_path, live);
+        let mut observer = Observer::new(engine_crc, header.sample_rate, TICK_NS);
         observer.expect_wiring(bind.wiring);
-        let mut sup = Supervisor::new(Expect::new(machine, full_scales, &info.id));
+        let mut sup =
+            Supervisor::new(Expect::new(machine, full_scales, &info.id).with_volume_cap_cdb(bind.volume_cap_cdb));
         let mut deadline = now_ns();
         let mut ticks = 0u64;
         let mut last_problem: Option<String> = None;
         let mut last_wiring: Option<Option<u64>> = None;
+        // "protection ready", once per spell (see `pace::ReadyNote`)
+        let mut ready_note = ReadyNote::default();
+        // when the speaker PCM was first seen running under this grant, and
+        // whether the amps play (told to the plugin every tick)
+        let mut running_since: Option<u64> = None;
+        let mut amps_playing = false;
+        let settle_ns = AMPS_SETTLE_FRAMES * 1_000_000_000 / u64::from(header.sample_rate.max(1));
+        let mut wakes_seen = engine.0.header().wakes.load(Ordering::Acquire);
+        // the sense binding offered, and what the plugin last said about it
+        let mut last_sense = (false, 0u32);
         notify.send("STATUS=supervising");
         let mut scheduled = true;
+        // CLOCK_BOOTTIME - CLOCK_MONOTONIC grows only while the system is
+        // suspended: a jump since the last tick means the engine's last beat
+        // predates a sleep (see observe's module notes).
+        // The kernel's suspend counters catch a pm_test sleep (the clocks
+        // keep running) too; reading them is two small sysfs files a tick.
+        let mut suspended = suspended_ns();
+        let mut slept = sleeps();
+        let mut waiting_after_sleep = false;
+        // after a fault release that changed the graph (see observe)
+        let mut graph_settling = false;
+        // grants that keep ending in a fault at once are spaced out
+        let mut regrant = Regrant::default();
+        let mut held_off = false;
+        // nothing plays: slow pollers and loop (see `pace`)
+        let mut pace = Pace::default();
+        let mut idle_ready_said = false;
         loop {
+            let (s, n) = (suspended_ns(), sleeps());
+            if s > suspended.saturating_add(1_000_000) || n != slept {
+                observer.note_sleep();
+            }
+            (suspended, slept) = (s, n);
             let obs = observer.observe(&mut now_ns, &mut engine, &mut pcm_view, &mut session);
+            // a held-off re-grant: this tick counts as one without demand
+            // (every check still runs, so the grant comes on the first tick
+            // after the hold)
+            let demand_seen = obs.demand;
+            let holding = regrant.holding(now_ns());
+            if holding != held_off {
+                held_off = holding;
+                if !holding {
+                    eprintln!("re-grant hold over");
+                }
+            }
+            let obs = if holding { Observation { demand: false, ..obs } } else { obs };
+            // a demand seen while idle wakes the pollers first; it counts
+            // from the next tick
+            let obs = Observation { demand: pace.demand(obs.demand), ..obs };
+            if observer.waiting_after_sleep() != waiting_after_sleep {
+                waiting_after_sleep = observer.waiting_after_sleep();
+                eprintln!(
+                    "{}",
+                    if waiting_after_sleep {
+                        "system sleep: waiting for the engine's first beat after the thaw before trusting its heartbeat"
+                    } else {
+                        "the engine beats again after the sleep"
+                    }
+                );
+            }
+            if observer.graph_settling() != graph_settling {
+                graph_settling = observer.graph_settling();
+                if !graph_settling {
+                    eprintln!(
+                        "the engine has beaten steadily for {} ms since the graph changed",
+                        sgv2_supervisor::observe::GRAPH_SETTLE_NS / 1_000_000
+                    );
+                }
+            }
             let event = sup.tick(obs, &mut kernel);
+            // the observer leaves the kernel-side checks to the supervisor,
+            // which records any failure as its problem
+            let card_ok = sup.problem().is_none() && sup.latched_fault().is_none();
+            let ready = card_ok && !demand_seen && Observation { route_ok: true, amps_ok: true, ..obs }.clean();
+            let spell = match event {
+                Ok(Event::Idle) => Spell::GivenBack,
+                Ok(Event::Granted | Event::Released { .. } | Event::HardFault(_) | Event::Lapsed) => Spell::New,
+                _ if demand_seen || sup.problem() != last_problem.as_deref() => Spell::New,
+                _ => Spell::Same,
+            };
+            if ready_note.tick(ready, spell) {
+                eprintln!("protection ready: every check holds, granted while a stream plays");
+            }
             match event {
+                Ok(Event::Idle) => {
+                    regrant.released(now_ns(), false);
+                    regrant.idle();
+                    eprintln!("nothing plays: protection released, granted again when a stream starts")
+                }
+                Ok(Event::StayedReleased) if !obs.demand && !holding => regrant.idle(),
                 Ok(Event::Granted) => {
                     observer.note_grant(now_ns());
+                    regrant.granted(now_ns());
                     eprintln!("protection granted");
                 }
                 Ok(Event::Released { why }) => {
                     let session = observer.session_why();
+                    let (pcm, age) = observer.last_tick();
                     eprintln!(
-                        "protection released: {why:?}{}{session}",
+                        "protection released: {why:?}{}{session} (pcm {pcm:?}, engine beat {age:?} ms ago)",
                         if session.is_empty() { "" } else { "; session: " }
                     );
+                    observer.note_fault_release(&why);
+                    if let Some(hold) = regrant.released(now_ns(), true) {
+                        eprintln!(
+                            "{} grants in a row ended within {} ms: next grant held off {} ms",
+                            regrant.short_run(),
+                            sgv2_supervisor::lease::SHORT_GRANT_NS / 1_000_000,
+                            hold / 1_000_000
+                        );
+                    }
                 }
                 Ok(Event::HardFault(f)) => eprintln!("amp fault, protection withdrawn until restart: {f}"),
-                Ok(Event::Lapsed) => eprintln!("lease lapsed; re-qualifying"),
+                Ok(Event::Lapsed) => {
+                    regrant.released(now_ns(), false);
+                    // the kernel withdraws a lease at a system sleep: the next
+                    // grant waits for the engine to beat steadily after the thaw
+                    observer.note_sleep();
+                    eprintln!("lease lapsed; re-qualifying");
+                }
                 Ok(_) => {}
                 Err(Fatal::Kernel(e)) => {
                     eprintln!("kernel: {e:?}; exiting (the kernel floor holds)");
                     let _ = kernel.release();
                     return EX_UNAVAILABLE;
                 }
+            }
+            // The amps play once granted and their PCM has run for the
+            // settle (the plugin holds a wake's first frames until then);
+            // from then until the grant ends, whatever the PCM does.
+            let now = now_ns();
+            if !sup.granted() {
+                running_since = None;
+                amps_playing = false;
+            } else if !amps_playing && matches!(pcm_view.read(), PcmState::Running { .. }) {
+                let since = *running_since.get_or_insert(now);
+                amps_playing = now.saturating_sub(since) >= settle_ns;
+            }
+            engine.0.set_amps(amps_playing);
+            // The sense binding (LSID): offered while this tick proved the
+            // engine's sense input for this blob, on a Mac whose self-check
+            // proved V/I sense. The plugin binds only a unit with an LSID
+            // companion; the companion's release gates still decide its
+            // output.
+            let offer = bind.sense > 0 && observer.sense_proven();
+            engine.0.set_sense_bind(offer.then_some(engine_crc));
+            let bound = engine.0.header().sense_bound.load(Ordering::Acquire);
+            if (offer, bound) != last_sense {
+                if offer != last_sense.0 {
+                    eprintln!(
+                        "{}",
+                        if offer {
+                            "sense binding offered: the engine's sense input is the one the self-check proved"
+                        } else {
+                            "sense binding withdrawn"
+                        }
+                    );
+                }
+                if bound != last_sense.1 {
+                    if let Some(what) = sense_bound_words(bound) {
+                        eprintln!("engine sense binding: {what}");
+                    }
+                }
+                last_sense = (offer, bound);
+            }
+            let wakes = engine.0.header().wakes.load(Ordering::Acquire);
+            if wakes != wakes_seen {
+                wakes_seen = wakes;
+                let h = engine.0.header();
+                let held = h.wake_frames.load(Ordering::Relaxed);
+                eprintln!(
+                    "wake: the first {held} frames ({:.1} ms) held until the amps played; {} frames over capacity since start",
+                    f64::from(held) * 1000.0 / f64::from(header.sample_rate.max(1)),
+                    h.wake_overflow.load(Ordering::Relaxed)
+                );
             }
             if observer.wrong_wiring() != last_wiring {
                 if let Some(w) = observer.wrong_wiring() {
@@ -807,28 +1621,113 @@ mod linux {
                 }
                 last_problem = sup.problem().map(str::to_owned);
             }
+            // The pace: idle after a quiet spell, full rate on a demand or
+            // a grant. Idle, the loop also drops its frequency floor: a
+            // real-time thread inherits the kernel's RT default (1024), and
+            // schedutil then raises the cluster to its top step on every
+            // tick, for nothing to do. With a stream it keeps the default.
+            let mut woke = false;
+            let now = now_ns();
+            let wake_demand = pace.idle() && session.wake_demand(now);
+            match pace.after_tick(now, sup.granted() || demand_seen || wake_demand) {
+                Change::Idle => {
+                    poll_pace.set_idle(true);
+                    set_util_min(0);
+                }
+                Change::Active => {
+                    poll_pace.set_idle(false);
+                    set_util_min(UTIL_MIN_DEFAULT);
+                    idle_ready_said = false;
+                    woke = true;
+                }
+                Change::None => {}
+            }
+            // Idle, the protect stage stops with the last stream, so there is
+            // no heartbeat to prove; that every other check holds is said once.
+            let idle_ok = card_ok && obs.plugin_ok && obs.links_ok && obs.carrier_ok;
+            if pace.idle() && idle_ok && !ready && !idle_ready_said {
+                eprintln!("protection ready: every check holds; the protect stage idles until a stream starts");
+                idle_ready_said = true;
+            }
+            let watch_state = reports.rearm(now_ns());
+            let watch_live = watch_state != WatchState::Down;
+            let rearmed = watch_state == WatchState::Rebuilt;
+            let slow = pace.idle() && watch_live;
+            let tick_ns = if slow { pace::IDLE_TICK_NS } else { TICK_NS };
             if scheduled {
-                if ticks % 20 == 0 {
-                    // every 200 ms, under the unit's WatchdogSec
-                    notify.send("WATCHDOG=1");
+                if slow || ticks % 20 == 0 {
+                    // every 200 ms (every idle tick): systemd and the hang watch
+                    alive(&notify);
                 }
                 ticks += 1;
-                deadline += TICK_NS;
+                deadline += tick_ns;
                 let now = now_ns();
-                if now > deadline + TICK_NS {
+                if now > deadline + tick_ns {
                     // overran by more than a tick: resynchronise, never burst
                     deadline = now;
                 }
             }
-            // an extra tick when the PCM reader wakes us; the 10 ms deadlines
-            // are unchanged
-            scheduled = !wait_until(deadline, wake);
+            deadline = adjust_deadline(deadline, now_ns(), slow, rearmed, woke);
+            // an extra tick when the PCM reader (or, idle, a new report)
+            // wakes us; the deadlines are unchanged
+            scheduled = if slow {
+                !reports.wait_until(deadline, wake)
+            } else {
+                reports.drain();
+                !wait_until(deadline, &[wake])
+            };
         }
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn a_freeze_for_a_sleep_is_not_a_hang() {
+            let s = 1_000_000_000u64;
+            // fresh heartbeat: alive
+            assert!(!hung(100 * s, 99 * s, HANG_NS, false));
+            // stalled past the limit with no sleep: hung
+            assert!(hung(120 * s, 99 * s, HANG_NS, false));
+            // the same gap across a system sleep (pm_test or a long device suspend): not a hang
+            assert!(!hung(140 * s, 99 * s, HANG_NS, true));
+            // not started yet
+            assert!(!hung(140 * s, 0, HANG_NS, false));
+            // the watch's own wake gap: a frozen process, not a hung loop
+            assert!(!frozen(s + s / 10));
+            assert!(frozen(25 * s));
+            assert!(!frozen(FROZEN_GAP_NS));
+            // exactly at the limit: not yet
+            assert!(!hung(109 * s, 99 * s, HANG_NS, false));
+        }
+
+        #[test]
+        fn a_status_read_blocked_by_an_open_reads_as_opening_for_a_while() {
+            let ms = 1_000_000u64;
+            let closed = PcmState::Closed;
+            // fresh: as read
+            assert_eq!(snapshot_view(closed, 100 * ms, 0, 105 * ms), closed);
+            // stale and no read in progress (a starved reader): no proof
+            assert_eq!(snapshot_view(closed, 100 * ms, 0, 120 * ms), PcmState::Unknown);
+            // a read blocked since right after a Closed snapshot: Opening for up to the bound
+            assert_eq!(snapshot_view(closed, 100 * ms, 101 * ms, 300 * ms), PcmState::Opening);
+            assert_eq!(snapshot_view(closed, 100 * ms, 101 * ms, 101 * ms + PCM_OPENING_MAX_NS), PcmState::Opening);
+            assert_eq!(snapshot_view(closed, 100 * ms, 101 * ms, 102 * ms + PCM_OPENING_MAX_NS), PcmState::Unknown);
+            // a read that began long after the last snapshot proves nothing
+            assert_eq!(snapshot_view(closed, 100 * ms, 140 * ms, 150 * ms), PcmState::Unknown);
+            // never taken
+            assert_eq!(snapshot_view(closed, 0, 1, 2), PcmState::Unknown);
+        }
+
+        #[test]
+        fn a_blocked_read_after_an_open_stream_is_no_proof() {
+            let ms = 1_000_000u64;
+            let open = parse_pcm_status("state: RUNNING\nowner_pid   : 42\n");
+            assert_ne!(open, PcmState::Closed);
+            assert_eq!(snapshot_view(open, 100 * ms, 105 * ms, 110 * ms), open);
+            assert_eq!(snapshot_view(open, 100 * ms, 101 * ms, 150 * ms), PcmState::Unknown);
+        }
 
         #[test]
         fn the_helper_verdict_is_one_word_and_never_reads_half_written() {
@@ -848,6 +1747,176 @@ mod linux {
             live.publish(77, 1234, true, 3_000);
             live.verdict.store(verdict_word(77, 1234, true), Ordering::Release);
             assert!(live.vouches(Some((77, 1234)), 3_000));
+        }
+
+        #[test]
+        fn idle_demand_wakes_pollers_even_after_idle_helper_verdict_ages_out() {
+            let live = HelperLive::default();
+            let now = 5_000_000_000u64;
+            let mut r = SessionReport {
+                present: true,
+                links_ok: true,
+                carrier_ok: true,
+                mono_ns: now - 1_000_000,
+                helper: Some((77, 1234)),
+                helper_alive: false,
+                wiring: None,
+                demand: true,
+            };
+            // Idle checker last ran 900 ms ago (> HELPER_CHECK_MAX_NS): vouches()
+            // is false, yet a fresh play=1 report must wake the pollers.
+            live.publish(77, 1234, true, now - 900_000_000);
+            assert!(!live.vouches(r.helper, now));
+            assert!(wake_for_demand(&r, &live, now));
+            // play=0, stale mono_ns, future mono_ns, or missing helper never wake.
+            r.demand = false;
+            assert!(!wake_for_demand(&r, &live, now));
+            r.demand = true;
+            r.mono_ns = now - sgv2_supervisor::observe::SESSION_STALE_NS - 1;
+            assert!(!wake_for_demand(&r, &live, now));
+            r.mono_ns = now + sgv2_supervisor::observe::SESSION_SKEW_NS + 1;
+            assert!(!wake_for_demand(&r, &live, now));
+            r.mono_ns = now - 1_000_000;
+            r.helper = None;
+            assert!(!wake_for_demand(&r, &live, now));
+            // A helper already checked dead does not keep waking the pollers.
+            r.helper = Some((77, 1234));
+            live.publish(77, 1234, false, now - 10_000_000);
+            assert!(!wake_for_demand(&r, &live, now));
+            // A new helper pid/start does wake the pollers to check it.
+            r.helper = Some((78, 5678));
+            assert!(wake_for_demand(&r, &live, now));
+        }
+
+        #[test]
+        fn report_watch_invalidates_on_dir_replace_and_rearms() {
+            let base = std::env::temp_dir().join(format!("sgv2-repwatch-{}", std::process::id()));
+            let uid_dir = base.join("1000");
+            let helper = uid_dir.join("helper");
+            let _ = std::fs::remove_dir_all(&base);
+            std::fs::create_dir_all(&helper).unwrap();
+            let mut t = 10_000_000_000u64;
+            let mut w = ReportWatch::with_add_watch(helper.clone(), base.clone(), libc_inotify_add_watch, t);
+            assert!(w.fd().is_some());
+            assert_eq!(w.rearm(t), WatchState::Retained);
+            // Same-tick directory replacement (without an intervening drain)
+            // must report WatchState::Rebuilt immediately so the loop rereads.
+            let old = uid_dir.join("helper.old");
+            std::fs::rename(&helper, &old).unwrap();
+            std::fs::create_dir_all(&helper).unwrap();
+            assert_eq!(w.rearm(t), WatchState::Rebuilt);
+            assert_eq!(w.rearm(t), WatchState::Retained);
+            // Removing the helper directory invalidates the watch so the loop
+            // drops back to the 10 ms tick until it exists again.
+            std::fs::remove_dir_all(&helper).unwrap();
+            w.drain();
+            assert!(w.fd().is_none());
+            assert_eq!(w.rearm(t), WatchState::Down);
+            // Recreating the directory stays backed off until WATCH_RETRY_NS
+            // has elapsed, then re-arms and wakes wait_until on rename.
+            std::fs::create_dir_all(&helper).unwrap();
+            assert_eq!(w.rearm(t + 10_000_000), WatchState::Down);
+            t += WATCH_RETRY_NS;
+            assert_eq!(w.rearm(t), WatchState::Rebuilt);
+            assert!(w.fd().is_some());
+            let tmp = helper.join(".session.tmp");
+            std::fs::write(&tmp, b"play=1\n").unwrap();
+            std::fs::rename(&tmp, helper.join("session")).unwrap();
+            let wake = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+            assert!(wake >= 0);
+            assert!(w.wait_until(now_ns() + 200_000_000, wake));
+            unsafe { libc::close(wake) };
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        #[test]
+        fn report_watch_stops_at_runtime_root_and_backs_off_on_failure() {
+            use std::sync::Mutex;
+            static RECORDED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+            static FAIL_WATCH: AtomicBool = AtomicBool::new(false);
+
+            fn spy_add_watch(fd: i32, path: *const libc::c_char, mask: u32) -> i32 {
+                // SAFETY: `path` is a valid NUL-terminated string from `ReportWatch`.
+                let cstr = unsafe { std::ffi::CStr::from_ptr(path) };
+                let p = PathBuf::from(cstr.to_string_lossy().into_owned());
+                RECORDED.lock().unwrap().push(p);
+                if FAIL_WATCH.load(Ordering::Acquire) {
+                    return -1;
+                }
+                libc_inotify_add_watch(fd, path, mask)
+            }
+
+            let base = std::env::temp_dir().join(format!("sgv2-repwatch-stop-{}", std::process::id()));
+            let uid_dir = base.join("1000");
+            let helper = uid_dir.join("helper");
+            let _ = std::fs::remove_dir_all(&base);
+            std::fs::create_dir_all(&helper).unwrap();
+
+            // 1. Ancestor walk stops at `stop_at` (`base`) and never watches
+            // system parents like `/tmp` or `/run`.
+            RECORDED.lock().unwrap().clear();
+            FAIL_WATCH.store(false, Ordering::Release);
+            let t0 = 20_000_000_000u64;
+            let w = ReportWatch::with_add_watch(helper.clone(), base.clone(), spy_add_watch, t0);
+            assert!(w.fd().is_some());
+            assert_eq!(*RECORDED.lock().unwrap(), vec![helper.clone(), uid_dir.clone(), base.clone()]);
+            drop(w);
+
+            // 2. When `inotify_add_watch` fails on an ancestor (e.g. SELinux
+            // denial on the last ancestor after earlier watches succeeded),
+            // partial watches are closed, the watch stays Down, and retries
+            // happen at most once per WATCH_RETRY_NS.
+            fn spy_fail_last_ancestor(fd: i32, path: *const libc::c_char, mask: u32) -> i32 {
+                // SAFETY: `path` is a valid NUL-terminated string from `ReportWatch`.
+                let cstr = unsafe { std::ffi::CStr::from_ptr(path) };
+                let p = PathBuf::from(cstr.to_string_lossy().into_owned());
+                RECORDED.lock().unwrap().push(p.clone());
+                if FAIL_WATCH.load(Ordering::Acquire)
+                    && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("sgv2-repwatch-stop-"))
+                {
+                    return -1;
+                }
+                libc_inotify_add_watch(fd, path, mask)
+            }
+
+            RECORDED.lock().unwrap().clear();
+            FAIL_WATCH.store(true, Ordering::Release);
+            let mut w = ReportWatch::with_add_watch(helper.clone(), base.clone(), spy_fail_last_ancestor, t0);
+            assert!(w.fd().is_none());
+            // All three watches (helper, uid_dir, base) were attempted before
+            // failing on `base` and closing the fd.
+            assert_eq!(RECORDED.lock().unwrap().len(), 3);
+            // 99 ticks inside the 1 s backoff window make zero extra syscalls.
+            for step in 1..100u64 {
+                assert_eq!(w.rearm(t0 + step * TICK_NS), WatchState::Down);
+            }
+            assert_eq!(RECORDED.lock().unwrap().len(), 3);
+            // At t0 + WATCH_RETRY_NS, one retry runs and backs off again.
+            assert_eq!(w.rearm(t0 + WATCH_RETRY_NS), WatchState::Down);
+            assert_eq!(RECORDED.lock().unwrap().len(), 6);
+            assert_eq!(w.rearm(t0 + WATCH_RETRY_NS + TICK_NS), WatchState::Down);
+            assert_eq!(RECORDED.lock().unwrap().len(), 6);
+            // Once the failure clears, the next due retry succeeds.
+            FAIL_WATCH.store(false, Ordering::Release);
+            assert_eq!(w.rearm(t0 + 2 * WATCH_RETRY_NS), WatchState::Rebuilt);
+            assert!(w.fd().is_some());
+            drop(w);
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        #[test]
+        fn watch_loss_clamps_slow_deadline_and_rearm_rereads_immediately() {
+            let now = 10_000_000_000u64;
+            let far = now + 900_000_000;
+            // Watch lost while asleep on a 1 s deadline: clamp to TICK_NS (10 ms).
+            assert_eq!(adjust_deadline(far, now, false, false, false), now + TICK_NS);
+            // Still slow with a live watch: keep the 1 s deadline unchanged.
+            assert_eq!(adjust_deadline(far, now, true, false, false), far);
+            // Watch re-armed after being down: tick immediately to reread any
+            // report renamed before the new watch bound.
+            assert_eq!(adjust_deadline(far, now, true, true, false), now);
+            // Waking for demand always schedules WAKE_TICK_NS (2 ms).
+            assert_eq!(adjust_deadline(far, now, false, true, true), now + pace::WAKE_TICK_NS);
         }
     }
 }

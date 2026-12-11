@@ -84,3 +84,31 @@ self-check and kernel ownership design. Acelogic performed the J813
 integration checks and added the T8142 transport description and continuous
 capture lifecycle fix. The tuning
 reader retains its existing aurora-audio-dsp and saku attribution.
+
+## Owner-local short-preset fill
+
+Short lsm2 presets remain model-only and mandatory muted without the optional
+`lsm2_param_fill` bundle record. The Python macOS collector obtains it from
+the owner's running AudioUnit after applying the strip and propstrip. It
+contains a full published ID/name readback, bound to the unit, AID, macOS
+build, strip, exact preset hash and complete source-configuration digest. Only the IDs absent from the preset may
+supply missing records; carried values are never overridden. The filled set
+must match the complete 1,021-ID schema. A saved append-map ID (21512 on the
+963-record presets) is accepted only when the unit publishes it, and stays out
+of the compiled model; any other unknown saved ID is refused. A unit that
+reports no version is recorded as version 0 and bound by the macOS build and
+the SHA-256 of its component executable. No tuning defaults are distributed.
+Existing companion/model/voicing release gates remain mandatory.
+
+The unit runs the filterbank stage its total `Latency` and look-ahead give,
+whatever its `FilterbankLatency` record says; a short preset leaves that
+record out and the unit then publishes a value it does not run. The compiler
+derives the stage the same way for every LSM2 tuning
+(`lsm2::effective_filterbank_latency_ms`); the engine derives its delay from
+the constructed bank's tap count, look-ahead and controller buffering.
+Full-preset payload bytes are unaffected: their records agree.
+
+Without that readback, `aurora-speaker-upgrade status` and `--check` say so:
+a restore image cannot host the AudioUnit, so the readback comes only from
+this unit's installer bundle, and only when it was read from exactly the
+pinned restore image's files and AudioDSP component.

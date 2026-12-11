@@ -18,14 +18,16 @@
 //!
 //! The heartbeat must be fresh in every PCM state, Closed included: the
 //! lease is never renewed on a page that merely exists. That works because
-//! the protect stage runs before the amps are linked (`node.always-process`,
-//! driven by PipeWire's dummy driver until the amps' sink joins its graph).
-//! The grant-before-start sequence is:
+//! the protect stage runs before the amps are linked: a client stream runs
+//! it on PipeWire's dummy driver until the amps' sink joins its graph, and
+//! the session helper's link to the hold (a sink with no device) keeps it
+//! running while the speakers are wanted. The grant-before-start sequence
+//! is:
 //!
 //! 1. The supervisor owns "Speaker Protection"; the kernel holds the floor.
-//! 2. PipeWire instantiates the plugin, which maps the page, and the protect
-//!    stage runs on the dummy driver: the heartbeat advances while the
-//!    speaker PCM is Closed.
+//! 2. PipeWire instantiates the plugin, which maps the page. A client
+//!    stream starts and runs the protect stage on the dummy driver: the
+//!    heartbeat advances while the speaker PCM is Closed.
 //! 3. Two clean ticks (fresh heartbeat, plugin healthy with the published
 //!    parameters, the helper's report fresh with only allowed links, the
 //!    speaker mux on the watched PCM, the amps at the operating point) and
@@ -42,8 +44,20 @@
 //!    PAUSED, SUSPENDED, an unknown state, or an XRUN that outlasts the
 //!    heartbeat bound releases at once, as does any other fault. The kernel stops the stream, the
 //!    helper unlinks the amps, the protect stage falls back to the dummy
-//!    driver and beats again; the sink keeps the PCM PREPARED and retries its
-//!    start, and the sequence resumes at 3 from there.
+//!    driver (the hold or the client keeps it running) and beats again; the
+//!    sink keeps the PCM PREPARED and retries its start, and the sequence
+//!    resumes at 3 from there.
+//! 6. With no client stream playing (the helper reports `play=0` once it has
+//!    unlinked and suspended the amps and the sense, so both PCMs are
+//!    Closed), a clean tick gives the grant back as idle: the kernel floors
+//!    the amps and refuses every start, so a closed PCM is never left
+//!    granted for anyone to open. The helper then unlinks the hold and the
+//!    protect stage stops with the last stream, as macOS stops its speaker
+//!    engine; the heartbeat goes stale, which grants nothing while nothing
+//!    is wanted, and every other check keeps running (at the idle pace, see
+//!    `pace`). The next stream runs the stage again from its first frame,
+//!    the report says `play=1`, and the grant comes once the engine has
+//!    beaten for two clean ticks; the sequence continues at 4.
 //!
 //! The heartbeat bound is two quanta plus a tick, plus [`START_GRACE_NS`]
 //! where the driver switch happens and nothing can play:
@@ -51,6 +65,17 @@
 //! - Open, owned by the engine's process: + grace. The PCM is not running,
 //!   only that process holds it and can start it, and it can do so only by
 //!   running the graph, which beats.
+//! - Opening (the status read waits behind an open in progress, so the
+//!   last proof is Closed and no stream can start until the open returns):
+//!   grace of [`OPENING_GRACE_NS`]. The sink's open blocks the graph's data
+//!   thread, so the engine cannot beat during it (~190 ms on the J700).
+//!   Once that open completes, the same pre-open beat keeps this allowance
+//!   for at most [`START_GRACE_NS`], until the first post-open beat. The PCM
+//!   reader can see Open/RUNNING before the graph runs again; reducing the
+//!   allowed age at that instant would make the old beat stale retroactively.
+//!   This handoff never extends Opening's heartbeat-age bound, survives a
+//!   transition only to the engine's own Open/RUNNING PCM, and ends at the
+//!   next beat (or any other PCM state).
 //! - RUNNING: + grace for [`START_GRACE_NS`] after it is first seen running,
 //!   strict from then on.
 //! - For [`GRANT_GRACE_WINDOW_NS`] after each grant, in any of those states,
@@ -74,6 +99,50 @@
 //!
 //! A dead or stopped engine therefore releases within one staleness bound,
 //! and nothing renews without it.
+//!
+//! # After a system sleep
+//!
+//! CLOCK_MONOTONIC does not count the time the system spent suspended, so
+//! the engine's last beat before the sleep can look only a tick old at the
+//! thaw although the graph has not run since. Granting on that beat let
+//! the helper re-link the amps while PipeWire was still restarting its
+//! driver: the heartbeat went stale within the grant grace, the lease was
+//! released and granted again, and the sink's start failed (EPERM, then
+//! EPIPE) until the next resume left all five amps with a bad TDM clock
+//! (J316s, s2idle). So after the supervisor sees a sleep
+//! ([`Observer::note_sleep`]) the heartbeat counts as stale until the page's
+//! sequence advances past the value read on the first tick after it: a beat
+//! the engine made after the thaw. Nothing else changes: if no beat comes,
+//! no grant comes either.
+//!
+//! The first grant after a sleep is followed by a longer heartbeat pause
+//! than at boot: the helper re-links the amps and the sink opens and
+//! prepares the PCM on hardware that has just resumed (J316s, pm_test and
+//! s2idle: the engine had beaten after the thaw, the grant came, and the
+//! heartbeat was stale ~120 ms later with the PCM prepared, not running).
+//! Releasing there made the sink's start fail and the lease flap. So for
+//! that grant only, while the PCM is the engine's own and not running
+//! (Opening, or Open by the engine's process: nothing reaches the amps), the
+//! heartbeat may be up to [`RESUME_GRACE_NS`] old, until the first beat
+//! after the grant. RUNNING, Closed, any other owner or state, and every
+//! other check stay as strict as ever; once the window passes without a
+//! beat, the lease is released as before.
+//!
+//! # After a graph change
+//!
+//! A WirePlumber restart under a grant takes the graph down and builds it
+//! again: the protect stage stops beating and the supervisor releases.
+//! While the graph comes back the engine beats in short runs. Each run gave
+//! two clean ticks and a grant, and the next pause or a transient link
+//! report ended it again (J413: 17 grants for 10 restarts, each a possible
+//! click or gap). So after a fault release on a stale heartbeat or a PCM
+//! held by another process ([`Observer::note_fault_release`]) the heartbeat
+//! counts as stale until it has been fresh on every tick for
+//! [`GRAPH_SETTLE_NS`]. One graph change gives one grant. A stale tick in
+//! that time starts the wait again. This only delays a grant: the settle
+//! is over before the next grant can come, so it never touches a held
+//! lease. Releases on any other fault, and a stream starting from idle,
+//! still need just the two clean ticks.
 
 use crate::lease::Observation;
 
@@ -131,6 +200,12 @@ pub enum PcmState {
     Running {
         owner: u32,
     },
+    /// Closed at the last read, and the read since then has been waiting
+    /// behind an open in progress (the status read takes the PCM's
+    /// open_mutex). No stream can start before that open returns; the read
+    /// that follows proves its owner. Only the supervisor's snapshot view
+    /// makes this state, never a `/proc` parse.
+    Opening,
     /// Not readable, or not read recently enough: no proof of anything.
     Unknown,
 }
@@ -145,6 +220,7 @@ impl PcmState {
             PcmState::Running { owner } => (3, owner),
             PcmState::Unknown => (4, 0),
             PcmState::Xrun { owner } => (5, owner),
+            PcmState::Opening => (6, 0),
         };
         k << 32 | u64::from(o)
     }
@@ -157,6 +233,7 @@ impl PcmState {
             2 => PcmState::Stopped { owner },
             3 => PcmState::Running { owner },
             5 => PcmState::Xrun { owner },
+            6 => PcmState::Opening,
             _ => PcmState::Unknown,
         }
     }
@@ -194,6 +271,9 @@ pub struct SessionReport {
     /// The wiring the protect stage was built with (its `sgv2.wiring`), as
     /// the helper read it from the graph.
     pub wiring: Option<u64>,
+    /// Whether a client stream plays into the protect stage (`play=`). A
+    /// helper that does not report it always wants the speakers.
+    pub demand: bool,
 }
 
 pub trait SessionView {
@@ -226,6 +306,24 @@ pub const GRANT_GRACE_WINDOW_NS: u64 = 250_000_000;
 /// Extra heartbeat age tolerated just after a grant (not added to
 /// [`START_GRACE_NS`]: the larger of the two applies).
 pub const GRANT_GRACE_NS: u64 = 100_000_000;
+/// Extra heartbeat age tolerated while the speaker PCM is [`PcmState::Opening`]
+/// (and [`START_GRACE_NS`] once it is open): the sink's open blocks the
+/// graph's data thread, so the engine cannot beat, and nothing can play
+/// until the open returns. The J700's first open after a grant takes about
+/// 190 ms; the supervisor's view keeps Opening for at most this long.
+pub const OPENING_GRACE_NS: u64 = 500_000_000;
+/// Extra heartbeat age tolerated, after the first grant that follows a
+/// system sleep, while the engine's PCM is opening or open but not running
+/// and the engine has not beaten since that grant (see the module notes).
+pub const RESUME_GRACE_NS: u64 = 500_000_000;
+/// After a system sleep the heartbeat counts as fresh only once the engine
+/// has beaten steadily (every tick fresh) for this long: PipeWire resyncs
+/// its graph and drivers in the first moments after the thaw.
+pub const RESUME_SETTLE_NS: u64 = 500_000_000;
+/// After a fault release on a stale heartbeat or a foreign PCM owner (the
+/// graph changed under the grant), the heartbeat counts as fresh only once
+/// the engine has beaten steadily (every tick fresh) for this long.
+pub const GRAPH_SETTLE_NS: u64 = 300_000_000;
 
 /// Freshness bound while the engine runs: two unit quanta (the
 /// architecture's "at most 2 quanta stale") plus one supervisor tick.
@@ -251,6 +349,10 @@ pub struct Observer {
     quantum: Option<u64>,
     was_running: bool,
     grace_until: Option<u64>,
+    /// The engine beat seen while Opening, and the one-shot deadline for
+    /// handing it to Open/RUNNING. Cleared on a new beat or any other state.
+    opening_beat: Option<(u32, u64)>,
+    opening_handoff_until: Option<u64>,
     /// When the current XRUN was first seen.
     xrun_since: Option<u64>,
     granted_at: Option<u64>,
@@ -259,6 +361,25 @@ pub struct Observer {
     expected_wiring: Option<u64>,
     /// The last fresh report's wiring, when it was not the expected one.
     wrong_wiring: Option<Option<u64>>,
+    /// After a system sleep: `Some(None)` until the next tick reads the
+    /// page, then `Some(Some(seq))` until the sequence passes that value.
+    after_sleep: Option<Option<u64>>,
+    /// After the first post-sleep beat: since when every tick was fresh.
+    settle_since: Option<u64>,
+    /// The last tick's PCM state and heartbeat age, for the release log.
+    last_pcm: Option<PcmState>,
+    last_beat_age_ns: Option<u64>,
+    /// A sleep happened and no grant has followed it yet.
+    sleep_before_grant: bool,
+    /// The first grant after a sleep: when, and the sequence at that tick.
+    resume_grant: Option<(u64, u64)>,
+    /// The last tick proved the engine's sense input (see
+    /// [`Observer::sense_proven`]).
+    sense_proven: bool,
+    /// After a fault release that changed the graph: `Some(None)` until the
+    /// heartbeat is fresh, then `Some(Some(since))` while every tick stays
+    /// fresh, until [`GRAPH_SETTLE_NS`] has passed.
+    graph_settle: Option<Option<u64>>,
 }
 
 impl Observer {
@@ -277,11 +398,54 @@ impl Observer {
             quantum: None,
             was_running: false,
             grace_until: None,
+            opening_beat: None,
+            opening_handoff_until: None,
             xrun_since: None,
             granted_at: None,
             expected_wiring: None,
             wrong_wiring: None,
+            after_sleep: None,
+            settle_since: None,
+            last_pcm: None,
+            last_beat_age_ns: None,
+            sleep_before_grant: false,
+            resume_grant: None,
+            sense_proven: false,
+            graph_settle: None,
         }
+    }
+
+    /// Whether the last tick proved that the engine's sense ports carry the
+    /// sense input the self-check verified: the page is valid and runs the
+    /// expected blob, and a fresh report from the live session helper says
+    /// the protect stage was built with the proven wiring, nothing but the
+    /// sense node feeds its sense ports (in order), and the sense node is at
+    /// unity. The engine's health is not part of it: a unit whose release
+    /// gates mute it (an unqualified LSID companion) still has a proven
+    /// sense input. With no expected wiring nothing is proven.
+    pub fn sense_proven(&self) -> bool {
+        self.sense_proven
+    }
+
+    /// The system slept since the last tick (the kernel's suspend counters
+    /// or CLOCK_BOOTTIME ran ahead of CLOCK_MONOTONIC): no beat from before
+    /// it counts as fresh (see the module notes).
+    pub fn note_sleep(&mut self) {
+        self.after_sleep = Some(None);
+        self.settle_since = None;
+        self.sleep_before_grant = true;
+        self.resume_grant = None;
+    }
+
+    /// Whether the heartbeat is held stale for a beat made after a sleep.
+    pub fn waiting_after_sleep(&self) -> bool {
+        self.after_sleep.is_some() || self.settle_since.is_some()
+    }
+
+    /// The last tick's speaker PCM state and engine heartbeat age (ms), for
+    /// the release log.
+    pub fn last_tick(&self) -> (Option<PcmState>, Option<u64>) {
+        (self.last_pcm, self.last_beat_age_ns.map(|a| a / 1_000_000))
     }
 
     /// The wiring a fresh session report named, when it is not the one the
@@ -295,10 +459,30 @@ impl Observer {
         self.expected_wiring = Some(wiring);
     }
 
+    /// The supervisor released on a fault (`why`). A stale heartbeat or a
+    /// PCM held by another process means the graph changed under the
+    /// grant: the next grant waits until the engine has beaten steadily for
+    /// [`GRAPH_SETTLE_NS`] (see the module notes). Any other fault keeps
+    /// the plain two clean ticks.
+    pub fn note_fault_release(&mut self, why: &Observation) {
+        if !why.heartbeat_fresh || !why.pcm_owner_ok {
+            self.graph_settle = Some(None);
+        }
+    }
+
+    /// Whether the heartbeat is held stale while the graph settles after a
+    /// fault release.
+    pub fn graph_settling(&self) -> bool {
+        self.graph_settle.is_some()
+    }
+
     /// The supervisor granted at `now_ns`: the re-link and driver switch
     /// that follow get [`GRANT_GRACE_NS`].
     pub fn note_grant(&mut self, now_ns: u64) {
         self.granted_at = Some(now_ns);
+        if std::mem::take(&mut self.sleep_before_grant) {
+            self.resume_grant = self.last_seq.map(|seq| (now_ns, seq));
+        }
     }
 
     /// Why the last tick's session report did not hold ("" if it did): for
@@ -351,6 +535,27 @@ impl Observer {
         }
         self.last_seq = Some(e.seq);
         self.last_frames = e.frames;
+        // after a sleep, only a beat made after the first post-sleep read counts
+        let held_after_sleep = match self.after_sleep {
+            Some(None) => {
+                self.after_sleep = Some(Some(e.seq));
+                true
+            }
+            Some(Some(floor)) if e.valid && e.seq > floor => {
+                // a beat after the thaw: now it must keep beating for a while
+                self.after_sleep = None;
+                self.settle_since = None;
+                true
+            }
+            Some(Some(floor)) => {
+                // a restarted page counts again from its own sequence
+                if e.seq < floor {
+                    self.after_sleep = Some(Some(e.seq));
+                }
+                true
+            }
+            None => false,
+        };
 
         let closed = matches!(p, PcmState::Closed);
         let running = matches!(p, PcmState::Running { .. });
@@ -361,7 +566,32 @@ impl Observer {
             self.grace_until = None;
         }
         self.was_running = running;
+        let opening_handoff = match p {
+            PcmState::Opening => {
+                self.opening_beat = e.valid.then_some((e.pid, e.seq));
+                self.opening_handoff_until = None;
+                0
+            }
+            PcmState::Open { owner } | PcmState::Running { owner }
+                if e.valid && owner != 0 && owner == e.pid && self.opening_beat == Some((e.pid, e.seq)) =>
+            {
+                let until = *self.opening_handoff_until.get_or_insert(now_ns.saturating_add(START_GRACE_NS));
+                if now_ns < until {
+                    OPENING_GRACE_NS
+                } else {
+                    self.opening_beat = None;
+                    self.opening_handoff_until = None;
+                    0
+                }
+            }
+            _ => {
+                self.opening_beat = None;
+                self.opening_handoff_until = None;
+                0
+            }
+        };
         let start_grace = match p {
+            PcmState::Opening => OPENING_GRACE_NS,
             PcmState::Open { .. } => START_GRACE_NS,
             PcmState::Running { .. } if self.grace_until.is_some_and(|t| now_ns < t) => START_GRACE_NS,
             _ => 0,
@@ -373,7 +603,20 @@ impl Observer {
                 0
             }
         };
-        let grace = start_grace.max(grant_grace);
+        // the first grant after a sleep: the engine's own PCM, not running,
+        // until the first beat after the grant or the window ends
+        let resume_grace = match self.resume_grant {
+            Some((t, seq0)) if e.valid && e.seq == seq0 && now_ns.saturating_sub(t) < RESUME_GRACE_NS => match p {
+                PcmState::Opening => RESUME_GRACE_NS,
+                PcmState::Open { owner } if owner != 0 && owner == e.pid => RESUME_GRACE_NS,
+                _ => 0,
+            },
+            _ => {
+                self.resume_grant = None;
+                0
+            }
+        };
+        let grace = start_grace.max(grant_grace).max(opening_handoff).max(resume_grace);
 
         let heartbeat_fresh = match self.quantum.filter(|q| (1..=MAX_QUANTUM).contains(q)) {
             Some(q) => {
@@ -384,10 +627,55 @@ impl Observer {
             }
             None => false,
         };
+        self.last_pcm = Some(p);
+        self.last_beat_age_ns = self.last_advance_ns.map(|t| now_ns.saturating_sub(t));
+        // after a sleep: fresh only once every tick has been fresh for RESUME_SETTLE_NS
+        let settling = if held_after_sleep {
+            if self.after_sleep.is_none() {
+                if heartbeat_fresh {
+                    self.settle_since = Some(now_ns);
+                } else {
+                    self.after_sleep = Some(Some(e.seq));
+                }
+            }
+            true
+        } else if let Some(t0) = self.settle_since {
+            if !heartbeat_fresh {
+                self.settle_since = None;
+                self.after_sleep = Some(Some(e.seq));
+                true
+            } else if now_ns.saturating_sub(t0) >= RESUME_SETTLE_NS {
+                self.settle_since = None;
+                false
+            } else {
+                true
+            }
+        } else {
+            false
+        };
+        // after a fault release that changed the graph: fresh only once
+        // every tick has been fresh for GRAPH_SETTLE_NS
+        let graph_settling = match self.graph_settle {
+            None => false,
+            Some(_) if !heartbeat_fresh => {
+                self.graph_settle = Some(None);
+                true
+            }
+            Some(None) => {
+                self.graph_settle = Some(Some(now_ns));
+                true
+            }
+            Some(Some(t0)) if now_ns.saturating_sub(t0) >= GRAPH_SETTLE_NS => {
+                self.graph_settle = None;
+                false
+            }
+            Some(Some(_)) => true,
+        };
+        let heartbeat_fresh = heartbeat_fresh && !settling && !graph_settling;
         // only the plugin's host process may hold the speaker PCM
         let pcm_owner_ok = match p.owner() {
             Some(owner) => owner == e.pid && e.pid != 0,
-            None => closed,
+            None => closed || matches!(p, PcmState::Opening),
         };
         // an underrun the sink recovers from, for at most the heartbeat bound
         if matches!(p, PcmState::Xrun { .. }) {
@@ -400,7 +688,8 @@ impl Observer {
             _ => false,
         };
         let pcm_state_ok =
-            matches!(p, PcmState::Closed | PcmState::Open { .. } | PcmState::Running { .. }) || recovering;
+            matches!(p, PcmState::Closed | PcmState::Opening | PcmState::Open { .. } | PcmState::Running { .. })
+                || recovering;
         // A new engine generation: another process, a page that became
         // valid, or a sequence that restarted.
         let restarted = self.last_seq_before.is_some_and(|l| e.seq < l);
@@ -436,6 +725,13 @@ impl Observer {
         if session_fresh {
             self.wrong_wiring = (!wiring_ok).then_some(s.wiring);
         }
+        self.sense_proven = e.valid
+            && e.params_crc == self.expected_params_crc
+            && self.expected_wiring.is_some()
+            && session_fresh
+            && wiring_ok
+            && s.links_ok
+            && s.carrier_ok;
         Observation {
             heartbeat_fresh,
             plugin_ok,
@@ -446,6 +742,7 @@ impl Observer {
             // the supervisor fills these from the kernel
             route_ok: false,
             amps_ok: false,
+            demand: session_fresh && s.demand,
         }
     }
 }
@@ -503,6 +800,7 @@ pub fn combine(states: &[PcmState]) -> PcmState {
     fn rank(x: PcmState) -> u8 {
         match x {
             PcmState::Closed => 0,
+            PcmState::Opening => 1,
             PcmState::Open { .. } => 1,
             PcmState::Running { .. } => 2,
             PcmState::Xrun { .. } => 3,
@@ -579,9 +877,10 @@ pub fn speaker_pcm_problem(info: &PcmInfo, card: u32, device: u32) -> Option<Str
 }
 
 /// Parse the helper's report,
-/// `links=<0|1> carrier=<0|1> mono_ns=<t> pid=<pid> start=<ticks>\n`.
-/// Anything else, including a report without its final newline or without
-/// its writer, is absent.
+/// `links=<0|1> carrier=<0|1> mono_ns=<t> pid=<pid> start=<ticks>\n`, with
+/// optional `wiring=<hash>` and `play=<0|1>` (absent: playing). Anything
+/// else, including a report without its final newline or without its
+/// writer, or a `play` other than 0 or 1, is absent.
 ///
 /// The view then sets `helper_alive` with [`helper_is`].
 pub fn parse_session(text: &str) -> SessionReport {
@@ -592,6 +891,7 @@ pub fn parse_session(text: &str) -> SessionReport {
     let mut pid = None;
     let mut start = None;
     let mut wiring = None;
+    let mut play = None;
     for w in body.split_whitespace() {
         let Some((k, v)) = w.split_once('=') else { return SessionReport::default() };
         let slot = match k {
@@ -600,6 +900,7 @@ pub fn parse_session(text: &str) -> SessionReport {
             "mono_ns" => &mut mono,
             "pid" => &mut pid,
             "start" => &mut start,
+            "play" => &mut play,
             "wiring" => {
                 if wiring.is_some() {
                     return SessionReport::default();
@@ -614,6 +915,12 @@ pub fn parse_session(text: &str) -> SessionReport {
         }
         *slot = Some(v.parse::<u64>().ok());
     }
+    let demand = match play {
+        None => true,
+        Some(Some(1)) => true,
+        Some(Some(0)) => false,
+        Some(_) => return SessionReport::default(),
+    };
     match (links.flatten(), carrier.flatten(), mono.flatten()) {
         (Some(l @ 0..=1), Some(c @ 0..=1), Some(m)) if m > 0 => match (pid.flatten(), start.flatten()) {
             (Some(p), Some(st)) if p > 0 && p <= u64::from(u32::MAX) => SessionReport {
@@ -624,6 +931,7 @@ pub fn parse_session(text: &str) -> SessionReport {
                 helper: Some((p as u32, st)),
                 helper_alive: false,
                 wiring: wiring.flatten(),
+                demand,
             },
             _ => SessionReport::default(),
         },
@@ -693,6 +1001,7 @@ mod tests {
             helper: Some((77, 1234)),
             helper_alive: true,
             wiring: Some(0x0979_c55e_d5dd_f377),
+            demand: true,
         }
     }
 
@@ -742,6 +1051,158 @@ mod tests {
             }
             // idle (the protect stage on the dummy driver) needs the same proof
             assert_eq!(simulate(q, PcmState::Closed, 5, 0, 0), 0, "quantum {q} closed");
+        }
+    }
+
+    /// The heartbeat pauses while the sink's open blocks the graph (the
+    /// J700: ~190 ms): Opening tolerates it up to OPENING_GRACE_NS, Closed
+    /// does not, and the owner and PCM checks hold throughout.
+    #[test]
+    fn an_opening_pcm_tolerates_the_heartbeat_pause_of_the_open() {
+        for (pcm, fresh) in [(PcmState::Opening, true), (PcmState::Closed, false)] {
+            let mut o = Observer::new(7, 48_000, TICK);
+            o.observe(&mut || 1, &mut E(beat(1, 512, 1)), &mut P(PcmState::Closed), &mut S(session(1)));
+            o.observe(
+                &mut || 10_666_667,
+                &mut E(beat(2, 512, 10_666_667)),
+                &mut P(PcmState::Closed),
+                &mut S(session(10_666_667)),
+            );
+            // no beat for 300 ms, well past any grant window (none here)
+            let now = 10_666_667 + 300_000_000;
+            let obs = o.observe(&mut || now, &mut E(beat(2, 512, 10_666_667)), &mut P(pcm), &mut S(session(now)));
+            assert_eq!(obs.heartbeat_fresh, fresh, "{pcm:?}");
+            assert!(obs.pcm_owner_ok && obs.pcm_state_ok, "{pcm:?}");
+            // and not forever
+            let late = 10_666_667 + OPENING_GRACE_NS + 100_000_000;
+            let obs = o.observe(&mut || late, &mut E(beat(2, 512, 10_666_667)), &mut P(pcm), &mut S(session(late)));
+            assert!(!obs.heartbeat_fresh, "{pcm:?} after the grace");
+        }
+        assert_eq!(PcmState::unpack(PcmState::Opening.pack()), PcmState::Opening);
+        assert_eq!(PcmState::Opening.owner(), None);
+    }
+
+    /// J700: after the first grant, the sink's open blocks the graph for
+    /// about 190 ms. The PCM reader sees the completed open before the
+    /// graph publishes its first post-open beat. Dropping Opening's age
+    /// allowance on that tick withdrew a healthy grant at about +210 ms.
+    #[test]
+    fn first_grant_survives_open_completion_before_the_next_heartbeat() {
+        use crate::lease::{Action, Lease};
+
+        for completed in [PcmState::Open { owner: PID }, PcmState::Running { owner: PID }] {
+            let mut o = Observer::new(7, 48_000, TICK);
+            let mut lease = Lease::default();
+            let mut seq = 0;
+            let mut mono = 0;
+            let mut at = |o: &mut Observer, now: u64, advancing: bool, pcm| {
+                if advancing {
+                    seq += 1;
+                    mono = now;
+                }
+                let obs = o.observe(&mut || now, &mut E(beat(seq, 512, mono)), &mut P(pcm), &mut S(session(now)));
+                Observation { route_ok: true, amps_ok: true, ..obs }
+            };
+            // The sequence also repeats after a service restart on resume.
+            for cycle in 0..6 {
+                let base = 1_000_000_000 + cycle * 1_000_000_000;
+                for k in 0..4 {
+                    lease.tick(at(&mut o, base + k * TICK, true, PcmState::Closed));
+                }
+                assert!(lease.held());
+                let grant = base + 3 * TICK;
+                o.note_grant(grant);
+                for k in 1..21 {
+                    assert_eq!(lease.tick(at(&mut o, grant + k * TICK, false, PcmState::Opening)), Action::Renew);
+                }
+                // Open has completed, but the engine page still contains
+                // the pre-open beat. The next beat is three ticks later.
+                for k in 21..24 {
+                    assert_eq!(lease.tick(at(&mut o, grant + k * TICK, false, completed)), Action::Renew);
+                }
+                assert_eq!(lease.tick(at(&mut o, grant + 24 * TICK, true, completed)), Action::Renew);
+                // A real stop must still withdraw immediately.
+                assert_eq!(
+                    lease.tick(at(&mut o, grant + 25 * TICK, true, PcmState::Stopped { owner: PID })),
+                    Action::Release
+                );
+            }
+        }
+    }
+
+    /// A completed open gets one bounded handoff of the old beat, not a
+    /// new watchdog deadline on every Open/RUNNING transition.
+    #[test]
+    fn opening_handoff_expires_and_a_resumed_heartbeat_ends_it() {
+        for resumed in [false, true] {
+            let mut o = Observer::new(7, 48_000, TICK);
+            let last = 100_000_000;
+            let run = PcmState::Running { owner: PID };
+            let at =
+                |o: &mut Observer, now, e, pcm| o.observe(&mut || now, &mut E(e), &mut P(pcm), &mut S(session(now)));
+            at(&mut o, last - TICK, beat(1, 512, last - TICK), PcmState::Closed);
+            at(&mut o, last, beat(2, 512, last), PcmState::Closed);
+            let old = beat(2, 512, last);
+            assert!(at(&mut o, last + 300_000_000, old, PcmState::Opening).heartbeat_fresh);
+            let complete = last + 310_000_000;
+            assert!(at(&mut o, complete, old, PcmState::Open { owner: PID }).heartbeat_fresh);
+            // Open -> RUNNING must not restart the handoff timer.
+            assert!(at(&mut o, complete + START_GRACE_NS - 1, old, run).heartbeat_fresh);
+            if resumed {
+                let now = complete + START_GRACE_NS;
+                let fresh = beat(3, 512, now);
+                assert!(at(&mut o, now, fresh, run).heartbeat_fresh);
+                // The old 500 ms Opening allowance is gone; the ordinary
+                // RUNNING/driver-switch bound applies, then a real stall
+                // releases. Clock and advancement checks both still run.
+                assert!(
+                    !at(&mut o, now + stale_ns(512, 48_000, TICK) + START_GRACE_NS + 1, fresh, run).heartbeat_fresh
+                );
+            } else {
+                assert!(!at(&mut o, complete + START_GRACE_NS, old, run).heartbeat_fresh);
+                assert!(!at(&mut o, complete + START_GRACE_NS + 1, old, PcmState::Open { owner: PID }).heartbeat_fresh);
+            }
+        }
+    }
+
+    #[test]
+    fn opening_handoff_never_extends_the_original_heartbeat_age_bound() {
+        let mut o = Observer::new(7, 48_000, TICK);
+        let last = 100_000_000;
+        let at = |o: &mut Observer, now, e, pcm| o.observe(&mut || now, &mut E(e), &mut P(pcm), &mut S(session(now)));
+        at(&mut o, last - TICK, beat(1, 512, last - TICK), PcmState::Closed);
+        at(&mut o, last, beat(2, 512, last), PcmState::Closed);
+        let old = beat(2, 512, last);
+        let deadline = last + OPENING_GRACE_NS + stale_ns(512, 48_000, TICK);
+        assert!(at(&mut o, deadline - 2, old, PcmState::Opening).heartbeat_fresh);
+        let open = PcmState::Open { owner: PID };
+        assert!(at(&mut o, deadline - 1, old, open).heartbeat_fresh);
+        assert!(!at(&mut o, deadline + 1, old, open).heartbeat_fresh);
+    }
+
+    #[test]
+    fn opening_handoff_cannot_cross_a_fault_or_engine_generation() {
+        let last = 100_000_000;
+        let old = beat(2, 512, last);
+        let open = PcmState::Open { owner: PID };
+        for (e, pcm) in [
+            (old, PcmState::Closed),
+            (old, PcmState::Unknown),
+            (old, PcmState::Stopped { owner: PID }),
+            (old, PcmState::Xrun { owner: PID }),
+            (old, PcmState::Open { owner: PID + 1 }),
+            (EngineState { pid: PID + 1, ..old }, PcmState::Open { owner: PID + 1 }),
+            (EngineState { valid: false, ..old }, open),
+            (EngineState { seq: 1, ..old }, open),
+        ] {
+            let mut o = Observer::new(7, 48_000, TICK);
+            let at =
+                |o: &mut Observer, now, e, pcm| o.observe(&mut || now, &mut E(e), &mut P(pcm), &mut S(session(now)));
+            at(&mut o, last - TICK, beat(1, 512, last - TICK), PcmState::Closed);
+            at(&mut o, last, old, PcmState::Closed);
+            assert!(at(&mut o, last + 300_000_000, old, PcmState::Opening).heartbeat_fresh);
+            at(&mut o, last + 310_000_000, e, pcm);
+            assert!(!at(&mut o, last + 320_000_000, old, open).heartbeat_fresh, "{e:?}, {pcm:?}");
         }
     }
 
@@ -914,6 +1375,22 @@ mod tests {
     }
 
     #[test]
+    fn demand_comes_only_from_a_fresh_report_that_says_a_stream_plays() {
+        let mut o = Observer::new(7, 48_000, TICK);
+        let now = 10_000_000_000u64;
+        o.observe(&mut || 1, &mut E(EngineState::default()), &mut P(PcmState::Closed), &mut S(session(1)));
+        let mut at = |r: SessionReport| {
+            o.observe(&mut || now, &mut E(EngineState::default()), &mut P(PcmState::Closed), &mut S(r)).demand
+        };
+        assert!(at(session(now)));
+        assert!(!at(SessionReport { demand: false, ..session(now) }));
+        // a stale report or a dead writer asks for nothing
+        assert!(!at(session(now - SESSION_STALE_NS - 1)));
+        assert!(!at(SessionReport { helper_alive: false, ..session(now) }));
+        assert!(!at(SessionReport::default()));
+    }
+
+    #[test]
     fn links_count_only_for_the_wiring_the_self_check_proved() {
         let mut o = Observer::new(7, 48_000, TICK);
         o.expect_wiring(0x0979_c55e_d5dd_f377);
@@ -933,6 +1410,38 @@ mod tests {
     }
 
     #[test]
+    fn the_sense_input_is_proven_only_for_this_blob_and_the_proven_wiring() {
+        let now = 1_000_000_000u64;
+        // health is not part of the proof: a release-gated (fail-safe) unit
+        // still has a proven sense input
+        let gated = sgv2_core::Health::FAILSAFE | sgv2_core::Health::NO_PARAMS;
+        let e = EngineState { valid: true, pid: PID, params_crc: 7, health: gated, ..Default::default() };
+        let proven = |o: &mut Observer, e: EngineState, r: SessionReport| {
+            o.observe(&mut || now, &mut E(e), &mut P(PcmState::Closed), &mut S(r));
+            o.sense_proven()
+        };
+        // no self-check wiring: nothing to prove against
+        let mut o = Observer::new(7, 48_000, TICK);
+        assert!(!proven(&mut o, e, session(now)));
+        let mut o = Observer::new(7, 48_000, TICK);
+        o.expect_wiring(0x0979_c55e_d5dd_f377);
+        o.observe(&mut || 1, &mut E(e), &mut P(PcmState::Closed), &mut S(session(1)));
+        assert!(proven(&mut o, e, session(now)));
+        // another blob, an invalid page
+        assert!(!proven(&mut o, EngineState { params_crc: 8, ..e }, session(now)));
+        assert!(!proven(&mut o, EngineState { valid: false, ..e }, session(now)));
+        // another wiring, a foreign link, a scaled sense node
+        assert!(!proven(&mut o, e, SessionReport { wiring: Some(0x291295bd06c656d0), ..session(now) }));
+        assert!(!proven(&mut o, e, SessionReport { links_ok: false, ..session(now) }));
+        assert!(!proven(&mut o, e, SessionReport { carrier_ok: false, ..session(now) }));
+        // a stale report or a writer not vouched alive
+        assert!(!proven(&mut o, e, session(now - SESSION_STALE_NS - 1)));
+        assert!(!proven(&mut o, e, SessionReport { helper_alive: false, ..session(now) }));
+        // and back
+        assert!(proven(&mut o, e, session(now)));
+    }
+
+    #[test]
     fn session_parsing_rejects_partial_and_mixed_reports() {
         let w = " pid=77 start=1234";
         let r = parse_session(&format!("links=1 carrier=1 mono_ns=123{w}\n"));
@@ -946,8 +1455,17 @@ mod tests {
                 helper: Some((77, 1234)),
                 helper_alive: false,
                 wiring: None,
+                demand: true,
             }
         );
+        // play: whether a client stream plays (absent: an older helper,
+        // which always wants the speakers)
+        assert!(!parse_session(&format!("links=1 carrier=1 mono_ns=123{w} play=0\n")).demand);
+        let r = parse_session(&format!("links=1 carrier=1 mono_ns=123{w} play=1\n"));
+        assert!(r.present && r.demand);
+        for bad in ["play=2", "play=", "play=x", "play=0 play=1"] {
+            assert!(!parse_session(&format!("links=1 carrier=1 mono_ns=123{w} {bad}\n")).present, "{bad}");
+        }
         let r = parse_session(&format!("links=0 carrier=1 mono_ns=123{w}\n"));
         assert!(r.present && !r.links_ok);
         // the protect stage's wiring, when the graph names one
@@ -1375,6 +1893,7 @@ mod tests {
             pcm_state_ok: true,
             route_ok: false,
             amps_ok: false,
+            demand: true,
         };
         s.tick(clean, &mut k).unwrap();
         assert_eq!(s.tick(clean, &mut k), Ok(Event::Granted));
@@ -1469,5 +1988,331 @@ mod tests {
         assert_eq!(why(session(now - SESSION_STALE_NS - 1)), "stale");
         assert_eq!(why(session(now + SESSION_SKEW_NS + 1)), "dated in the future");
         assert!(why(SessionReport { links_ok: false, ..session(now) }).starts_with("the helper reports"));
+    }
+
+    /// One tick of a 512-frame engine at 48 kHz whose last beat was `seq`
+    /// at `beat_ns`, the PCM running and the helper's report fresh.
+    fn sleep_tick(o: &mut Observer, now: u64, seq: u64, beat_ns: u64) -> bool {
+        let run = PcmState::Running { owner: PID };
+        o.observe(&mut || now, &mut E(beat(seq, 512, beat_ns)), &mut P(run), &mut S(session(now))).heartbeat_fresh
+    }
+
+    /// After a sleep the pre-sleep beat never counts, however recent it
+    /// looks on CLOCK_MONOTONIC: fresh again only after a beat made after
+    /// the first post-sleep read (J316s s2idle grant/release flap).
+    #[test]
+    fn a_beat_from_before_a_sleep_is_not_fresh() {
+        let mut o = Observer::new(7, 48_000, TICK);
+        let mut seq = 0;
+        let mut t = 0;
+        // a steady engine: fresh once the quantum is learnt
+        for k in 0..20 {
+            t += TICK;
+            seq += 1;
+            let fresh = sleep_tick(&mut o, t, seq, t - 1);
+            assert!(fresh || k < 2, "steady");
+        }
+        // the system sleeps; at the thaw CLOCK_MONOTONIC has not moved, so
+        // the last beat looks a tick old
+        o.note_sleep();
+        assert!(o.waiting_after_sleep());
+        for _ in 0..30 {
+            t += TICK;
+            assert!(!sleep_tick(&mut o, t, seq, t - TICK), "a pre-sleep beat counted");
+        }
+        // the engine beats again after the thaw: fresh once it has kept
+        // beating for RESUME_SETTLE_NS, and the hold ends
+        let first = t + TICK;
+        loop {
+            t += TICK;
+            seq += 1;
+            if sleep_tick(&mut o, t, seq, t - 1) {
+                break;
+            }
+            assert!(t - first <= RESUME_SETTLE_NS + TICK, "never fresh again");
+        }
+        assert!(t - first >= RESUME_SETTLE_NS, "fresh before the settle");
+        assert!(!o.waiting_after_sleep());
+    }
+
+    /// A beat that landed between the last tick and the sleep is read on
+    /// the first tick after it: it sets the floor and does not count.
+    #[test]
+    fn a_beat_read_first_after_the_sleep_does_not_count() {
+        let mut o = Observer::new(7, 48_000, TICK);
+        let (mut seq, mut t) = (0, 0);
+        for _ in 0..20 {
+            t += TICK;
+            seq += 1;
+            sleep_tick(&mut o, t, seq, t - 1);
+        }
+        o.note_sleep();
+        t += TICK;
+        seq += 1;
+        assert!(!sleep_tick(&mut o, t, seq, t - 1));
+        t += TICK;
+        assert!(!sleep_tick(&mut o, t, seq, t - TICK));
+        t += TICK;
+        seq += 1;
+        assert!(!sleep_tick(&mut o, t, seq, t - 1), "fresh without the settle");
+    }
+
+    /// No beat after a sleep: the heartbeat stays stale, so nothing grants.
+    #[test]
+    fn no_beat_after_a_sleep_stays_stale() {
+        let mut o = Observer::new(7, 48_000, TICK);
+        let (mut seq, mut t) = (0, 0);
+        for _ in 0..20 {
+            t += TICK;
+            seq += 1;
+            sleep_tick(&mut o, t, seq, t - 1);
+        }
+        o.note_sleep();
+        for _ in 0..1000 {
+            t += TICK;
+            assert!(!sleep_tick(&mut o, t, seq, t - 1));
+        }
+        assert!(o.waiting_after_sleep());
+    }
+
+    /// Ticks with the engine silent since `beat_ns` (its last beat `seq`)
+    /// and the PCM in state `p`, from `from` to `to`: whether every tick was
+    /// fresh, and the first stale tick.
+    fn silent_run(o: &mut Observer, from: u64, to: u64, seq: u64, beat_ns: u64, p: PcmState) -> Option<u64> {
+        let mut t = from;
+        while t <= to {
+            let fresh =
+                o.observe(&mut || t, &mut E(beat(seq, 512, beat_ns)), &mut P(p), &mut S(session(t))).heartbeat_fresh;
+            if !fresh {
+                return Some(t);
+            }
+            t += TICK;
+        }
+        None
+    }
+
+    /// After a sleep: beats every tick until the heartbeat is fresh again
+    /// (the settle); returns (seq, t) of that fresh tick.
+    fn settle(o: &mut Observer, mut seq: u64, mut t: u64) -> (u64, u64) {
+        for _ in 0..200 {
+            t += TICK;
+            seq += 1;
+            let c = PcmState::Closed;
+            if o.observe(&mut || t, &mut E(beat(seq, 512, t)), &mut P(c), &mut S(session(t))).heartbeat_fresh {
+                return (seq, t);
+            }
+        }
+        panic!("never fresh after the sleep");
+    }
+
+    /// A stall during the settle starts it again from the next beat.
+    #[test]
+    fn a_stall_during_the_settle_starts_it_again() {
+        let mut o = Observer::new(7, 48_000, TICK);
+        let (mut seq, mut t) = steady(&mut o, PcmState::Closed);
+        o.note_sleep();
+        for _ in 0..20 {
+            t += TICK;
+            seq += 1;
+            assert!(!sleep_tick(&mut o, t, seq, t - 1));
+        }
+        // a 100 ms stall
+        let stall = t;
+        for _ in 0..10 {
+            t += TICK;
+            assert!(!sleep_tick(&mut o, t, seq, stall));
+        }
+        let restart = t;
+        loop {
+            t += TICK;
+            seq += 1;
+            if sleep_tick(&mut o, t, seq, t - 1) {
+                break;
+            }
+            assert!(t - restart < 2 * RESUME_SETTLE_NS, "never fresh again");
+        }
+        assert!(t - restart >= RESUME_SETTLE_NS);
+    }
+
+    /// A steady engine with the PCM `p`, the last beat at `t`; returns (seq, t).
+    fn steady(o: &mut Observer, p: PcmState) -> (u64, u64) {
+        let (mut seq, mut t) = (0, 0);
+        for _ in 0..30 {
+            t += TICK;
+            seq += 1;
+            o.observe(&mut || t, &mut E(beat(seq, 512, t - 1)), &mut P(p), &mut S(session(t)));
+        }
+        (seq, t)
+    }
+
+    /// The first grant after a sleep: the re-link and the sink's open and
+    /// prepare on just-resumed hardware pause the heartbeat for longer than
+    /// at boot. While the PCM is the engine's own and not running, the
+    /// heartbeat may be RESUME_GRACE_NS old until the first beat after the
+    /// grant (J316s: the lease flapped ~120 ms after every post-resume grant).
+    #[test]
+    fn the_first_grant_after_a_sleep_rides_out_the_reopen() {
+        let open = PcmState::Open { owner: PID };
+        let mut o = Observer::new(7, 48_000, TICK);
+        let (seq, t) = steady(&mut o, PcmState::Closed);
+        o.note_sleep();
+        let (seq, t) = settle(&mut o, seq, t);
+        o.note_grant(t);
+        // no beat while the sink opens and prepares: fresh well past the boot-time bound
+        let stale =
+            silent_run(&mut o, t + TICK, t + 2_000_000_000, seq, t, open).expect("a silent engine never goes stale");
+        assert!(stale - t > 300_000_000, "released after {} ms", (stale - t) / 1_000_000);
+        assert!(stale - t <= RESUME_GRACE_NS + stale_ns(512, 48_000, TICK) + TICK, "the window is bounded");
+    }
+
+    /// The same pause with no sleep before the grant keeps the boot-time bound.
+    #[test]
+    fn without_a_sleep_the_grant_grace_is_unchanged() {
+        let open = PcmState::Open { owner: PID };
+        let mut o = Observer::new(7, 48_000, TICK);
+        let (seq, t) = steady(&mut o, PcmState::Closed);
+        o.note_grant(t);
+        let stale = silent_run(&mut o, t + TICK, t + 2_000_000_000, seq, t, open).unwrap();
+        assert!(stale - t <= GRANT_GRACE_NS + stale_ns(512, 48_000, TICK) + TICK);
+    }
+
+    /// A RUNNING PCM, a Closed one, or another owner never gets the resume
+    /// window: something could reach the amps.
+    #[test]
+    fn the_resume_window_never_covers_a_running_or_foreign_pcm() {
+        for p in [PcmState::Running { owner: PID }, PcmState::Closed, PcmState::Open { owner: PID + 1 }] {
+            let mut o = Observer::new(7, 48_000, TICK);
+            let (seq, t) = steady(&mut o, PcmState::Closed);
+            o.note_sleep();
+            let (seq, t) = settle(&mut o, seq, t);
+            o.note_grant(t);
+            let stale = silent_run(&mut o, t + TICK, t + 2_000_000_000, seq, t, p).unwrap();
+            assert!(stale - t <= GRANT_GRACE_NS + START_GRACE_NS + stale_ns(512, 48_000, TICK) + TICK, "{p:?}");
+        }
+    }
+
+    /// Only the first grant after the sleep gets the window, and a beat
+    /// after the grant ends it.
+    #[test]
+    fn the_resume_window_is_one_grant_and_ends_at_the_next_beat() {
+        let open = PcmState::Open { owner: PID };
+        let mut o = Observer::new(7, 48_000, TICK);
+        let (seq, t) = steady(&mut o, PcmState::Closed);
+        o.note_sleep();
+        let (seq, t) = settle(&mut o, seq, t);
+        o.note_grant(t);
+        // a beat after the grant: from here the boot-time rules apply
+        let (seq, t) = (seq + 1, t + TICK);
+        assert!(o.observe(&mut || t, &mut E(beat(seq, 512, t)), &mut P(open), &mut S(session(t))).heartbeat_fresh);
+        let stale = silent_run(&mut o, t + TICK, t + 2_000_000_000, seq, t, open).unwrap();
+        assert!(stale - t <= GRANT_GRACE_NS + stale_ns(512, 48_000, TICK) + TICK);
+        // a second grant in the same wake: no window either
+        let (seq, t) = (seq + 1, stale + TICK);
+        o.observe(&mut || t, &mut E(beat(seq, 512, t)), &mut P(PcmState::Closed), &mut S(session(t)));
+        o.note_grant(t);
+        let stale2 = silent_run(&mut o, t + TICK, t + 2_000_000_000, seq, t, open).unwrap();
+        assert!(stale2 - t <= GRANT_GRACE_NS + stale_ns(512, 48_000, TICK) + TICK);
+    }
+
+    /// A WirePlumber restart under a grant (J413): the engine stops beating
+    /// while the graph is rebuilt, then beats in short runs while it comes
+    /// back. After the fault release the heartbeat counts as fresh only once
+    /// the engine has beaten on every tick for GRAPH_SETTLE_NS, so the runs
+    /// give one grant, not one each.
+    #[test]
+    fn after_a_stale_release_the_graph_settles_before_the_heartbeat_counts() {
+        let mut o = Observer::new(7, 48_000, TICK);
+        let (mut seq, mut t) = (0, 0);
+        for _ in 0..20 {
+            t += TICK;
+            seq += 1;
+            sleep_tick(&mut o, t, seq, t - 1);
+        }
+        let why = Observation { heartbeat_fresh: false, ..Observation::default() };
+        o.note_fault_release(&why);
+        assert!(o.graph_settling());
+        // runs of beats shorter than the settle, each ended by a pause
+        for _ in 0..3 {
+            for _ in 0..(GRAPH_SETTLE_NS / TICK - 2) {
+                t += TICK;
+                seq += 1;
+                assert!(!sleep_tick(&mut o, t, seq, t - 1), "fresh while the graph settles");
+            }
+            for _ in 0..5 {
+                t += TICK;
+                assert!(!sleep_tick(&mut o, t, seq, t - 5 * TICK));
+            }
+        }
+        // then steady: fresh once it has beaten for the whole settle
+        let first = t + TICK;
+        loop {
+            t += TICK;
+            seq += 1;
+            if sleep_tick(&mut o, t, seq, t - 1) {
+                break;
+            }
+            assert!(t - first <= GRAPH_SETTLE_NS + TICK, "never fresh again");
+        }
+        assert!(t - first >= GRAPH_SETTLE_NS, "fresh before the settle");
+        assert!(!o.graph_settling());
+        // and from then on as before
+        for _ in 0..3 {
+            t += TICK;
+            seq += 1;
+            assert!(sleep_tick(&mut o, t, seq, t - 1));
+        }
+    }
+
+    /// A PCM opened by another process is a graph change too; every other
+    /// fault keeps the plain two clean ticks.
+    #[test]
+    fn only_a_stale_heartbeat_or_a_foreign_owner_waits_for_the_settle() {
+        let clean = Observation {
+            heartbeat_fresh: true,
+            plugin_ok: true,
+            links_ok: true,
+            carrier_ok: true,
+            pcm_owner_ok: true,
+            pcm_state_ok: true,
+            route_ok: true,
+            amps_ok: true,
+            demand: true,
+        };
+        for (why, settles) in [
+            (Observation { heartbeat_fresh: false, ..clean }, true),
+            (Observation { pcm_owner_ok: false, ..clean }, true),
+            (Observation { heartbeat_fresh: false, links_ok: false, ..clean }, true),
+            (Observation { links_ok: false, ..clean }, false),
+            (Observation { pcm_state_ok: false, ..clean }, false),
+            (Observation { plugin_ok: false, ..clean }, false),
+        ] {
+            let mut o = Observer::new(7, 48_000, TICK);
+            let (mut seq, mut t) = (0, 0);
+            for _ in 0..20 {
+                t += TICK;
+                seq += 1;
+                sleep_tick(&mut o, t, seq, t - 1);
+            }
+            o.note_fault_release(&why);
+            assert_eq!(o.graph_settling(), settles, "{why:?}");
+            t += TICK;
+            seq += 1;
+            assert_eq!(sleep_tick(&mut o, t, seq, t - 1), !settles, "{why:?}");
+        }
+    }
+
+    /// A stream that starts from idle is not a graph change: it still needs
+    /// only the two clean ticks.
+    #[test]
+    fn a_stream_from_idle_does_not_wait_for_the_settle() {
+        let mut o = Observer::new(7, 48_000, TICK);
+        let (mut seq, mut t) = (0, 0);
+        for k in 0..20 {
+            t += TICK;
+            seq += 1;
+            let fresh = sleep_tick(&mut o, t, seq, t - 1);
+            assert!(fresh || k < 2);
+        }
+        assert!(!o.graph_settling());
     }
 }

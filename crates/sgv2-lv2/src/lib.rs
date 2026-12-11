@@ -37,6 +37,13 @@
 //! which `run` applies to the program before the unit sees it) is unstable
 //! or would add drive.
 //!
+//! Sense binding: an lsm2 unit with an LSID companion feeds its estimator
+//! only from a source the host has bound. The supervisor offers the binding
+//! on the engine page once it has proven this blob's sense wiring (see
+//! [`page::EnginePage::sense_bind`]); `run` binds while that word is fresh
+//! and names this blob, drops it otherwise, and reports what it did. The
+//! companion's release gates are not touched: a gated unit stays muted.
+//!
 //! `activate` clears the audio histories but not the thermal model: `run`
 //! publishes the unit's thermal state after every call and `activate`
 //! restores the latest record that fits, cooled for the time since (see
@@ -44,9 +51,14 @@
 //! therefore never gives a hot speaker full power back.
 
 pub mod attach;
+pub mod gate;
 pub mod handoff;
+pub mod mic;
 pub mod page;
+pub mod preroll;
+pub mod spatial;
 pub mod ttl;
+pub mod voicing;
 
 use core::ffi::{c_char, c_void};
 use sgv2_core::prestage::PreStage;
@@ -128,6 +140,54 @@ impl AnyUnit {
             _ => None,
         }
     }
+    /// Follow the supervisor's sense binding: with `bind`, bind the sense
+    /// input to the source the unit's LSID companion names (the plugin's
+    /// sense ports are that input once the supervisor has proven the
+    /// wiring); without, drop any binding. Returns the [`page`] `SENSE_*`
+    /// state. Only an lsm2 unit with an LSID companion binds; every other
+    /// unit runs as before. No allocation: real time safe.
+    pub fn follow_sense_bind(&mut self, bind: bool) -> u32 {
+        let AnyUnit::Lsm2(u) = self else {
+            return if bind { page::SENSE_NO_COMPANION } else { page::SENSE_UNBOUND };
+        };
+        if !bind {
+            u.unbind_sense_source();
+            return page::SENSE_UNBOUND;
+        }
+        if u.sense_source_bound() {
+            return page::SENSE_BOUND;
+        }
+        let Some(companion) = u.companion() else {
+            return page::SENSE_NO_COMPANION;
+        };
+        let id = companion.topology.map_or([0u8; 64], |t| t.source);
+        let end = id.iter().position(|&b| b == 0).unwrap_or(id.len());
+        let source = core::str::from_utf8(&id[..end]).unwrap_or("");
+        match u.bind_sense_source(source) {
+            Ok(()) => page::SENSE_BOUND,
+            Err(_) => page::SENSE_REFUSED,
+        }
+    }
+}
+
+impl AnyUnit {
+    /// Follow the supervisor's drive request ([`page::EnginePage::drive_cap`]):
+    /// the unit models the amps at `level` 0.5 dB steps below the blob's
+    /// operating point (the kernel's gain cap), or at the operating point
+    /// itself without a fresh request. Returns what it models, for the ack:
+    /// the request's sequence and its level, or level 0 when the unit
+    /// cannot scale its model (it then models the most drive). Real time
+    /// safe.
+    pub fn follow_drive_cap(&mut self, req: Option<(u32, i32)>) -> (u32, i32) {
+        let (seq, level) = req.unwrap_or((0, 0));
+        let applied = match self {
+            AnyUnit::Spp3(u) => u.set_drive_scale(page::drive_scale(level)),
+            // lsm2 and atsp keep the blob's own operating point (the most
+            // drive); the fail-safe and the placeholder model nothing
+            _ => false,
+        };
+        (seq, if applied { level } else { 0 })
+    }
 }
 
 /// Why `load_unit` fell back to the fail-safe.
@@ -142,7 +202,7 @@ pub enum LoadError {
 }
 
 /// Build the unit for a variant from blob bytes (or the placeholder), and
-/// the blob's payload CRC as its identity. Not real time.
+/// the blob's deployment CRC as its identity. Not real time.
 pub fn load_unit(
     blob: Option<&[u8]>,
     rate: f64,
@@ -157,6 +217,7 @@ pub fn load_unit(
     let fail = |e| (AnyUnit::FailSafe(FailSafe::new(UnitKind::Spp3, Health::NO_PARAMS)), Some(e), 0);
     let Some(bytes) = blob else { return fail(LoadError::Read) };
     let Ok((h, _)) = sgv2_core::blob::Header::parse(bytes) else { return fail(LoadError::Blob) };
+    let Ok(engine_crc) = sgv2_core::blob::engine_crc(bytes) else { return fail(LoadError::Blob) };
     if h.channels as usize != channels || h.sense_channels as usize != sense {
         return fail(LoadError::Geometry);
     }
@@ -168,15 +229,15 @@ pub fn load_unit(
     if h.unit == UnitKind::Spp3 as u32 {
         match spp3::Params::from_blob(bytes) {
             Ok(p) if spp3::Unit::init_error(&p).is_none() => {
-                (AnyUnit::Spp3(Box::new(spp3::Unit::for_machine(p, h.machine()))), None, h.payload_crc)
+                (AnyUnit::Spp3(Box::new(spp3::Unit::for_machine(p, h.machine()))), None, engine_crc)
             }
             Ok(_) => fail(LoadError::Refused),
             Err(_) => fail(LoadError::Blob),
         }
     } else if h.unit == UnitKind::Lsm2 as u32 {
-        match lsm2::Params::from_blob(bytes) {
-            Ok(p) if lsm2::Unit::init_error(&p).is_none() => {
-                (AnyUnit::Lsm2(Box::new(lsm2::Unit::new(p))), None, h.payload_crc)
+        match lsm2::Unit::from_blob(bytes) {
+            Ok(unit) if unit.companion().is_some() || !unit.is_failsafe() => {
+                (AnyUnit::Lsm2(Box::new(unit)), None, engine_crc)
             }
             Ok(_) => fail(LoadError::Refused),
             Err(_) => fail(LoadError::Blob),
@@ -184,7 +245,7 @@ pub fn load_unit(
     } else if h.unit == UnitKind::Atsp as u32 {
         match atsp::Params::from_blob(bytes) {
             Ok(p) if atsp::Unit::init_error(&p).is_none() => {
-                (AnyUnit::Atsp(Box::new(atsp::Unit::new(p))), None, h.payload_crc)
+                (AnyUnit::Atsp(Box::new(atsp::Unit::new(p))), None, engine_crc)
             }
             Ok(_) => fail(LoadError::Refused),
             Err(_) => fail(LoadError::Blob),
@@ -203,6 +264,7 @@ pub fn load_prestage(blob: Option<&[u8]>, rate: f64, channels: usize, unit: &Any
     if !from_blob {
         return Some(PreStage::new(sgv2_core::prestage::Params::identity(channels)));
     }
+    sgv2_core::blob::voicing(blob?).ok()?;
     let p = sgv2_core::blob::prestage(blob?, rate).ok()?;
     (p.channels == channels).then(|| PreStage::with_rate(p, rate))
 }
@@ -222,11 +284,30 @@ struct Instance {
     frames: u64,
     /// Scratch for the thermal hand-off record `run` publishes.
     handoff: HandOff,
-    /// The blob payload CRC the unit runs (0: none).
+    /// The blob deployment CRC the unit runs (0: none).
     params_crc: u32,
     /// The Mac's filtering ahead of the unit, and its output.
     pre: Box<PreStage>,
     scratch: Box<[[f32; SCRATCH_FRAMES]; MAX_CHANNELS]>,
+    /// Private copies of the sense ports and the unit's output: LV2 lets a
+    /// host connect ports in place (an output may share any input's buffer),
+    /// so every input is copied before any output is written.
+    sense_scratch: Box<[[f32; SCRATCH_FRAMES]; MAX_SENSE]>,
+    out_scratch: Box<[[f32; SCRATCH_FRAMES]; MAX_CHANNELS]>,
+    /// Follows the kernel's speaker grant (a watcher thread).
+    gate: gate::Gate,
+    /// The gain the grant puts on the program.
+    ramp: gate::Ramp,
+    /// The first frames of a wake, held until the amps play.
+    preroll: Box<preroll::PreRoll>,
+    /// The supervisor's sense binding as last followed (`None`: not yet),
+    /// and the `SENSE_*` state that gave.
+    sense_bind: Option<bool>,
+    sense_state: u32,
+    /// The supervisor's drive request as last followed (`None`: not yet),
+    /// and what the unit models since: `(seq, level)` for the ack.
+    drive_req: Option<Option<(u32, i32)>>,
+    drive_ack: (u32, i32),
 }
 
 fn env_or(var: &str, default: String) -> String {
@@ -280,6 +361,15 @@ unsafe extern "C" fn instantiate(
         params_crc,
         pre: Box::new(pre),
         scratch: Box::new([[0.0; SCRATCH_FRAMES]; MAX_CHANNELS]),
+        sense_scratch: Box::new([[0.0; SCRATCH_FRAMES]; MAX_SENSE]),
+        out_scratch: Box::new([[0.0; SCRATCH_FRAMES]; MAX_CHANNELS]),
+        gate: gate::Gate::watch(),
+        ramp: gate::Ramp::new(rate),
+        preroll: Box::new(preroll::PreRoll::new(channels, rate)),
+        sense_bind: None,
+        sense_state: page::SENSE_UNBOUND,
+        drive_req: None,
+        drive_ack: (0, 0),
     });
     Box::into_raw(instance).cast()
 }
@@ -299,6 +389,9 @@ unsafe extern "C" fn activate(handle: *mut c_void) {
     instance.attach.leave();
     start_stream(instance.unit.as_dyn(), &handoff::SLOT, provided);
     instance.pre.reset();
+    instance.preroll.reset();
+    // histories cleared under a program that may be mid-waveform: ramp in
+    instance.ramp.restart();
     instance.last_frame = u64::MAX;
     instance.frames = 0;
 }
@@ -367,9 +460,7 @@ fn at(ports: &[*mut f32; MAX_PORTS], p: usize, off: usize) -> *mut f32 {
 fn run_chunk(instance: &mut Instance, page: Option<&page::EnginePage>, off: usize, frames: usize) {
     let (n, s) = (instance.channels, instance.sense);
     let empty: &[f32] = &[];
-    let mut input = [empty; MAX_CHANNELS];
     let mut sense = [empty; MAX_SENSE];
-    let mut out_store: [&mut [f32]; MAX_CHANNELS] = Default::default();
     // A missing program port: every connected output gets the 20 dB
     // fail-safe of its own input (silence without one), never a stale
     // buffer, and the call still reports and beats.
@@ -398,60 +489,92 @@ fn run_chunk(instance: &mut Instance, page: Option<&page::EnginePage>, off: usiz
         finish_call(instance, page, frames, Health(Health::FAILSAFE | Health::CHANNEL_MISMATCH));
         return;
     }
-    // The core needs distinct input and output buffers. PipeWire's
-    // filter-graph gives every port its own buffer; if a host ever connects
-    // a channel in place, every output is muted for that call rather than
-    // run on aliased memory.
-    let aliased = (0..n).any(|c| (0..n).any(|k| core::ptr::eq(instance.ports[c], instance.ports[n + k])));
-    if aliased {
-        for c in 0..n {
-            // SAFETY: connected audio ports hold `frames` samples.
-            unsafe { core::slice::from_raw_parts_mut(at(&instance.ports, n + c, off), frames) }.fill(0.0);
-        }
-        finish_call(instance, page, frames, Health(Health::FAILSAFE | Health::CHANNEL_MISMATCH));
-        return;
-    }
+    // LV2 lets a host connect ports in place: an output may share its own
+    // input's buffer, another channel's, or a sense port's. Every program
+    // and sense input is copied into private storage first; the unit then
+    // writes private storage, and only that is copied to the output ports.
     for c in 0..n {
-        // SAFETY: connected audio ports hold `frames` samples and are
-        // distinct buffers (checked above).
-        unsafe {
-            input[c] = core::slice::from_raw_parts(at(&instance.ports, c, off), frames);
-            out_store[c] = core::slice::from_raw_parts_mut(at(&instance.ports, n + c, off), frames);
+        // SAFETY: connected audio ports hold `frames` samples (checked
+        // above: no program port is null). Read only, before any write.
+        let src = unsafe { core::slice::from_raw_parts(at(&instance.ports, c, off), frames) };
+        instance.scratch[c][..frames].copy_from_slice(src);
+    }
+    let mut sense_n = 0;
+    for k in 0..s {
+        let p = at(&instance.ports, 2 * n + k, off);
+        if p.is_null() {
+            break;
         }
+        // SAFETY: as above; copied before any output port is written.
+        let src = unsafe { core::slice::from_raw_parts(p, frames) };
+        instance.sense_scratch[k][..frames].copy_from_slice(src);
+        sense_n = k + 1;
     }
     // The Mac's own filtering ahead of the unit (the pre-stage): the unit
     // protects what the speakers will actually be driven with.
     let mut filtered = [empty; MAX_CHANNELS];
     {
         let (pre, scratch) = (&mut instance.pre, &mut instance.scratch);
-        for c in 0..n {
-            pre.process(c, input[c], &mut scratch[c][..frames]);
-        }
-        // the graph's multiband dynamics, linked across every channel
+        // filters, gains and the graph's compressor boxes in graph order
+        // (each box linked across every channel)
         let mut bufs: [&mut [f32]; MAX_CHANNELS] = Default::default();
         for (b, s) in bufs.iter_mut().zip(scratch.iter_mut()).take(n) {
             *b = &mut s[..frames];
         }
-        pre.process_dynamics(&mut bufs[..n], frames);
+        // a wake's first frames, held while the amps are not playing yet
+        // (see preroll), ahead of everything that models what they play
+        let amps = page.map_or(preroll::Amps::Unknown, |p| p.amps());
+        instance.preroll.process(&mut bufs[..n], frames, amps);
+        // the kernel's grant: muted while withdrawn, ramped in after a
+        // grant (see gate), ahead of every filter so none sees a step
+        instance.ramp.follow(instance.gate.shared().load());
+        instance.ramp.apply(&mut bufs[..n], frames);
+        pre.process_block(&mut bufs[..n], frames);
     }
     for (f, buf) in filtered.iter_mut().zip(instance.scratch.iter()).take(n) {
         *f = &buf[..frames];
     }
-    let mut sense_n = 0;
-    for (k, slot) in sense.iter_mut().enumerate().take(s) {
-        let p = at(&instance.ports, 2 * n + k, off);
-        if p.is_null() {
-            break;
-        }
-        // SAFETY: as above.
-        *slot = unsafe { core::slice::from_raw_parts(p, frames) };
-        sense_n = k + 1;
+    for (slot, src) in sense.iter_mut().zip(instance.sense_scratch.iter()).take(sense_n) {
+        *slot = &src[..frames];
+    }
+    let mut out_store: [&mut [f32]; MAX_CHANNELS] = Default::default();
+    for (slot, dst) in out_store.iter_mut().zip(instance.out_scratch.iter_mut()).take(n) {
+        *slot = &mut dst[..frames];
     }
     // An incomplete sense bus is no bus: the unit runs open loop.
     let sense_slice = if sense_n == s { &sense[..s] } else { &sense[..0] };
+    // The sense binding holds only while the attached page carries the
+    // supervisor's fresh word for exactly this blob: a re-attached page, a
+    // stopped supervisor or a broken proof drops it within the stale bound.
+    let bind = s > 0 && page.is_some_and(|p| p.sense_bind(instance.params_crc));
+    if instance.sense_bind != Some(bind) {
+        instance.sense_bind = Some(bind);
+        instance.sense_state = instance.unit.follow_sense_bind(bind);
+    }
+    // The kernel's gain cap, as the supervisor asks the unit to model it:
+    // applied before this call's audio, then acknowledged (the ack never
+    // names a level the unit does not model yet). Without a
+    // fresh request the unit models the blob's own operating point, the
+    // most drive the amps can take.
+    let req = page.and_then(|p| p.drive_cap());
+    if instance.drive_req != Some(req) {
+        instance.drive_req = Some(req);
+        instance.drive_ack = instance.unit.follow_drive_cap(req);
+    }
+    if let Some(p) = page {
+        p.report_drive_cap(instance.drive_ack.0, instance.drive_ack.1);
+    }
     let unit = instance.unit.as_dyn();
     let latency = unit.latency_frames() as f32;
     let health = unit.process(Io { frames, input: &filtered[..n], sense: sense_slice, output: &mut out_store[..n] });
+    for c in 0..n {
+        // SAFETY: connected output ports hold `frames` samples; the source
+        // is private storage. A raw copy creates no reference to host
+        // memory, so two outputs sharing one buffer are not two `&mut`.
+        unsafe {
+            core::ptr::copy_nonoverlapping(instance.out_scratch[c].as_ptr(), at(&instance.ports, n + c, off), frames)
+        };
+    }
     instance.frames += frames as u64;
     if instance.unit.unit().save_state(&mut instance.handoff) {
         handoff::SLOT.publish(&instance.handoff);
@@ -473,6 +596,9 @@ fn run_chunk(instance: &mut Instance, page: Option<&page::EnginePage>, off: usiz
             instance.last_frame = instance.telemetry.frame;
             page.push(&instance.telemetry);
         }
+        let w = &instance.preroll;
+        page.publish_wakes(w.wakes, w.last_wake, w.overflow);
+        page.report_sense_bound(instance.sense_state);
         page.beat(instance.frames, health, delay);
     }
     for (port, value) in [(2 * n + s, latency), (2 * n + s + 1, health.0 as f32), (2 * n + s + 2, delay as f32)] {
@@ -533,16 +659,141 @@ const _: () = assert!(DESCRIPTORS.len() == VARIANTS.len());
 /// The LV2 entry point.
 #[no_mangle]
 pub extern "C" fn lv2_descriptor(index: u32) -> *const Lv2Descriptor {
-    DESCRIPTORS.get(index as usize).map_or(core::ptr::null(), |d| d as *const _)
+    let i = index as usize;
+    if let Some(d) = DESCRIPTORS.get(i) {
+        return d as *const _;
+    }
+    let i = i - DESCRIPTORS.len();
+    if i < voicing::VARIANTS.len() {
+        voicing::descriptor(i)
+    } else if i - voicing::VARIANTS.len() < mic::VARIANTS.len() {
+        mic::descriptor(i - voicing::VARIANTS.len())
+    } else {
+        spatial::descriptor(i - voicing::VARIANTS.len() - mic::VARIANTS.len())
+    }
 }
+
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod test_common;
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The C ABI reads its paths from the environment: tests that set it
-    /// take turns.
-    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    use super::test_common as common;
+
+    /// A real C ABI instance, with a synthetic grant and no hardware watcher.
+    struct TestPlugin {
+        descriptor: &'static Lv2Descriptor,
+        handle: *mut c_void,
+        grant: std::sync::Arc<gate::Shared>,
+    }
+
+    impl TestPlugin {
+        fn new() -> Self {
+            // Check before instantiate: even a broken fixture must not scan
+            // real devices in this regression.
+            assert_eq!(std::env::var("SGV2_GRANT_GATE").as_deref(), Ok("0"));
+            // SAFETY: descriptor 0 is static; its valid handle is owned here
+            // until Drop, and all callbacks use that handle.
+            unsafe {
+                let descriptor = &*lv2_descriptor(0);
+                let handle = (descriptor.instantiate)(descriptor, 48_000.0, core::ptr::null(), core::ptr::null());
+                assert!(!handle.is_null());
+                let grant = (&*handle.cast::<Instance>()).gate.shared().clone();
+                (descriptor.activate.unwrap())(handle);
+                Self { descriptor, handle, grant }
+            }
+        }
+
+        fn render<const N: usize>(&mut self) -> [f32; N] {
+            let mut left = [1.0f32; N];
+            let mut right = [-1.0f32; N];
+            let mut out_left = [f32::NAN; N];
+            let mut out_right = [f32::NAN; N];
+            // SAFETY: the live handle's four audio ports point at separate
+            // N-frame buffers for this call; control ports may be null.
+            unsafe {
+                for (p, buf) in [left.as_mut_ptr(), right.as_mut_ptr(), out_left.as_mut_ptr(), out_right.as_mut_ptr()]
+                    .into_iter()
+                    .enumerate()
+                {
+                    (self.descriptor.connect_port)(self.handle, p as u32, buf.cast());
+                }
+                (self.descriptor.run)(self.handle, N as u32);
+            }
+            assert!(out_left.iter().zip(out_right).all(|(l, r)| *l == -r));
+            out_left
+        }
+    }
+
+    impl Drop for TestPlugin {
+        fn drop(&mut self) {
+            // SAFETY: this guard owns the live handle and cleans it up once.
+            unsafe { (self.descriptor.cleanup)(self.handle) };
+        }
+    }
+
+    #[test]
+    fn the_c_abi_fixture_overrides_and_restores_ambient_inputs_even_on_unwind() {
+        use std::ffi::OsString;
+        let lock = common::lock();
+        let _original = common::TestEnv::new(&lock);
+        let keys = ["SGV2_PARAMS", "SGV2_ENGINE_PAGE", "SGV2_GRANT_GATE"];
+        let mut inherited = vec![None, Some(OsString::from("1")), Some(OsString::from("0"))];
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            inherited.push(Some(OsString::from_vec(vec![0xff])));
+        }
+        for value in inherited {
+            for unwind in [false, true] {
+                // Synthetic ambient values only; restoration never instantiates
+                // a plugin until the fixture has disabled the watcher again.
+                for key in keys {
+                    match &value {
+                        Some(value) => std::env::set_var(key, value),
+                        None => std::env::remove_var(key),
+                    }
+                }
+                let before = keys.map(std::env::var_os);
+                let result = std::panic::catch_unwind(|| {
+                    let _env = common::TestEnv::new(&lock);
+                    assert_eq!(std::env::var("SGV2_PARAMS").as_deref(), Ok("/nonexistent/sgv2-test"));
+                    assert_eq!(std::env::var("SGV2_ENGINE_PAGE").as_deref(), Ok("/nonexistent/sgv2-test"));
+                    let mut plugin = TestPlugin::new();
+                    assert!((plugin.render::<1024>()[1023] - sgv2_core::FAILSAFE_GAIN).abs() < 1e-7);
+                    assert!(!unwind, "exercise fixture cleanup on panic");
+                });
+                assert_eq!(result.is_err(), unwind);
+                assert_eq!(keys.map(std::env::var_os), before);
+            }
+        }
+    }
+
+    #[test]
+    fn the_c_abi_mutes_and_ramps_with_a_synthetic_grant() {
+        let lock = common::lock();
+        let _env = common::TestEnv::new(&lock);
+        let mut plugin = TestPlugin::new();
+        plugin.grant.set(false, false);
+        // Reproduce the zero output without reading the host's control.
+        assert!(plugin.render::<1024>().iter().all(|&x| x == 0.0));
+        plugin.grant.set(true, true);
+        let hold = plugin.render::<2400>(); // gate::HOLD_MS at 48 kHz
+        assert!(hold.iter().all(|&x| x == 0.0));
+        let ramp = plugin.render::<480>(); // gate::RAMP_IN_MS at 48 kHz
+        assert!(ramp[0] > 0.0 && ramp[0] < 1e-5);
+        assert!(ramp.windows(2).all(|w| w[1] >= w[0]));
+        assert!((ramp[479] - sgv2_core::FAILSAFE_GAIN).abs() < 1e-7);
+        assert!(plugin.render::<1024>().iter().all(|&x| (x - sgv2_core::FAILSAFE_GAIN).abs() < 1e-7));
+        plugin.grant.set(false, true);
+        let out = plugin.render::<256>();
+        assert!(out[0] > 0.0 && out[0] < sgv2_core::FAILSAFE_GAIN);
+        assert!(out.windows(2).all(|w| w[1] <= w[0]));
+        assert!(out[96..].iter().all(|&x| x == 0.0)); // gate::RAMP_OUT_MS
+    }
 
     /// The plugin builds spp3 for the board its blob names, so only a board
     /// proven for the relaxed closed loop may relax; a blob for any other
@@ -561,8 +812,8 @@ mod tests {
             thermal_protection_enabled: 1,
             ..Default::default()
         };
-        for c in 0..2 {
-            p.ch[c] = spp3::ChannelParams {
+        for (c, ch) in p.ch[..2].iter_mut().enumerate() {
+            *ch = spp3::ChannelParams {
                 source: c as u32,
                 t_sett_vc: 20.0,
                 t_sett_mg: 10.0,
@@ -601,18 +852,24 @@ mod tests {
 
     #[test]
     fn runs_the_failsafe_through_the_c_abi() {
-        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        std::env::set_var("SGV2_PARAMS", "/nonexistent/sgv2-test");
-        std::env::set_var("SGV2_ENGINE_PAGE", "/nonexistent/sgv2-test");
+        let lock = common::lock();
+        let _env = common::TestEnv::new(&lock);
         let d = lv2_descriptor(0);
         assert!(!d.is_null());
-        assert!(lv2_descriptor(VARIANTS.len() as u32).is_null());
+        assert!(!lv2_descriptor(VARIANTS.len() as u32).is_null());
+        assert!(!lv2_descriptor((VARIANTS.len() + voicing::VARIANTS.len()) as u32).is_null());
+        assert!(lv2_descriptor(
+            (VARIANTS.len() + voicing::VARIANTS.len() + mic::VARIANTS.len() + spatial::VARIANTS.len()) as u32
+        )
+        .is_null());
         unsafe {
             let h = ((*d).instantiate)(d, 48_000.0, core::ptr::null(), core::ptr::null());
-            let mut l = [1.0f32; 4];
-            let mut r = [-1.0f32; 4];
-            let mut ol = [0.0f32; 4];
-            let mut or = [0.0f32; 4];
+            // past the ramp in that follows activate (gate::RAMP_IN_MS)
+            const N: usize = 1024;
+            let mut l = [1.0f32; N];
+            let mut r = [-1.0f32; N];
+            let mut ol = [0.0f32; N];
+            let mut or = [0.0f32; N];
             let mut latency = -1.0f32;
             let mut health = 0.0f32;
             let mut delay = 0.0f32;
@@ -623,8 +880,10 @@ mod tests {
             ((*d).connect_port)(h, 5, (&mut health as *mut f32).cast());
             ((*d).connect_port)(h, 6, (&mut delay as *mut f32).cast());
             ((*d).activate.unwrap())(h);
-            ((*d).run)(h, 4);
-            assert!((ol[0] - 0.1).abs() < 1e-7 && (or[3] + 0.1).abs() < 1e-7);
+            ((*d).run)(h, N as u32);
+            // the stream starts from silence, then the fail-safe's 20 dB
+            assert!(ol[0].abs() < 1e-5 && ol[..480].windows(2).all(|w| w[1] >= w[0]));
+            assert!((ol[N - 1] - 0.1).abs() < 1e-7 && (or[N - 1] + 0.1).abs() < 1e-7);
             assert_eq!(latency, 0.0);
             assert_eq!(delay, -1.0);
             assert_eq!(health as u32 & Health::FAILSAFE, Health::FAILSAFE);
@@ -632,12 +891,77 @@ mod tests {
         }
     }
 
+    /// A wake from the idle power-down: while the supervisor says the amps
+    /// are not playing, the program is kept and the unit gets silence; once
+    /// they play, the kept frames come out first, from the stream's first
+    /// frame, with no ramp cutting into them.
+    #[test]
+    fn a_wake_plays_the_first_frames_once_the_amps_play() {
+        let lock = common::lock();
+        let _env = common::TestEnv::new(&lock);
+        let dir = std::env::temp_dir().join(format!("sgv2-wake-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("engine");
+        let sup = page::EnginePage::create(path.to_str().unwrap()).unwrap();
+        sup.set_amps(false);
+        std::env::set_var("SGV2_ENGINE_PAGE", &path);
+        let d = lv2_descriptor(0);
+        unsafe {
+            let h = ((*d).instantiate)(d, 48_000.0, core::ptr::null(), core::ptr::null());
+            const N: usize = 512;
+            let mut l = [0.0f32; N];
+            let mut r = [0.0f32; N];
+            let mut ol = [0.0f32; N];
+            let mut or = [0.0f32; N];
+            let mut ctl = [0.0f32; 3];
+            for (p, buf) in [(0, l.as_mut_ptr()), (1, r.as_mut_ptr()), (2, ol.as_mut_ptr()), (3, or.as_mut_ptr())] {
+                ((*d).connect_port)(h, p, buf.cast());
+            }
+            for (k, c) in ctl.iter_mut().enumerate() {
+                ((*d).connect_port)(h, 4 + k as u32, (c as *mut f32).cast());
+            }
+            ((*d).activate.unwrap())(h);
+            // idle, then the stream starts at frame 700 with 1, 2, 3, ... (scaled)
+            let prog = |i: usize| if i < 700 { 0.0 } else { (i - 699) as f32 * 1e-4 };
+            let mut out = Vec::new();
+            let mut i = 0;
+            for call in 0..8 {
+                if call == 4 {
+                    sup.set_amps(true);
+                }
+                for k in 0..N {
+                    l[k] = prog(i + k);
+                    r[k] = -prog(i + k);
+                }
+                ((*d).run)(h, N as u32);
+                out.extend_from_slice(&ol);
+                assert!(ol.iter().zip(&or).all(|(a, b)| *a == -*b));
+                i += N;
+            }
+            // silence while held, then the program from its first frame (the
+            // fail-safe's 20 dB on it), in order
+            assert!(out[..4 * N].iter().all(|&x| x == 0.0));
+            for (k, &y) in out[4 * N..].iter().enumerate() {
+                let want = sgv2_core::dsp::bound1((k + 1) as f32 * 1e-4) * sgv2_core::FAILSAFE_GAIN;
+                assert!((y - want).abs() < 1e-9, "frame {k}: {y} != {want}");
+            }
+            let hd = sup.header();
+            assert_eq!(hd.wakes.load(core::sync::atomic::Ordering::Acquire), 1);
+            assert_eq!(hd.wake_frames.load(core::sync::atomic::Ordering::Relaxed), (4 * N - 700) as u32);
+            assert_eq!(hd.wake_overflow.load(core::sync::atomic::Ordering::Relaxed), 0);
+            ((*d).cleanup)(h);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Review finding 5 on PR #31: `activate` reset the thermal model, so a
     /// pause or graph rebuild gave a hot speaker full power back.
     #[test]
     fn activate_keeps_the_thermal_state_across_streams_and_instances() {
         use sgv2_core::blob::Pod;
-        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let lock = common::lock();
+        let _env = common::TestEnv::new(&lock);
+        let _clock = handoff::test_clock::Clock::at(1_000_000_000);
         let mut p = spp3::Params {
             channels: 2,
             sample_rate: 48_000,
@@ -649,8 +973,8 @@ mod tests {
             thermal_protection_enabled: 1,
             ..Default::default()
         };
-        for c in 0..2 {
-            p.ch[c] = spp3::ChannelParams {
+        for (c, ch) in p.ch[..2].iter_mut().enumerate() {
+            *ch = spp3::ChannelParams {
                 source: c as u32,
                 t_sett_vc: 20.0,
                 t_sett_mg: 10.0,
@@ -669,7 +993,6 @@ mod tests {
         let path = std::env::temp_dir().join(format!("sgv2-handoff-test-{}.bin", std::process::id()));
         std::fs::write(&path, blob).unwrap();
         std::env::set_var("SGV2_PARAMS", &path);
-        std::env::set_var("SGV2_ENGINE_PAGE", "/nonexistent/sgv2-test");
         let d = lv2_descriptor(0);
         let l = [1.0f32; 512];
         let r = [1.0f32; 512];
@@ -701,6 +1024,7 @@ mod tests {
             // pause and resume the same instance
             ((*d).activate.unwrap())(h);
             ((*d).run)(h, 512);
+            // No elapsed time at the hand-off, regardless of host load.
             assert!(out() <= hot + 0.02, "resumed at {}, was {hot}", out());
             ((*d).cleanup)(h);
             // a new instance in the same process starts from that state too
@@ -720,7 +1044,8 @@ mod tests {
     fn the_prestage_filters_the_program_ahead_of_the_unit() {
         use sgv2_core::blob::Pod;
         use sgv2_core::prestage::{Params as Pre, Section, FLAG_FROM_TUNING};
-        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let lock = common::lock();
+        let _env = common::TestEnv::new(&lock);
         let mut p = spp3::Params {
             channels: 2,
             sample_rate: 48_000,
@@ -732,8 +1057,8 @@ mod tests {
             thermal_protection_enabled: 1,
             ..Default::default()
         };
-        for c in 0..2 {
-            p.ch[c] = spp3::ChannelParams {
+        for (c, ch) in p.ch[..2].iter_mut().enumerate() {
+            *ch = spp3::ChannelParams {
                 source: c as u32,
                 t_sett_vc: 20.0,
                 t_sett_mg: 10.0,
@@ -781,7 +1106,6 @@ mod tests {
         let run = |blob: &[u8]| -> (f32, f32, u32) {
             std::fs::write(&path, blob).unwrap();
             std::env::set_var("SGV2_PARAMS", &path);
-            std::env::set_var("SGV2_ENGINE_PAGE", "/nonexistent/sgv2-test");
             let d = lv2_descriptor(0);
             let n = 48_000usize;
             let tone: std::vec::Vec<f32> =
@@ -861,6 +1185,7 @@ mod tests {
     #[test]
     fn a_new_process_restores_the_hot_state_the_supervisor_provided() {
         use sgv2_core::blob::Pod;
+        let clock = handoff::test_clock::Clock::at(1_000_000_000);
         let mut p = spp3::Params {
             channels: 2,
             sample_rate: 48_000,
@@ -872,8 +1197,8 @@ mod tests {
             thermal_protection_enabled: 1,
             ..Default::default()
         };
-        for c in 0..2 {
-            p.ch[c] = spp3::ChannelParams {
+        for (c, ch) in p.ch[..2].iter_mut().enumerate() {
+            *ch = spp3::ChannelParams {
                 source: c as u32,
                 t_sett_vc: 20.0,
                 t_sett_mg: 10.0,
@@ -915,10 +1240,12 @@ mod tests {
         // the supervisor reads it and provides it for the blob
         let (got, stamp) = page.header().saved.read().unwrap();
         assert_eq!(got, rec);
+        assert_eq!(stamp, 1_000_000_000);
         page.provide(&got, stamp, crc);
         // process B: its own slot is empty, so it restores what was provided
         let empty = handoff::Slot::new();
         let (mut b, _, crc_b) = load_unit(Some(&blob), 48_000.0, 2, 0, Role::Protect);
+        assert_eq!(page.provided_for(crc_b), Some((got, 0.0)));
         assert!(start_stream(b.as_dyn(), &empty, page.provided_for(crc_b)));
         let restored = run(&mut b).0;
         assert!(restored <= hot + 0.02, "restored at {restored}, was {hot}");
@@ -929,14 +1256,20 @@ mod tests {
         assert!(cold_out > restored + 0.1, "cold {cold_out}, restored {restored}");
         // another blob gets nothing; a record past ten minutes is not restored
         assert!(page.provided_for(crc ^ 1).is_none());
-        let (mut c, _, _) = load_unit(Some(&blob), 48_000.0, 2, 0, Role::Protect);
-        assert!(!start_stream(c.as_dyn(), &empty, Some((got, PROVIDED_MAX_AGE_S + 1.0))));
         // the record is aged by the unit's own decay: an older record
         // restores cooler (this unit's time constants are seconds)
+        clock.advance(20_000_000_000);
+        assert_eq!(page.provided_for(crc), Some((got, 20.0)));
         let (mut d, _, _) = load_unit(Some(&blob), 48_000.0, 2, 0, Role::Protect);
-        assert!(start_stream(d.as_dyn(), &empty, Some((got, 20.0))));
+        assert!(start_stream(d.as_dyn(), &empty, page.provided_for(crc)));
         let aged = run(&mut d).0;
-        assert!(aged >= restored - 1e-6, "aged {aged}, restored {restored}");
+        assert!(aged > restored + 0.1, "aged {aged}, restored {restored}");
+        // Test the inclusive age limit through the page's timestamp path.
+        clock.advance(580_000_000_000);
+        let (mut c, _, _) = load_unit(Some(&blob), 48_000.0, 2, 0, Role::Protect);
+        assert!(start_stream(c.as_dyn(), &empty, page.provided_for(crc)));
+        clock.advance(1_000_000_000);
+        assert!(!start_stream(c.as_dyn(), &empty, page.provided_for(crc)));
         let _ = std::fs::remove_file(&path);
     }
 }
