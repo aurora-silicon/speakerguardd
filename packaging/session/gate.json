@@ -95,6 +95,18 @@
         "evidence": "j615 ladder 2026-11-26 07:57 UTC (https://gist.github.com/RyanTheTide/cbdd315bdd7929e147ecbd7de5be12d1): 40,732 engine records, lost 0, health_or 0x0, gain 0 dB, 0 amp faults on all 6 amps; closed-loop woofer DCR 3.93-4.19 ohm at 0.3 (= calibration) rising to 4.72-4.81 ohm; coil closed-loop max 103.4 C, open-loop model max 118.2 C, limiter not needed; mic -20 / -10 / -2 dBFS"
       }
     ],
+    "AID34": [
+      {
+        "date": "2026-12-11",
+        "board": "j614s",
+        "what": "slider 0.3 / 0.6 / 1.0 ladder for 60 / 60 / 300 s (-8.68 dBFS RMS stereo pink noise) through sgv2.voicing.j614 -> 6ch-vi (spp3), built-in mic capture (sgv2.mic.j614), supervisor kill -9 at 270.0 s (+150 s of 1.0 hold); speakerguardd-v2 1.0.0alpha.2-25 (b9a33b4ca07f) on 7.3.0-labe2b8d904-e63b with Aura 1.0.0b18.r20261203-1 (macOS 27.2 26B123 AID34 tuning via aurora-speaker-upgrade 0.1-0.41)",
+        "covers": [
+          "loud-step",
+          "thermal-ramp"
+        ],
+        "evidence": "j614s ladder 2026-12-11 07:59 UTC: 39,779 records, lost=0, health_or=0x0, sense_delay 1888, 0 amp/TDM faults (0,0,0 across all 6 sn012776 amps before/during/after); woofer open-loop coil max 126.56 / 127.40 / 126.56 / 127.40 C (mag max 88.00 / 88.15 C, modeled power max 8.787 / 9.403 W), closed-loop fresh max 118.77 / 121.62 / 113.63 / 115.96 C with SPP3 limiter min gain -0.33 dB; tweeter open-loop coil max 138.45 / 138.46 C (mag max 100.82 / 100.85 C, modeled power max 3.905 / 3.218 W), closed-loop fresh max 104.39 / 99.17 C with SPP3 limiter min gain -1.86 dB; aligned coil resistance across all 6 channels before (4.490 / 4.521 / 4.599 / 4.654 / 4.569 / 4.562 ohm) and after kill -9 (4.679 / 4.703 / 4.793 / 4.840 / 4.588 / 4.584 ohm); built-in mic RMS -37.28 / -24.34 / -14.40 dBFS at 0.3 / 0.6 / 1.0 (-15.34 dBFS post-kill); kill -9 at 270.0 s withdrew protection at once (0.019 s, owner gone), offered saved thermal state (0 s ago), and re-granted lease in 1.068 s (2 starts refused before); idle released cleanly to Speaker Protection=0, 0 kernel audio/TDM/DART errors, 0 failed units"
+      }
+    ],
     "AID35": [
       {
         "date": "2026-11-07",
