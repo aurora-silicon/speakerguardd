@@ -187,17 +187,17 @@ impl<D: Sgv2Device> Kernel for WindowsKernel<D> {
                         // Hardware unmuted unexpectedly while muted mode / SpeakerAudible=0 is active!
                         (None, Some(configured_ceiling))
                     }
-                } else if info.amps_output_active == 0 {
-                    // Audible mode, pre-stream idle: amps must remain cleanly muted until playback starts.
-                    if a.dvc_raw >= info.dvc_locked_raw {
-                        (Some(configured_ceiling), Some(configured_ceiling))
-                    } else {
-                        (None, Some(configured_ceiling))
-                    }
+                } else if a.dvc_raw >= info.dvc_locked_raw {
+                    // Audible mode, pre/post-stream idle or 7 ms ramp-down settle:
+                    // hardware is muted (strictly quieter than ceiling).
+                    (Some(configured_ceiling), Some(configured_ceiling))
                 } else {
+                    // Audible mode, active or 7 ms ramp-up settle: prove the live
+                    // DVC matches the granted ceiling (any louder value latches).
                     let cur = (a.dvc_centi_db != NTASI_MCA_SGV2_DVC_MUTED_CDB).then_some(a.dvc_centi_db);
-                    let ceil =
-                        (a.dvc_ceiling_centi_db != NTASI_MCA_SGV2_DVC_MUTED_CDB).then_some(a.dvc_ceiling_centi_db);
+                    let ceil = (a.dvc_ceiling_centi_db != NTASI_MCA_SGV2_DVC_MUTED_CDB)
+                        .then_some(a.dvc_ceiling_centi_db)
+                        .or(Some(configured_ceiling));
                     (cur, ceil)
                 };
 
