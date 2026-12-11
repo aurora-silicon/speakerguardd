@@ -221,19 +221,6 @@ def find_card(hw, dt="/proc/device-tree"):
     return live
 
 
-def pcm_ids(idx):
-    out = {}
-    for d in os.listdir(f"/proc/asound/card{idx}"):
-        m = re.fullmatch(r"pcm(\d+)([pc])", d)
-        if m:
-            with open(f"/proc/asound/card{idx}/{d}/info") as f:
-                info = dict(l.split(": ", 1) for l in f.read().splitlines() if ": " in l)
-            # "id: Secondary (*)": the id, then ALSA's marks
-            pid = re.sub(r"\s*\(\*\)$", "", info.get("id", "").strip())
-            out[(pid, m.group(2))] = int(m.group(1))
-    return out
-
-
 def pcm_info(idx, dev, d, name):
     try:
         with open(f"/proc/asound/card{idx}/pcm{dev}{d}/sub0/{name}") as f:
@@ -987,6 +974,9 @@ def bind_lines(rec):
     # a record from before "audio" was bound has none: written as "-",
     # which no fingerprint equals, so its pass is never reused
     out = [f"{k}={rec.get(k, '-') if k == 'audio' else rec[k]}" for k in keys]
+    for key in wiring.SPEAKER_PCM_IDS.values():
+        if key in rec:
+            out.append(f"{key}={rec[key]}")
     # no cap (every board without a gate.json entry) is the line's absence;
     # the operating volume itself is the card's ceiling, read under the grant
     if rec.get("volume_cap_cdb") is not None:
@@ -1040,34 +1030,32 @@ def derive_live(args):
     return hw, w, desc, wiring.role_errors(w, units)
 
 
+def record_matches(report, bind):
+    """Require agreement between the flat proof and its graph description."""
+    r = report["record"]
+    c = report.get("machine")
+    if bind.get("result") != "pass" or r.get("result") != "pass" or not c:
+        return False
+    for key in BOUND:
+        default = "-" if key == "audio" else None
+        if str(r.get(key, default)) != bind.get(key, default):
+            return False
+    return all(k in r and k in c and r[k] == c[k] and str(r[k]) == bind.get(k)
+               for k in wiring.SPEAKER_ENDPOINT_FIELDS)
+
+
 def report_matches(path, bind):
-    """The self-check record at `path` is a pass for the same board,
-    kernel, parameters, wiring and audio stack as `bind`."""
     try:
         with open(path) as f:
-            r = json.load(f)["record"]
-    except (OSError, ValueError, KeyError, TypeError):
+            return record_matches(json.load(f), bind)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return False
-    # a record from before "audio" was bound has none: "-", as bind_lines
-    # writes it (run_locked never reuses such a pass: a fingerprint is no "-")
-    def same(k):
-        if k == "audio":
-            return str(r.get(k, "-")) == bind.get(k, "-")
-        return str(r.get(k)) == bind.get(k)
-    return r.get("result") == "pass" and all(same(k) for k in BOUND)
 
 
 def deferral_text(rec, kernel):
-    """What a deferred switch test must bind before any graph starts, in the
-    pending file: this self-check's own currency rule, the record version and
-    every BOUND field, as the run that defers (or the run after login that
-    tests) computed them, and the id of the card the graph will open (a pass
-    is reused only while that card keeps its id, so a record naming another
-    card is not current either). speakerguardd-provision's activate compares
-    a record against these values; it never re-derives them."""
-    vals = {"version": str(VERSION), "board": rec["board"], "kernel": kernel, "params_sha256": rec["params_sha256"],
-            "wiring": rec["wiring"], "audio": rec.get("audio", "-"), "card": rec["card"]}
-    return "".join(f"{k}={vals[k]}\n" for k in ("version", *BOUND, "card"))
+    """Bind the pending switch test to the same endpoints as the pass."""
+    values = dict(rec, version=VERSION, kernel=kernel, audio=rec.get("audio", "-"))
+    return "".join(f"{k}={values[k]}\n" for k in ("version", *BOUND, *wiring.SPEAKER_ENDPOINT_FIELDS))
 
 
 def set_deferred(path, text=None):
@@ -1133,20 +1121,18 @@ def run_locked(args):
             errs.append(f"gate.json: {e}")
         report["wiring"] = w
         old = read_bind(bind_path)
-        # The graph opens the card by its id (hw:CARD=): a bound pass is
-        # reused only while the card bound to the sound node still has the
-        # recorded id. A card that is not there yet (an AOP card can bind
-        # after this unit) cannot contradict it; the graph then opens the
-        # recorded id, and a card that comes up under another id is not
-        # opened (fail closed) until the next boot checks again.
+        # An already registered card must agree with the cached proof.
+        # For a late-binding card, generation compares the record with
+        # the live PCM numbers that provisioning found.
         live = wiring.live_card(hw)
-        if live is not None and old.get("card") not in (None, live[1]):
-            log(f"the speaker card is {live[1]} now, the passing record names {old.get('card')}: checking again")
+        devices = wiring.speaker_devices(live[0]) if live is not None else None
         if (
             not args.force and not errs
             and old.get("result") == "pass" and old.get("version") == str(VERSION)
             and all(old.get(k) == str(rec[k]) for k in BOUND)
-            and (live is None or old.get("card") == live[1])
+            and all(key in old for key in wiring.SPEAKER_PCM_IDS.values())
+            and (live is None or (old.get("card") == live[1]
+                                  and all(old.get(key) == str(dev) for key, dev in devices.items())))
             # a record with another cap, or from before the volume came from
             # the card (volume_cdb), is checked again
             and "volume_cdb" not in old
@@ -1159,14 +1145,18 @@ def run_locked(args):
             log(f"a passing self-check is bound to {hw['board']}, {kernel}, params {rec['params_sha256'][:12]}, wiring {w['hash']}, "
                 f"audio stack {rec['audio']}: nothing to do")
             return 0
-        idx, card = find_card(hw)
-        rec["card"] = card
+        idx, card = live if live is not None else find_card(hw)
+        if devices is None:
+            devices = wiring.speaker_devices(idx)
+        if w["sense"] and devices["sense_dev"] is None:
+            raise wiring.Refused(f"card {idx} has no sense PCM (id Speaker Sense)")
+        rec.update(card=card, **devices)
         # The card is the one bound to the device tree's sound node, and its
         # id is the card's own (wiring.cap_card): the graph opens that card,
         # whatever name the device tree's model would suggest.
         if card != desc["card"]:
             log(f"the speaker card is {card} (bound to {hw['sound']}); the device tree's model suggests {desc['card']}")
-        desc = wiring.describe(hw, w, (idx, card))
+        desc = dict(wiring.describe(hw, w, (idx, card)), **devices)
         report["machine"] = desc
         # every capability the description rests on, with its source
         report["caps"] = wiring.caps_report(wiring.probe(hw, (idx, card), w))
@@ -1182,7 +1172,7 @@ def run_locked(args):
             # The cheap checks failed already: the record fails now, before
             # login, without the switch test.
         elif w["method"] in ("derived-static", "derived-nosense"):
-            errs += static(idx, w, report)
+            errs += static(w, report)
         elif w["method"] == "derived":
             if os.path.exists(args.deferred):
                 # The run after login: what this run binds (its audio stack
@@ -1238,16 +1228,13 @@ def method_of(w):
     return "derived-nosense" if w.get("no_sense_path") else "derived-static"
 
 
-def static(idx, w, report):
+def static(w, report):
     """A board without V/I sense (the J700's MAX98360As): no register and
     no sense to read, so nothing about its channel order is observable
     with zero samples. The map is the device tree's and the tuning's, and
     the record says "derived-static". A family with sense on a transport
     that carries none (the J773g's AOP) has none to read either: the
     record says "derived-nosense". Only the PCM is checked."""
-    ids = pcm_ids(idx)
-    if ids.get(("Secondary", "p")) != 1:
-        raise wiring.Refused(f"the speaker PCM is {ids.get(('Secondary', 'p'))}; the graph expects 1")
     if w.get("method") == "derived-nosense":
         report["static"] = (
             "one amp, and the speaker transport carries no V/I sense: with a single unit channel there is no order "
@@ -1264,10 +1251,7 @@ def static(idx, w, report):
 def active(idx, card, w, report, args=None):
     """The hardware half: registers, then the silent switch test."""
     errs = []
-    ids = pcm_ids(idx)
-    spk, sense = ids.get(("Secondary", "p")), ids.get(("Speaker Sense", "c"))
-    if spk != 1 or (w["sense"] and sense != 2):
-        raise wiring.Refused(f"the speaker PCM is {spk} and the sense PCM {sense}; the graph expects 1 and 2")
+    spk, sense = (report["machine"][key] for key in ("speaker_dev", "sense_dev"))
     # The session helper links nothing while the check runs; a speaker sink
     # PipeWire still holds from before closes once its session manager
     # suspends it (5 s idle by default).
@@ -1777,17 +1761,23 @@ def cmd_generate(args):
             bound_mode = any(line.strip() == "voicing_pre=true" for line in f)
     if enabled != bound_mode:
         raise SystemExit("voicing gate changed since compilation: run speakerguardd-provision again")
-    if enabled:
-        # The speaker identity selects the voicing trims: the record's must
-        # be the one of the bundle provisioning compiled the blob from.
-        try:
-            with open(os.path.join(args.state, "provision.json")) as f:
-                provisioned = json.load(f).get("aid")
-        except (OSError, ValueError) as e:
-            raise SystemExit(f"the provisioning record cannot be read ({e}): run speakerguardd-provision again")
-        if provisioned != c["aid"]:
-            raise SystemExit(f"the self-check record names speaker identity {c['aid']!r}, the provisioned bundle "
-                             f"{provisioned!r}: run speakerguardd-provision and the self-check again")
+    try:
+        with open(os.path.join(args.state, "provision.json")) as f:
+            provisioned = json.load(f)
+    except (OSError, ValueError) as e:
+        raise SystemExit(f"the provisioning record cannot be read ({e}): run speakerguardd-provision again")
+    # The graph and raw-PCM exclusions must describe the same ALSA
+    # endpoints. Older records without device numbers are regenerated.
+    for field in wiring.SPEAKER_ENDPOINT_FIELDS:
+        if field not in c or field not in provisioned or c[field] != provisioned[field]:
+            raise SystemExit(f"{field} changed between provisioning and self-check: run both again")
+    if not record_matches(report, read_bind(os.path.join(args.state, "selfcheck.bind"))):
+        raise SystemExit("the self-check report and binding disagree: run it again")
+    if type(c["speaker_dev"]) is not int or (c["sense"] and type(c["sense_dev"]) is not int):
+        raise SystemExit("the self-check record does not identify the required speaker PCMs: run it again")
+    if enabled and provisioned.get("aid") != c["aid"]:
+        raise SystemExit(f"the self-check record names speaker identity {c['aid']!r}, the provisioned bundle "
+                         f"{provisioned.get('aid')!r}: run speakerguardd-provision and the self-check again")
     src = f"the self-check of {rec['board']} ({rec['kernel']})"
     for d, name, text in (
         (args.pipewire_dir, f"sgv2-{m}.conf", gen.pipewire_conf(m, c, (w["unit_channels"], w["sense_ports"], w["hash"]), src, voicing_pre=enabled)),

@@ -161,7 +161,7 @@ class Base(unittest.TestCase):
         os.environ["XDG_STATE_HOME"] = os.path.join(self.t, "state")
         # The live machine's card, seat and users are stand-ins.
         self.patch(prov, "find_card", lambda hw, want, wait, **kw: (0, want))
-        self.patch(prov, "speaker_pcm", lambda idx: 1)
+        self.patch(prov.wiring, "speaker_devices", lambda idx, *args: {"speaker_dev": 1, "sense_dev": 2})
         self.patch(prov, "seat0_user", lambda rng: None)
         self.patch(prov, "autologin_user", lambda etc: None)
         self.patch(prov, "regular_users", lambda rng: [ME.pw_name])
@@ -215,8 +215,9 @@ class Base(unittest.TestCase):
         """What a deferred switch test must bind, as speakerguardd-selfcheck's
         deferral_text() writes it: the record version, every BOUND field and
         the card id."""
-        rec = dict(board="j316", wiring="w1", audio="a1", card="AppleJ316", params_sha256=prov.sha256_file(self.p.params))
-        rec.update({k: v for k, v in kw.items() if k in ("board", "wiring", "audio", "card", "params_sha256")})
+        rec = dict(board="j316", wiring="w1", audio="a1", card="AppleJ316", speaker_dev=1, sense_dev=2,
+                   params_sha256=prov.sha256_file(self.p.params))
+        rec.update({k: v for k, v in kw.items() if k in ("board", "wiring", "audio", *prov.wiring.SPEAKER_ENDPOINT_FIELDS, "params_sha256")})
         sc = load("sc", "speakerguardd-selfcheck")
         text = sc.deferral_text(rec, kw.get("kernel", os.uname().release))
         if "version" in kw:
@@ -288,7 +289,7 @@ class Provision(Base):
         self.assertEqual(live, (2, "AppleJ316Live"))
         fx = gen.fixture("j316")
         w = wiring.derive(fx["hw"], fx["tuning"])
-        text = gen.pipewire_conf(w["key"], dict(wiring.describe(fx["hw"], w, live), board="j316s"),
+        text = gen.pipewire_conf(w["key"], dict(wiring.describe(fx["hw"], w, live), board="j316s", **gen.FIXTURE_DEVICES),
                                  (w["unit_channels"], w["sense_ports"], w["hash"]), "test", voicing_pre=False)
         self.assertIn("hw:CARD=AppleJ316Live,", text)
 
@@ -1198,13 +1199,14 @@ class Graph(Base):
             os.makedirs(os.path.join(a, f"card{idx}", d), exist_ok=True)
 
     def test_card_layout(self):
+        import gen
         self._cards(0, "AppleJ616HPAI", "MacBook Pro J616 HPAI", ["pcm0c"])
         self._cards(1, "AppleJ616", "MacBook Pro J616", ["pcm1p", "pcm2c"])
         self._cards(2, "AppleJ413", "MacBook Air J413", ["pcm0p", "pcm0c", "pcm1p", "pcm2c"])
         a = self.p.proc_asound
-        self.assertEqual(prov.card_layout(1, a), ("MacBook Pro J616", True))
-        self.assertEqual(prov.card_layout(2, a), ("MacBook Air J413", False))
-        self.assertEqual(prov.card_layout(7, a), (None, False))
+        self.assertEqual(prov.card_layout(1, gen.FIXTURE_DEVICES, a), ("MacBook Pro J616", True))
+        self.assertEqual(prov.card_layout(2, gen.FIXTURE_DEVICES, a), ("MacBook Air J413", False))
+        self.assertEqual(prov.card_layout(7, gen.FIXTURE_DEVICES, a), (None, False))
 
     def test_raw_rules_name_the_card_and_mark_ucm(self):
         """The speaker card's device loses its pro-audio profile; a card of
@@ -1218,10 +1220,27 @@ class Graph(Base):
         self.assertIn("api.acp.disable-pro-audio = true", text)
         self.assertNotIn("asahi.hide-device", text)
         self.assertEqual(open(os.path.join(self.p.graph, gen.UCM_MARKER)).read(), "AppleJ316\n")
-        only = gen.wireplumber_raw_conf("AppleJ616", "MacBook Pro J616", True)
+        only = gen.wireplumber_raw_conf("AppleJ616", {"speaker_dev": 7, "sense_dev": 9}, "MacBook Pro J616", True)
         self.assertIn("asahi.hide-device = true", only)
         self.assertIn("node.disabled = true", only)
-        self.assertNotIn("api.alsa.card.name", gen.wireplumber_raw_conf("AppleJ616"))
+        self.assertNotIn("api.alsa.card.name", gen.wireplumber_raw_conf("AppleJ616", {"speaker_dev": 7, "sense_dev": None}))
+
+    def test_early_and_generated_rules_distinguish_duplex_pcm_directions(self):
+        import gen
+
+        card = "AppleJ316"
+        devices = {"speaker_dev": 7, "sense_dev": 12}
+        self._cards(0, card, "MacBook Pro J316", ["pcm7p", "pcm7c", "pcm12c"])
+        self.assertEqual(prov.card_layout(0, devices, self.p.proc_asound), ("MacBook Pro J316", False))
+        desc, _ = gen.machine("j316")
+        for text in (gen.wireplumber_raw_conf(card, devices), gen.wireplumber_conf("j316", dict(desc, **devices))):
+            rules = re.findall(r"\{ ([^{}]*api\.alsa\.pcm\.stream[^{}]*) \}", text)
+            self.assertEqual(len(rules), 4)
+            for direction, dev in (("playback", 7), ("capture", 12)):
+                matching = [rule for rule in rules if f'api.alsa.pcm.stream = "{direction}"' in rule]
+                self.assertEqual(len(matching), 2)
+                self.assertTrue(any(f'hw:{card},{dev}"' in rule for rule in matching))
+                self.assertTrue(any(f"alsa.device = {dev}," in rule for rule in matching))
 
     def test_raw_rules_for_every_user_from_the_start(self):
         """Provisioning writes the raw-PCM rules; every user's session links
@@ -2291,7 +2310,7 @@ class Umask(Base):
         shutil.rmtree(self.p.graph, ignore_errors=True)
         old = os.umask(0o077)
         try:
-            prov.write_raw_rules(self.p, "AppleJ316")
+            prov.write_raw_rules(self.p, "AppleJ316", {"speaker_dev": 1, "sense_dev": 2})
         finally:
             os.umask(old)
         for d in (self.p.graph, self.p.raw):
@@ -2328,7 +2347,7 @@ class Deactivate(Base):
         f = os.path.join(self.p.graph, "pipewire", "sgv2-j316.conf")
         prov.write_atomic(f, "context.modules = []\n")
         prov.write_atomic(self.p.graph_state, "result=pass\nuser=ryan\n")
-        prov.write_raw_rules(self.p, "AppleJ316")
+        prov.write_raw_rules(self.p, "AppleJ316", {"speaker_dev": 1, "sense_dev": 2})
         raw = glob.glob(os.path.join(self.p.raw, "*.conf"))
         self.assertTrue(raw)
         a = types.SimpleNamespace(graph_unit="speakerguardd-graph.service")
@@ -2405,10 +2424,11 @@ class Gate(Base):
     def checked(self, result="pass", **kw):
         sc = load("sc", "speakerguardd-selfcheck")
         rec = dict(result=result, board=prov.board_of(self.dt), kernel=os.uname().release,
-                   params_sha256=prov.sha256_file(self.p.params), wiring="synthetic-wiring")
+                   params_sha256=prov.sha256_file(self.p.params), wiring="synthetic-wiring",
+                   card="AppleJ316", speaker_dev=1, sense_dev=2)
         rec.update(kw)
         prov.write_atomic(os.path.join(self.p.state, "selfcheck.bind"), "".join(f"{k}={v}\n" for k, v in rec.items()))
-        prov.write_atomic(self.p.selfcheck_json, json.dumps({"record": rec}))
+        prov.write_atomic(self.p.selfcheck_json, json.dumps({"record": rec, "machine": rec}))
         self.assertTrue(sc.report_matches(self.p.selfcheck_json, {k: str(v) for k, v in rec.items()}) if result == "pass" else True)
 
     def test_first_boot_prepares_but_only_a_current_check_admits_v2(self):
@@ -2620,6 +2640,8 @@ class Gate(Base):
         sc = load("sc", "speakerguardd-selfcheck")
         self.board("j999")
         self.ctl({"board": "j999", "unit": "lsm2", "aid": "AID44"})
+        devices = {"speaker_dev": 7, "sense_dev": None}
+        self.patch(wiring, "speaker_devices", lambda idx, *args: devices)
         self.assertEqual(self.run_(), 0)
         fx = gen.fixture("j700")
         hw = fx["hw"]
@@ -2635,7 +2657,7 @@ class Gate(Base):
                 mock.patch.object(sc, "blob_rate", return_value=w["rate"]), \
                 mock.patch.object(sc, "find_card", return_value=(0, desc["card"])), \
                 mock.patch.object(sc.wiring, "live_card", return_value=None), \
-                mock.patch.object(sc, "pcm_ids", return_value={("Secondary", "p"): 1}) as pcm:
+                mock.patch.object(sc.wiring, "speaker_devices", return_value=devices) as pcm:
             self.assertEqual(sc.cmd_run(args), 0)
             self.assertEqual(pcm.call_count, 1)
             self.assertEqual(sc.cmd_run(args), 0)  # exact binding: no new probe
@@ -2643,9 +2665,18 @@ class Gate(Base):
             self.assertEqual(self.decide(gate_data=gen.load_gate()), True)
             self.assertEqual(sc.cmd_generate(args), 0)
             with open(os.path.join(args.pipewire_dir, "sgv2-j999.conf")) as f:
-                self.assertIn("sgv2#voicing", f.read())
+                text = f.read()
+                self.assertIn("sgv2#voicing", text)
+                self.assertIn("DEV=7", text)
+                self.assertNotIn("DEV=1", text)
             with open(os.path.join(args.wireplumber_dir, "60-sgv2-j999.conf")) as f:
-                self.assertIn("node.software-dsp.rules = []", f.read())
+                text = f.read()
+                self.assertIn("node.software-dsp.rules = []", text)
+                self.assertIn("alsa.device = 7", text)
+                self.assertNotIn("alsa.device = 1", text)
+            self.assertIn("--pcm 7", prov.read_kv(self.p.conf)["SGV2_ARGS"])
+            with open(os.path.join(self.p.raw, gen.RAW_RULES)) as f:
+                self.assertIn("alsa.device = 7", f.read())
             # The speaker tables are read by the speaker identity the record's
             # wiring carries (the bundle's AID): a 4-lane AID13 bound on this
             # 2-amp Mac refuses its voicing, and a record without one cannot
@@ -2655,6 +2686,12 @@ class Gate(Base):
                 saved = f.read()
             with open(self.p.report) as f:
                 prov_saved = f.read()
+            report = json.loads(saved)
+            report["machine"]["speaker_dev"] = 8
+            with open(record, "w") as f:
+                json.dump(report, f)
+            with self.assertRaisesRegex(SystemExit, "speaker_dev changed"):
+                sc.cmd_generate(args)
             for aid in ("AID13", None):
                 report = json.loads(saved)
                 report["wiring"]["aid"] = aid
@@ -2733,7 +2770,7 @@ class Gate(Base):
                 mock.patch.object(sc, "active", side_effect=tested):
             self.assertEqual(sc.cmd_run(args), 0)
             want = prov.read_kv(self.p.deferred)
-            self.assertEqual(set(want), {"version", *sc.BOUND, "card"})
+            self.assertEqual(set(want), {"version", *sc.BOUND, *wiring.SPEAKER_ENDPOINT_FIELDS})
             self.assertEqual(want["card"], desc["card"])
             self.assertEqual((want["version"], want["board"], want["kernel"], want["wiring"], want["audio"]),
                              (str(sc.VERSION), "j999", os.uname().release, w["hash"], "a-before-login"))
@@ -2743,6 +2780,12 @@ class Gate(Base):
             self.assertEqual(sc.cmd_run(args), 0)
         self.assertEqual(seen[0]["audio"], "a-after-login")
         self.assertTrue(prov.deferral_satisfied(self.p))
+        for field in ("speaker_dev", "sense_dev"):
+            with self.subTest(field=field):
+                want = prov.read_kv(self.p.deferred)
+                self.pending("".join(f"{k}={7 if k == field else v}\n" for k, v in want.items()))
+                self.assertFalse(prov.deferral_satisfied(self.p))
+                self.pending("".join(f"{k}={v}\n" for k, v in want.items()))
 
     def test_refusal_or_compiler_failure_stays_muted(self):
         self.board("j999")

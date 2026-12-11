@@ -175,24 +175,52 @@ class MuxAndFirstGrant(unittest.TestCase):
                 f"numid=7,iface=MIXER,name='{mux}'\n  ; type=ENUMERATED,access=rw------,values=1,items=2\n"
                 "  ; Item #0 'Primary'\n  ; Item #1 'Secondary'\n  : values=0\n"))
 
-        def check_sense(ctl, *args):
+        def check_sense(ctl, idx, card, devices, *args):
+            self.assertEqual(devices, (7, 9))
             calls.append(("sense",))
             return [], "S24_LE"
 
         with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
             patches = {
-                "pcm_ids": lambda idx: {("Secondary", "p"): 1, ("Speaker Sense", "c"): 2},
                 "pcm_state": lambda *args: "closed", "check_registers": lambda w: ([], {}),
                 "Control": Control, "amixer": amixer, "check_sense": check_sense,
                 "format_errors": lambda *args: [], "MARKER": os.path.join(tmp, "active"),
             }
             for name, value in patches.items():
                 stack.enter_context(mock.patch.object(sgsc, name, value))
-            self.assertEqual(sgsc.active(1, "AppleJ413", {"sense": True}, {}), [])
+            desc = {"speaker_dev": 7, "sense_dev": 9, "speaker_pcm": 2, "sense_pcm": 4}
+            self.assertEqual(sgsc.active(1, "AppleJ413", {"sense": True}, {"machine": desc}), [])
         # held and routed on the owner's file before the grant; the old route
         # back only once that file (and its lock) is closed
         self.assertEqual(calls, [("own",), ("amixer", "cget", f"name={mux}"), ("hold", mux), ("write", mux, 1),
                                  ("sense",), ("close",), ("amixer", "-q", "cset", f"name={mux}", "0")])
+
+
+class SpeakerDevices(unittest.TestCase):
+    def test_pcm_info_binds_direction_and_rejects_missing_or_ambiguous_playback(self):
+        from pathlib import Path
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            card = Path(tmp) / "card3"
+
+            def pcm(device, name):
+                directory = card / device
+                directory.mkdir(parents=True)
+                (directory / "info").write_text(f"id: {name}\n")
+
+            pcm("pcm0p", "Primary")
+            pcm("pcm1c", "Secondary")  # an unrelated capture, not speaker playback
+            pcm("pcm4p", "Speaker Sense")
+            with self.assertRaisesRegex(wiring.Refused, "no speaker playback PCM"):
+                wiring.speaker_devices(3, tmp)
+            pcm("pcm7p", "Secondary (*)")
+            self.assertEqual(wiring.speaker_devices(3, tmp), {"speaker_dev": 7, "sense_dev": None})
+            pcm("pcm12c", "Speaker Sense")
+            self.assertEqual(wiring.speaker_devices(3, tmp), {"speaker_dev": 7, "sense_dev": 12})
+            pcm("pcm8p", "Secondary")
+            with self.assertRaisesRegex(wiring.Refused, "ambiguous"):
+                wiring.speaker_devices(3, tmp)
 
 
 class Derivation(unittest.TestCase):
@@ -679,7 +707,6 @@ class RestoreCommand(unittest.TestCase):
             patches = {
                 "lv2_shadows": lambda: [], "derive_live": lambda args: (hw, w, desc, []),
                 "blob_rate": lambda path: w["rate"], "find_card": lambda hw: (1, desc["card"]),
-                "pcm_ids": lambda idx: {("Secondary", "p"): 1, ("Speaker Sense", "c"): 2},
                 "pcm_state": lambda *args: "closed", "check_registers": lambda w: ([], {}),
                 "Control": Control, "Streams": Streams, "switch_get": get, "switch_set": put,
                 "amixer": lambda *args: types.SimpleNamespace(returncode=1, stdout=""),
@@ -687,6 +714,7 @@ class RestoreCommand(unittest.TestCase):
             }
             for name, value in patches.items():
                 stack.enter_context(mock.patch.object(sgsc, name, value))
+            stack.enter_context(mock.patch.object(wiring, "speaker_devices", return_value={"speaker_dev": 1, "sense_dev": 2}))
             status = sgsc.cmd_run(args)
             with open(os.path.join(tmp, "selfcheck.json")) as stream:
                 report = json.load(stream)
@@ -975,17 +1003,9 @@ class AopAndJ700(unittest.TestCase):
     def test_j700_check_is_static(self):
         f = fx("j700")
         w = wiring.derive(f["hw"], f["tuning"])
-        saved = sgsc.pcm_ids
-        sgsc.pcm_ids = lambda idx: {("Primary", "p"): 0, ("Secondary", "p"): 1, ("Speaker Sense", "c"): 2}
-        try:
-            report = {}
-            self.assertEqual(sgsc.static(0, w, report), [])
-            self.assertIn("SD_MODE", report["static"])
-            sgsc.pcm_ids = lambda idx: {("Primary", "p"): 0}
-            with self.assertRaises(wiring.Refused):
-                sgsc.static(0, w, {})
-        finally:
-            sgsc.pcm_ids = saved
+        report = {}
+        self.assertEqual(sgsc.static(w, report), [])
+        self.assertIn("SD_MODE", report["static"])
 
 
 def j773g(names=("spkr", "cout", "cin")):
@@ -1123,8 +1143,7 @@ class NoSensePath(unittest.TestCase):
         w = wiring.derive(f["hw"], f["tuning"])
         w["method"] = sgsc.method_of(w)
         report = {}
-        with mock.patch.object(sgsc, "pcm_ids", return_value={("Secondary", "p"): 1}):
-            self.assertEqual(sgsc.static(None, w, report), [])
+        self.assertEqual(sgsc.static(w, report), [])
         self.assertIn("no V/I sense", report["static"])
         self.assertNotIn("SD_MODE", report["static"])
 
@@ -1209,11 +1228,12 @@ class T8152Transport(unittest.TestCase):
             w = wiring.derive(f["hw"], f["tuning"])
             self.assertFalse(w["no_sense_path"], names)
             self.assertEqual(len(w["sense"]), 2, names)
-            self.assertEqual(sgsc.method_of(w), "derived", names)
-            with mock.patch.object(sgsc, "pcm_ids", return_value={("Secondary", "p"): 1}):
-                with self.assertRaises(wiring.Refused) as cm:
-                    sgsc.active(0, "AppleJ873", w, {})
-                self.assertIn("sense PCM None", str(cm.exception))
+            w["method"] = sgsc.method_of(w)
+            self.assertEqual(w["method"], "derived", names)
+            rc, rec, calls = RunLockedDispatch().run_with(w, devices={"speaker_dev": 7, "sense_dev": None}, hw=f["hw"])
+            self.assertEqual(rc, 1)
+            self.assertEqual(calls, [])
+            self.assertIn("no sense PCM", rec["reasons"][0])
 
     def test_one_amp_without_sense_channel_derives_nosense(self):
         for names in (("cout", "cin", "spkr"), ("spkr", "cout", "cin")):
@@ -1242,15 +1262,15 @@ class RunLockedDispatch(unittest.TestCase):
     """run_locked() proves each method on its own branch, and fails closed on
     a method no branch names."""
 
-    def run_with(self, w, defer=False):
+    def run_with(self, w, defer=False, devices=None, hw=None):
         import tempfile
         import types
 
-        f = j773g()
-        desc = wiring.describe(f["hw"], w)
+        hw = j773g()["hw"] if hw is None else hw
+        desc = wiring.describe(hw, w)
         calls = []
 
-        def static(idx, w2, report):
+        def static(w2, report):
             calls.append(("static", w2["method"]))
             report["static"] = "spy"
             return []
@@ -1266,10 +1286,11 @@ class RunLockedDispatch(unittest.TestCase):
             args = types.SimpleNamespace(state=d, params=params, force=False, defer=defer,
                                          deferred=os.path.join(d, "deferred"))
             with mock.patch.object(sgsc, "lv2_shadows", return_value=[]), \
-                    mock.patch.object(sgsc, "derive_live", return_value=(f["hw"], w, desc, [])), \
+                    mock.patch.object(sgsc, "derive_live", return_value=(hw, w, desc, [])), \
                     mock.patch.object(sgsc, "blob_rate", return_value=w["rate"]), \
                     mock.patch.object(sgsc, "read_bind", return_value={}), \
                     mock.patch.object(sgsc, "find_card", return_value=(0, desc["card"])), \
+                    mock.patch.object(wiring, "speaker_devices", return_value=devices or gen.FIXTURE_DEVICES), \
                     mock.patch.object(sgsc, "set_deferred"), \
                     mock.patch.object(sgsc, "static", side_effect=static), \
                     mock.patch.object(sgsc, "active", side_effect=active), \
@@ -1349,7 +1370,8 @@ class NoHandMap(unittest.TestCase):
         finally:
             wiring.read_dt, wiring.tuning_dump = saved
         self.assertEqual((w["method"], errs), ("derived", []))
-        self.assertEqual(dict(c, aid=w["aid"]), gen.machine("j616")[0])
+        fixture, _ = gen.machine("j616")
+        self.assertEqual(dict(c, aid=w["aid"]), {key: value for key, value in fixture.items() if key not in gen.FIXTURE_DEVICES})
 
     def test_the_blob_header_names_its_rate(self):
         import tempfile
@@ -1777,7 +1799,7 @@ class PcmWidths(unittest.TestCase):
 
     def test_the_graph_opens_the_pcms_at_their_width(self):
         c, w = self.machine(self.hw())
-        conf = gen.pipewire_conf("j998", c, (w["unit_channels"], w["sense_ports"], w["hash"]))
+        conf = gen.pipewire_conf("j998", dict(c, **gen.FIXTURE_DEVICES), (w["unit_channels"], w["sense_ports"], w["hash"]))
 
         def node(name):
             body = conf.split(f'"{name}"')[1]
@@ -2053,19 +2075,23 @@ class BoundRecord(unittest.TestCase):
 
     def test_report_matches(self):
         import tempfile
-        bind = {"result": "pass", "board": "j616s", "kernel": "7.3.0-aurora-fleet19", "params_sha256": "ab" * 32,
-                "wiring": "164e7a0d23003bab"}
+        rec = {"result": "pass", "board": "j616s", "kernel": "7.3.0-aurora-fleet19", "params_sha256": "ab" * 32,
+               "wiring": "164e7a0d23003bab", "card": "AppleJ616", "speaker_dev": 7, "sense_dev": 12}
+        bind = {k: str(v) for k, v in rec.items()}
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "selfcheck.json")
             self.assertFalse(sgsc.report_matches(path, bind))
-            rec = {k: v for k, v in bind.items()}
-            with open(path, "w") as f:
-                json.dump({"record": rec}, f)
-            self.assertTrue(sgsc.report_matches(path, bind))
-            rec["params_sha256"] = "cd" * 32
-            with open(path, "w") as f:
-                json.dump({"record": rec}, f)
-            self.assertFalse(sgsc.report_matches(path, bind))
+            machine = {k: rec[k] for k in wiring.SPEAKER_ENDPOINT_FIELDS}
+            for record, desc, expected in (
+                (rec, machine, True),
+                (rec, dict(machine, speaker_dev=8), False),
+                (dict(rec, sense_dev=8), machine, False),
+                (dict(rec, card="AnotherCard"), machine, False),
+                (dict(rec, params_sha256="cd" * 32), machine, False),
+            ):
+                with open(path, "w") as f:
+                    json.dump({"record": record, "machine": desc}, f)
+                self.assertEqual(sgsc.report_matches(path, bind), expected)
             with open(path, "w") as f:
                 f.write("{")
             self.assertFalse(sgsc.report_matches(path, bind))
@@ -2207,7 +2233,7 @@ class Deferral(unittest.TestCase):
             self.calls.append("active")
             return list(self.hw_errs)
 
-        def static(idx, w, report):
+        def static(w, report):
             self.calls.append("static")
             return []
         uname = os.uname()
@@ -2218,6 +2244,7 @@ class Deferral(unittest.TestCase):
                 mock.patch.object(sgsc, "audio_of", return_value=audio), \
                 mock.patch.object(sgsc, "find_card", return_value=(0, card or self.desc["card"])), \
                 mock.patch.object(sgsc.wiring, "live_card", return_value=(0, card or self.desc["card"]) if live else None), \
+                mock.patch.object(wiring, "speaker_devices", return_value=gen.FIXTURE_DEVICES), \
                 mock.patch.object(sgsc, "active", side_effect=active), \
                 mock.patch.object(sgsc, "static", side_effect=static), \
                 mock.patch.object(sgsc.os, "uname", return_value=fake), \
