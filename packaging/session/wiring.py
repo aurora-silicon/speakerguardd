@@ -941,6 +941,36 @@ def live_card(hw, dt="/proc/device-tree", sysfs="/sys/class/sound", proc="/proc/
     return None
 
 
+# macaudio front-end IDs as reported by ALSA PCM info. The direction is
+# part of the identity since a duplex front-end can share a device number.
+SPEAKER_PCM_IDS = {("Secondary", "p"): "speaker_dev", ("Speaker Sense", "c"): "sense_dev"}
+SPEAKER_ENDPOINT_FIELDS = ("card", *SPEAKER_PCM_IDS.values())
+
+
+def speaker_devices(idx, proc="/proc/asound"):
+    """Read the speaker front-end numbers from ALSA without opening a PCM."""
+    card = os.path.join(proc, f"card{idx}")
+    devices = {"speaker_dev": None, "sense_dev": None}
+    try:
+        for entry in sorted(os.listdir(card)):
+            match = re.fullmatch(r"pcm(\d+)([pc])", entry)
+            if not match:
+                continue
+            with open(os.path.join(card, entry, "info")) as f:
+                pcm_id = next((line[3:].strip() for line in f if line.startswith("id:")), "")
+            key = SPEAKER_PCM_IDS.get((re.sub(r"\s*\(\*\)$", "", pcm_id), match[2]))
+            if key is None:
+                continue
+            if devices[key] is not None:
+                raise Refused(f"card {idx} has ambiguous {pcm_id} PCM devices")
+            devices[key] = int(match[1])
+    except OSError as e:
+        raise Refused(f"cannot read ALSA PCM info on card {idx}: {e}") from e
+    if devices["speaker_dev"] is None:
+        raise Refused(f"card {idx} has no speaker playback PCM (id Secondary)")
+    return devices
+
+
 def cap_card(hw, live=None):
     """The speaker card's ALSA id. On a running Mac (`live`, from
     live_card()) it is the card's own; offline (fixtures, a .dtb) it is the

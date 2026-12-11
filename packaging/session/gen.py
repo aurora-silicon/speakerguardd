@@ -30,7 +30,7 @@ The graph, per machine:
 - The protect stage is a filter-chain around one sgv2 LV2 instance: the
   program on AUX0.. and the amps' V/I sense after it.
 - The speaker amps and the sense are ALSA nodes of their own on the speaker
-  card's PCMs 1 and 2 (hw:CARD=<card>,DEV=<n>, a name no aurora-audio rule
+  card's speaker and sense PCMs (hw:CARD=<card>,DEV=<n>, a name no aurora-audio rule
   matches), in one node.group, so the amps' sink drives the sense at the
   same 512-frame quantum. Their class is internal: no client or policy
   links to them.
@@ -459,7 +459,28 @@ def machine(m):
         raise SystemExit(f"fixtures/{m}.json: its device tree names machine {c['key']}")
     # the speaker tables (voicing_pre_bound_db, voicing_pre_lowpass) are
     # keyed by the bundle's speaker identity, as on a running Mac
-    return dict(c, aid=w["aid"]), (w["unit_channels"], w["sense_ports"], w["hash"])
+    return dict(c, aid=w["aid"], **FIXTURE_DEVICES), (w["unit_channels"], w["sense_ports"], w["hash"])
+
+
+# Numbers used by offline fixture generation. Runtime graph generation
+# requires both device fields from the self-check's live ALSA PCM info.
+# hwfact-ok: offline fixtures reproduce the legacy config and never probe or open a card
+FIXTURE_DEVICES = {"speaker_dev": 1, "sense_dev": 2}
+
+
+def raw_matches(card, devices):
+    # PipeWire's ALSA SPA device emits this property before WirePlumber
+    # applies monitor rules (including for ACP and split UCM nodes).
+    paths, ids = [], []
+    for (_, direction), role in wiring.SPEAKER_PCM_IDS.items():
+        dev = devices[role]
+        if dev is None:
+            continue
+        stream = "playback" if direction == "p" else "capture"
+        match = f'api.alsa.pcm.stream = "{stream}"'
+        paths.append(f'            {{ api.alsa.path = "hw:{card},{dev}", {match} }}')
+        ids.append(f'            {{ alsa.id = "{card}", alsa.device = {dev}, {match} }}')
+    return "\n".join(paths + ids)
 
 
 def pipewire_conf(m, c, w, source=None, voicing_pre=None):
@@ -472,6 +493,8 @@ def pipewire_conf(m, c, w, source=None, voicing_pre=None):
     # before the description carried them is of a Mac whose PCMs are as wide
     # as its amps: nothing else passed the switch test.
     speaker_pcm, sense_pcm = c.get("speaker_pcm", amps), c.get("sense_pcm", sense)
+    speaker_dev = c["speaker_dev"]
+    sense_dev = c["sense_dev"]
     uri = f"https://aurora-silicon.org/lv2/sgv2#{c['plugin']}"
     # filter-chain feeds capture channel i to inputs[i] and playback channel
     # j from outputs[j]: the lists put each physical channel on its unit port.
@@ -500,7 +523,7 @@ def pipewire_conf(m, c, w, source=None, voicing_pre=None):
             node.description       = "{c['name']} speaker sense (protection only)"
             media.class            = "Audio/Source/Internal"
             node.link-group        = "{n['group']}"
-            api.alsa.path          = "hw:CARD={c['card']},DEV=2"
+            api.alsa.path          = "hw:CARD={c['card']},DEV={sense_dev}"
             audio.format           = "S16LE"
             audio.rate             = {c['rate']}
             audio.channels         = {sense_pcm}
@@ -559,7 +582,7 @@ context.objects = [
             # scheduling is unchanged): session tools list the pair as part
             # of the protection graph, never as a device sink or source.
             node.link-group        = "{n['group']}"
-            api.alsa.path          = "hw:CARD={c['card']},DEV=1"
+            api.alsa.path          = "hw:CARD={c['card']},DEV={speaker_dev}"
             audio.format           = "{c['speaker_format']}"
             audio.rate             = {c['rate']}
             audio.channels         = {speaker_pcm}
@@ -706,9 +729,9 @@ RAW_RULES = "59-sgv2-raw.conf"
 UCM_MARKER = "speakerguardd-owns-speakers"
 
 
-def wireplumber_raw_conf(card, card_name=None, speakers_only=False):
+def wireplumber_raw_conf(card, devices, card_name=None, speakers_only=False):
     """Only the rules that keep WirePlumber off the raw speaker and sense
-    PCMs (devices 1 and 2 of the speaker card): written by provisioning on
+    PCMs: written by provisioning on
     every v2 boot and linked for every user from the start of the session,
     before the self-check has generated the graph. Without them a session
     that starts during the self-check probes the raw PCMs (open, hw_params,
@@ -744,10 +767,7 @@ def wireplumber_raw_conf(card, card_name=None, speakers_only=False):
 monitor.alsa.rules = [
     {{
         matches = [
-            {{ api.alsa.path = "hw:{card},1" }}
-            {{ api.alsa.path = "hw:{card},2" }}
-            {{ alsa.id = "{card}", alsa.device = 1 }}
-            {{ alsa.id = "{card}", alsa.device = 2 }}
+{raw_matches(card, devices)}
         ]
         actions = {{
             update-props = {{
@@ -762,6 +782,7 @@ monitor.alsa.rules = [
 def wireplumber_conf(m, c, source=None, voicing_pre=None):
     enabled = voicing_enabled(c.get("board", m)) if voicing_pre is None else voicing_pre
     card = c["card"]
+    devices = {role: c[role] for role in wiring.SPEAKER_PCM_IDS.values()}
     text = f"""# Generated by packaging/session/gen.py from {source or f'fixtures/{m}.json'}; do not edit.
 # speakerguardd v2 on the {c['name']}: the only path to the speaker amps is the protect stage.
 
@@ -772,10 +793,7 @@ monitor.alsa.rules = [
     # rules see only the ALSA monitor's nodes, never sgv2's own.
     {{
         matches = [
-            {{ api.alsa.path = "hw:{card},1" }}
-            {{ api.alsa.path = "hw:{card},2" }}
-            {{ alsa.id = "{card}", alsa.device = 1 }}
-            {{ alsa.id = "{card}", alsa.device = 2 }}
+{raw_matches(card, devices)}
         ]
         actions = {{
             update-props = {{
