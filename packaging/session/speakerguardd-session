@@ -80,7 +80,9 @@ It runs in the user's session, beside PipeWire, and does three things:
    (`$XDG_STATE_HOME/speakerguardd/voicing-<m>.json`). A new sink that
    WirePlumber restored keeps that volume; one still at the default after
    RESTORE_GRACE_S gets the stored volume, or FIRST_START_VOLUME with
-   nothing stored.
+   nothing stored. A record stored by the sink's other variant (stereo, or
+   12 channels with spatial audio in front) is carried over: mute kept,
+   every channel at its highest.
 
 It reads the graph from `pw-dump --monitor` and makes or removes links with
 `pw-link`. It never touches the amps' volume: the kernel owns it.
@@ -425,13 +427,52 @@ def log(*a):
 class Card:
     """Read-only access to the speaker card's "Speaker Protection" control."""
 
-    def __init__(self, card_id):
+    def __init__(self, card_id, proc_asound="/proc/asound", dev_snd="/dev/snd"):
+        self.card_id = card_id
+        self._proc_asound = proc_asound
+        self._dev_snd = dev_snd
+        if not self._resolve():
+            raise SystemExit(f"no ALSA card {card_id}")
+        self.fd = None
+        self.events = False
+        self._waiting_logged = False
+        self.ensure()
+
+    def _resolve(self):
+        """Find the card's control device from its id; False if the card is
+        not registered. A card that goes away (its driver unbound, as after
+        a resume from disk) can come back under another number."""
         try:
             # /proc/asound/<id> is a link to card<N>
-            self.index = int(os.readlink(f"/proc/asound/{card_id}").removeprefix("card"))
+            index = int(os.readlink(os.path.join(self._proc_asound, self.card_id)).removeprefix("card"))
         except (OSError, ValueError):
-            raise SystemExit(f"no ALSA card {card_id}")
-        self.fd = os.open(f"/dev/snd/controlC{self.index}", os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK)
+            return False
+        self.index = index
+        self.path = os.path.join(self._dev_snd, f"controlC{index}")
+        return True
+
+    def ensure(self):
+        """Open the ALSA control device if not yet open (e.g. while waiting
+        for seat0 uaccess ACLs in a lingered or pre-login SSH session, or for
+        a card that went away to register again). Returns True once open,
+        False while inaccessible."""
+        if self.fd is not None:
+            return True
+        if not self._resolve():
+            if not self._waiting_logged:
+                log(f"waiting for ALSA card {self.card_id}: speakers stay held")
+                self._waiting_logged = True
+            return False
+        try:
+            fd = os.open(self.path, os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK)
+        except OSError as e:
+            if e.errno not in (errno.EACCES, errno.EPERM, errno.ENOENT, errno.ENODEV, errno.ENXIO):
+                raise
+            if not self._waiting_logged:
+                log(f"waiting for access to {self.path} ({e.strerror or e}): speakers stay held")
+                self._waiting_logged = True
+            return False
+        self.fd = fd
         # Control events: a withdrawal is seen at once, not at the next
         # 50 ms period, so the amps are unlinked before the sink keeps
         # retrying a start the kernel refuses.
@@ -440,30 +481,63 @@ class Card:
             self.events = True
         except OSError:
             self.events = False
+        if self._waiting_logged:
+            log(f"opened {self.path}")
+            self._waiting_logged = False
+        return True
 
     def drain(self):
-        """Discard pending control events; True if there were any."""
+        """Discard pending control events; True if there were any, or if the
+        card went away. A card that went away (end of file or a read error)
+        keeps the descriptor readable for ever, and the kernel cannot finish
+        removing the card while any file holds it open: the control is
+        closed, and the loop runs at once to unlink the amps."""
+        if self.fd is None:
+            return False
         got = False
-        while True:
+        while self.fd is not None:
             try:
-                if not os.read(self.fd, _EVENT_SIZE * 16):
-                    return got
-                got = True
-            except BlockingIOError:
+                data = os.read(self.fd, _EVENT_SIZE * 16)
+            except (BlockingIOError, InterruptedError):
                 return got
-            except OSError:
-                return got
+            except OSError as e:
+                self.lost(e)
+                return True
+            if not data:
+                self.lost("end of file")
+                return True
+            got = True
+        return got
 
     def granted(self):
+        if self.fd is None:
+            return False
         buf = bytearray(_VAL_SIZE)
         buf[0:64] = struct.pack(_ID_FMT, 0, _IFACE_MIXER, 0, 0, b"Speaker Protection", 0)
         try:
             fcntl.ioctl(self.fd, _ELEM_READ, buf)
-        except OSError:
+        except OSError as e:
+            if e.errno in (errno.ENODEV, errno.EBADF, errno.ENXIO, errno.EIO):
+                self.lost(e)
             return False
         if os.path.exists(SELFCHECK_ACTIVE) or os.path.exists(SLEEP_HOLD):
             return False
         return struct.unpack_from("q", buf, 72)[0] == 1
+
+    def lost(self, why):
+        """Closes a control that can no longer be read, logging it once.
+        Nothing is granted until the card is back and opened again."""
+        if self.fd is not None:
+            log(f"the control of {self.path} went away ({why}): speakers stay held")
+        self.close()
+
+    def close(self):
+        fd, self.fd, self.events = self.fd, None, False
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 class PwCli:
@@ -649,18 +723,29 @@ def voicing_volume(g, nid):
 
 
 def valid_volume_record(rec, n):
-    """A stored {channelVolumes, mute} for n channels, or None."""
-    if not isinstance(rec, dict):
+    """A stored {channelVolumes, mute} for n channels, or None.
+
+    A record stored for another channel count is the same user's volume on
+    the other variant of the one speaker sink (stereo, or 12 channels with
+    spatial audio in front, speakerguardd#355; it changes on upgrade,
+    downgrade, and whenever the spatial blob turns valid or refused). It is
+    carried over, mute kept and every channel at the record's highest, so
+    the sink comes back where the user left it, never at the first-start
+    volume."""
+    if not isinstance(rec, dict) or not isinstance(n, int) or n < 1:
         return None
     vols = rec.get("channelVolumes")
-    if not isinstance(vols, list) or len(vols) != n:
+    if not isinstance(vols, list) or not vols:
         return None
     if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and 0.0 <= v <= 1.0 for v in vols):
         return None
     mute = rec.get("mute", False)
     if not isinstance(mute, bool):
         return None
-    return {"channelVolumes": [float(v) for v in vols], "mute": mute}
+    vols = [float(v) for v in vols]
+    if len(vols) != n:
+        vols = [max(vols)] * n
+    return {"channelVolumes": vols, "mute": mute}
 
 
 def state_dir():
@@ -1207,7 +1292,7 @@ def write_report(path, links, carrier, wiring=None, amps=None, play=None):
 # cannot read) the chain runs always, as before the control existed.
 
 # The jack: a card-interface control of this name (UCM's JackControl for the
-# built-in microphone, alsa-ucm-conf-asahi).
+# built-in microphone, alsa-ucm-conf-aurora).
 MIC_JACK = "Internal Mic Jack"
 # A chain that exits on its own is started again after this, doubling up to
 # MIC_RESTART_MAX_S; one that ran MIC_RESTART_RESET_S starts at once again.
@@ -1240,24 +1325,65 @@ class MicJack:
     """Read-only access to the microphone card's "Internal Mic Jack",
     found by listing the card's controls."""
 
-    def __init__(self, card_id):
+    def __init__(self, card_id, proc_asound="/proc/asound", dev_snd="/dev/snd"):
+        self.card_id = card_id
+        self._proc_asound = proc_asound
+        self._dev_snd = dev_snd
         self.fd = None
         self.events = False
         self.id = None
+        # Whether ensure() looks for the card again: while it is not
+        # registered (not yet, or any more), and after a followed jack's
+        # card went away. A registered card without the jack is not opened
+        # again every period.
+        self.retry = True
+        self.followed = False
+        self._waiting_logged = False
+        self.ensure()
+
+    def ensure(self):
+        """Open the card's control and find its jack: at start, and again
+        once a card that went away has registered again (unbound and bound,
+        or reprobed after a resume from disk), possibly under another
+        number. True while the jack is followed. A card that is going away
+        is not opened again: its /proc/asound link goes at the disconnect,
+        and an open of its control fails with ENODEV from then on."""
+        if self.fd is not None:
+            return True
+        if not self.retry:
+            return False
         try:
-            index = int(os.readlink(f"/proc/asound/{card_id}").removeprefix("card"))
-            self.fd = os.open(f"/dev/snd/controlC{index}", os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK)
-            self.id = mic_jack_id(self._ids())
+            index = int(os.readlink(os.path.join(self._proc_asound, self.card_id)).removeprefix("card"))
         except (OSError, ValueError) as e:
-            log(f"mic: card {card_id}: {e}")
+            if not self._waiting_logged:
+                log(f"mic: card {self.card_id} is not registered ({e}): the microphone stays on")
+                self._waiting_logged = True
+            return False
+        try:
+            self.fd = os.open(os.path.join(self._dev_snd, f"controlC{index}"),
+                              os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK)
+            self.id = mic_jack_id(self._ids())
+        except OSError as e:
+            if not self._waiting_logged:
+                log(f"mic: card {self.card_id}: {e}")
+                self._waiting_logged = True
+            self.close()
+            return False
         if self.id is None:
             self.close()
-            return
+            # the card is there without the jack: its chain runs always
+            self.retry = self.followed
+            return False
         try:
             fcntl.ioctl(self.fd, _SUBSCRIBE_EVENTS, struct.pack("i", 1))
             self.events = True
         except OSError:
             self.events = False
+        if self.followed:
+            log(f"mic: card {self.card_id} is back: following its {MIC_JACK} again")
+        self.followed = True
+        self._waiting_logged = False
+        return True
 
     def _ids(self):
         head = bytearray(_LIST_SIZE)
@@ -1420,6 +1546,8 @@ def mic_main(argv):
         log(f"mic: {args.card} has no readable \"{MIC_JACK}\": the microphone stays on")
     last = object()
     while True:
+        # a card that went away is followed again once it is back
+        jack.ensure()
         connected = jack.connected()
         want = mic_want(connected)
         if connected is not last:
@@ -1487,6 +1615,7 @@ def main():
         # at once), and no amps or sense linked, so the sink does not keep
         # retrying a refused start until PipeWire restarts; the unlink is
         # bounded to 1 s
+        card.close()
         watch.close()
         try:
             os.unlink(report)
@@ -1528,6 +1657,7 @@ def main():
         last_gen = g.gen
         watch.sync()
         hold_active = os.path.exists(SLEEP_HOLD) or os.path.exists(SELFCHECK_ACTIVE)
+        card.ensure()
         granted = card.granted()
         now = time.monotonic()
         play = s.want(g, now)

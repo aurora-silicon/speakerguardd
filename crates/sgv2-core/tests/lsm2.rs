@@ -1183,3 +1183,37 @@ fn modeled_velocity_meets_vlim_when_floor_cannot_meet_the_bound() {
     }
     assert!(worst_over_frac < 0.01);
 }
+
+#[test]
+fn low_band_release_minus_one_follows_the_fast_release() {
+    // The unit declares -1 (its default) for the low-band release: band 0
+    // then releases with the fast release time. Any other non-positive value
+    // is still refused.
+    assert_eq!(lsm2::LOW_BAND_RELEASE_FOLLOWS_FAST, -1.0);
+    let mut p = params();
+    p.low_band_release_time_ms = -1.0;
+    assert_eq!(p.low_band_release_ms(), p.fast_release_time_ms);
+    assert!(p.validate().is_ok());
+    assert!(!Unit::new(p).is_failsafe());
+    for bad in [0.0, -0.5, -2.0, f32::NAN] {
+        let mut q = params();
+        q.low_band_release_time_ms = bad;
+        assert!(q.validate().is_err(), "{bad}");
+        assert!(Unit::new(q).is_failsafe(), "{bad}");
+    }
+    // A loud low tone limits band 0, then a quiet one lets it release: -1
+    // renders bit-identically to the low band set to the fast release, and
+    // differently from a slower low-band release.
+    let mut x = sine(40.0, 1.0, 0.5);
+    x.extend(sine(40.0, 0.03, 1.0));
+    let input = vec![x.clone(), x];
+    let render = |lbr: f32| {
+        let mut p = params();
+        p.low_band_release_time_ms = lbr;
+        run(&mut Unit::new(p), &input, 512)
+    };
+    let fast = params().fast_release_time_ms;
+    let follows = render(-1.0);
+    assert_eq!(follows, render(fast));
+    assert_ne!(follows, render(fast * 40.0));
+}

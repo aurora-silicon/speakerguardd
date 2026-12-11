@@ -3,6 +3,7 @@
 manual step, before the self-check and the supervisor start.
 
     speakerguardd-provision run      [--bundle SRC] [--force]   (root, speakerguardd-provision.service)
+    speakerguardd-provision mic      [--bundle SRC] [--force]   (root, speakerguardd-mic.service)
     speakerguardd-provision activate [--graph-unit UNIT]        (root, after the self-check passed)
     speakerguardd-provision deactivate [--graph-unit UNIT]      (root, v2 lets the speakers go in this boot)
     speakerguardd-provision seat     --unit UNIT                (root, when seat0 changes hands)
@@ -40,7 +41,9 @@ manual step, before the self-check and the supervisor start.
    provision.conf (`SGV2_SEAT_USER`), else the user of seat0's active
    session, else the last such user, else the display manager's automatic
    login, else the only regular user. Several users and none of those: no
-   seat user yet, and the seat watcher provisions at the first login.
+   seat user yet, and the seat watcher provisions at the first login. Where
+   one resolved and the login screen is on seat0, its greeter hosts the
+   graph instead (below, `seat`).
 4. **Write** /etc/speakerguardd/speakerguardd.conf for the units: the
    machine, the seat user's name and uid, the supervisor's arguments (the
    speaker card, its speaker PCM, the uid, the blob) and the self-check's.
@@ -61,6 +64,11 @@ manual step, before the self-check and the supervisor start.
    (/var/lib/speakerguardd/mic.json: pass, absent or refused). Nothing of
    this changes the speakers' blob, records, configuration or this
    program's exit status.
+   The microphone needs no speaker qualification: on a Mac whose speakers
+   the gate still holds (speakerguardd-provision.service skipped), `mic`
+   (speakerguardd-mic.service, ordered after provisioning) takes the same
+   step on its own. Where `run` already took it in this boot, `mic` does
+   nothing.
 
 Any failure fails closed: the blob and the configuration are removed (so
 neither an older blob nor an older seat user can be used), the self-check
@@ -79,9 +87,20 @@ the seat user (and removes them for everyone else). The links point into
 /run, so after a reboot without v2 they lead nowhere and PipeWire skips
 them.
 
-`seat` (speakerguardd-seat.path, on every seat0 change) restarts the
-supervisor, which provisions again, when seat0's regular user is not the one
-provisioned.
+`seat` (speakerguardd-seat.path, on every seat0 change) moves the speakers
+to whoever is on seat0: the display manager's greeter (logind class
+"greeter") at the login screen, or the regular user logged in there. The
+blob, the self-check's record and the graph's files are this Mac's, not a
+user's, so the move (handover) only stops the old host's audio session, names
+the new host in speakerguardd.conf and the graph's state, and restarts the
+supervisor alone, which checks the self-check's record again and grants as on
+any start. While it moves, the kernel's floor holds. Where this boot's
+provisioning has not passed, a regular user's supervisor restart provisions
+again, and a greeter gets nothing. When the active seat0 user is already provisioned, it checks
+whether their PipeWire started before this seat session (lingered boot or
+pre-login SSH, before uaccess granted /dev/snd ACLs) and skipped any of the
+graph's nofail ALSA adapters, restarting the audio session once /dev/snd is
+accessible.
 
 `sleep` (speakerguardd-sleep.service, ordered before sleep.target) takes
 the speakers down in order while everything is still awake: it sets the
@@ -102,6 +121,8 @@ live ones.
 """
 import argparse
 import configparser
+import contextlib
+import fcntl
 import glob
 import hashlib
 import json
@@ -176,6 +197,9 @@ class Paths:
         # Runtime systemd --user drop-in so PipeWire fails closed when
         # graph-user cannot verify raw-PCM protection without using Requires=.
         self.pipewire_graph_dropin = r("/run/systemd/user/pipewire.service.d/10-speakerguardd-graph.conf")
+        # The user the speakers are being moved to (handover), while they move
+        self.handover = os.path.join(self.graph, "handover")
+        self.host_lock = os.path.join(self.graph, "host.lock")
         self.pipewire_graph_reloaded = os.path.join(self.graph, "pipewire-dropin.reloaded")
         # The built-in microphone (mic_step): its blob, binding and record
         # beside the speakers', never in them
@@ -196,6 +220,7 @@ class Paths:
         self.sleep = r("/run/speakerguardd-sleep")
         self.hold = os.path.join(self.sleep, "hold")
         self.proc_asound = r("/proc/asound")
+        self.dev_snd = r("/dev/snd")
 
 
 # ------------------------------------------------------------------ files
@@ -425,25 +450,6 @@ def find_card(hw, want, wait, dt=DT, sysfs="/sys/class/sound", proc="/proc/asoun
         time.sleep(0.025)
 
 
-def speaker_pcm(idx):
-    """The speaker front-end's playback PCM device (id "Secondary")."""
-    for d in sorted(os.listdir(f"/proc/asound/card{idx}")):
-        m = re.fullmatch(r"pcm(\d+)p", d)
-        if not m:
-            continue
-        try:
-            with open(f"/proc/asound/card{idx}/{d}/info") as f:
-                info = dict(l.split(": ", 1) for l in f.read().splitlines() if ": " in l)
-        except OSError:
-            continue
-        if re.sub(r"\s*\(\*\)$", "", info.get("id", "").strip()) == "Secondary":
-            return int(m.group(1))
-    raise Failed(f"card {idx} has no speaker playback PCM (id Secondary)")
-
-
-# ------------------------------------------------------------------ seat user
-
-
 def uid_range(login_defs="/etc/login.defs"):
     lo, hi = 1000, 60000
     try:
@@ -474,23 +480,62 @@ def by_name(name):
         return None
 
 
-def seat0_user(rng):
-    """The regular user of seat0's active session, or None (no session, a
-    greeter, no logind)."""
+def _seat0_active_session():
+    """(user_name, session_class, timestamp_monotonic_us) of seat0's active
+    session, or None (no session, no logind)."""
     try:
         sid = subprocess.run(["loginctl", "show-seat", "seat0", "--property=ActiveSession", "--value"],
                              capture_output=True, text=True, timeout=10).stdout.strip()
         if not sid:
             return None
-        out = subprocess.run(["loginctl", "show-session", sid, "--property=Name", "--property=Class"],
+        out = subprocess.run(["loginctl", "show-session", sid,
+                              "--property=Name", "--property=Class", "--property=TimestampMonotonic"],
                              capture_output=True, text=True, timeout=10).stdout
     except (OSError, subprocess.TimeoutExpired):
         return None
     props = dict(l.split("=", 1) for l in out.splitlines() if "=" in l)
-    pw = by_name(props.get("Name", ""))
-    if props.get("Class") != "user" or pw is None or not regular(pw, rng):
+    try:
+        ts = int(props.get("TimestampMonotonic") or 0)
+    except ValueError:
+        ts = 0
+    return props.get("Name", ""), props.get("Class", ""), ts
+
+
+def seat0_user(rng):
+    """The regular user of seat0's active session, or None (no session, a
+    greeter, no logind)."""
+    info = _seat0_active_session()
+    if info is None:
+        return None
+    name, cls, _ = info
+    pw = by_name(name)
+    if cls != "user" or pw is None or not regular(pw, rng):
         return None
     return pw.pw_name
+
+
+def seat0_greeter():
+    """The user of the display manager's greeter when that is seat0's active
+    session, or None. logind's session class says so, whatever the display
+    manager and its user are called (and GDM's is a dynamic user, outside the
+    regular range and without a login shell)."""
+    info = _seat0_active_session()
+    if info is None or info[1] != "greeter":
+        return None
+    pw = by_name(info[0])
+    return pw.pw_name if pw is not None and pw.pw_uid != 0 else None
+
+
+def seat0_session_start_us(user):
+    """Active seat0 session's TimestampMonotonic (us) if it is `user`'s (a
+    login or the greeter), else None."""
+    info = _seat0_active_session()
+    if info is None:
+        return None
+    name, cls, ts = info
+    if cls not in ("user", "greeter") or name != user or ts <= 0:
+        return None
+    return ts
 
 
 def autologin_user(etc="/etc"):
@@ -704,6 +749,25 @@ def cmd_run(args, p):
     return code
 
 
+def cmd_mic(args, p):
+    """`mic` (speakerguardd-mic.service): the built-in microphone step
+    (mic_step) on its own. The speaker gate skips provisioning, and with it
+    the microphone, until the speakers qualify; the microphone needs no
+    speaker qualification, so this unit has no gate. It runs after
+    provisioning: when `run` already took the step in this boot (its state
+    in /run), nothing is done; --force takes it again. Never touches the
+    speakers."""
+    if not args.force and read_kv(p.mic_state).get("result"):
+        log("microphone: provisioning already took this boot's microphone step")
+        return 0
+    try:
+        mic_step(args, p)
+    except Exception as e:  # noqa: BLE001 - logged; the speakers are never involved
+        log(f"microphone: internal error: {type(e).__name__}: {e}")
+        return 1
+    return 0
+
+
 def run_speakers(args, p):
     live = not p.root
     rec = {"version": VERSION, "result": "fail", "time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "reasons": [],
@@ -752,17 +816,24 @@ def run_speakers(args, p):
         # whatever the caller's umask. (The session's plugin reads the copy
         # the supervisor publishes in /run, never this one.)
         os.chmod(p.params, 0o600)
-        user, how = resolve_seat_user(p, override, etc=args.etc)
-        pw = pwd.getpwnam(user)
-        rec.update(seat_user=user, seat_how=how)
+        # A Mac with nobody to provision for says so before it waits for a card
+        resolve_seat_user(p, override, etc=args.etc)
         idx, card = find_card(hw, want_card, args.card_wait, dt=args.dt)
-        pcm = speaker_pcm(idx)
+        devices = wiring.speaker_devices(idx, p.proc_asound)
+        rec.update(card=card, **devices)
         if live:
             speaker_route(card)
-        write_conf(p, conf_text(rec, key, user, pw.pw_uid, card, pcm, p, src))
-        write_raw_rules(p, card, idx)
-        if how == "seat0":
-            write_atomic(p.seat_last, user + "\n")
+        with host_lock(p):
+            user, how = resolve_seat_user(p, override, etc=args.etc)
+            if how not in ("provision.conf", "seat0") and (greeter := seat0_greeter()):
+                # The login screen hosts the graph now (a resume there, for one)
+                user, how = greeter, "greeter"
+            pw = pwd.getpwnam(user)
+            rec.update(seat_user=user, seat_how=how)
+            write_conf(p, conf_text(rec, key, user, pw.pw_uid, card, devices["speaker_dev"], p, src))
+            if how == "seat0":
+                write_atomic(p.seat_last, user + "\n")
+        write_raw_rules(p, card, devices, idx)
         rec["result"] = "pass"
     except NoSeatUser as e:
         no_seat = True
@@ -847,15 +918,22 @@ def mic_check(blob, args):
 
 
 def find_mic_pcm(desc, wait, proc):
-    """The array's capture PCM on the running card, waiting up to `wait`
-    seconds for the card as find_card does for the speakers'."""
+    """`desc` on the running card, waiting up to `wait` seconds for the
+    card as find_card does for the speakers': the card's name (the standard
+    "Apple<chassis>Mic" or an older kernel's), the array's capture PCM and
+    the low-power microphone's (lpmic_dev; None when the card has none),
+    whose WirePlumber node the microphone graph disables."""
     deadline = time.monotonic() + wait
     while True:
-        dev = wiring.live_mic_pcm(desc, proc)
-        if dev is not None:
-            return dev
+        card = wiring.live_mic_card(desc, proc)
+        if card is not None:
+            live = dict(desc, card=card)
+            dev = wiring.live_mic_pcm(live, proc)
+            if dev is not None:
+                return dict(live, dev=dev, lpmic_dev=wiring.live_lpmic_pcm(live, proc))
         if time.monotonic() >= deadline:
-            raise Absent(f"no microphone capture PCM on card {desc['card']} after {wait:.0f} s")
+            raise Absent(f"no microphone capture PCM on card {' or '.join(desc.get('cards') or [desc['card']])} "
+                         f"after {wait:.0f} s")
         time.sleep(0.025)
 
 
@@ -962,8 +1040,9 @@ def mic_step(args, p):
             raise Failed("tuning provenance must name this board and this Mac's unit, extracted from its own macOS")
         rec.update(bundle_digest=ident["digest"], macos_build=ident["macos_build"], source=ident.get("source", src),
                    compiler=f"{ident.get('reader')}:{sha256_file(cli)[:16]}")
-        desc = dict(desc, dev=find_mic_pcm(desc, args.card_wait, p.proc_asound))
-        rec.update(card=desc["card"], dev=desc["dev"], channels=desc["channels"], rate=desc["rate"])
+        desc = find_mic_pcm(desc, args.card_wait, p.proc_asound)
+        rec.update(card=desc["card"], dev=desc["dev"], channels=desc["channels"], rate=desc["rate"],
+                   lpmic_dev=desc["lpmic_dev"])
         old = read_kv(p.mic_bind)
         why = "forced" if args.force else None
         if why is None:
@@ -1030,8 +1109,9 @@ def mic_step(args, p):
         rec["reasons"] += mic_clear(p)
         rec["mic_sha256"] = "-"
         try:
-            if os.path.isdir(p.mic_graph):
-                write_atomic(p.mic_state, f"result={rec['result']}\n")
+            # Always, so `mic` sees that this boot's step was taken.
+            os.makedirs(p.mic_graph, mode=0o755, exist_ok=True)
+            write_atomic(p.mic_state, f"result={rec['result']}\n")
         except OSError as e:
             rec["reasons"].append(f"writing {p.mic_state}: {e}")
     try:
@@ -1159,7 +1239,7 @@ def spatial_step(args, p):
             uid = conf.get("SGV2_UID") or str(pwd.getpwnam(conf["SGV2_USER"]).pw_uid)
             write_atomic(p.spatial_state, f"result=pass\nuser={conf['SGV2_USER']}\nuid={uid}\nsha256={sha}\npipewire={os.path.basename(pw_file)}\n")
             rec.update(result="pass", sha256=sha, detail="provisioned 7.1.4 spatial sink")
-            log(f"spatial: provisioned {board}: blob {sha[:12]}, sink sgv2.spatial.{key}")
+            log(f"spatial: provisioned {board}: blob {sha[:12]}, sink sgv2.voicing.{key} takes 7.1.4")
     except Exception as e:  # noqa: BLE001
         rec.update(result="refused", detail=str(e))
         spatial_clear(p)
@@ -1174,10 +1254,10 @@ def spatial_step(args, p):
     return rec
 
 
-def card_layout(idx, proc="/proc/asound"):
+def card_layout(idx, devices, proc="/proc/asound"):
     """(name, speakers_only) of the speaker card: its short name (the
     api.alsa.card.name WirePlumber's rules match), and whether it has no PCM
-    but the speaker (1) and sense (2) ones. (None, False) if unreadable."""
+    but the discovered speaker and sense ones. (None, False) if unreadable."""
     name = None
     try:
         with open(os.path.join(proc, "cards")) as f:
@@ -1186,25 +1266,26 @@ def card_layout(idx, proc="/proc/asound"):
                 if m and int(m.group(1)) == idx:
                     name = m.group(2)
                     break
-        devs = {int(m.group(1)) for d in os.listdir(os.path.join(proc, f"card{idx}"))
-                if (m := re.fullmatch(r"pcm(\d+)[pc]", d))}
+        devs = {(int(m[1]), m[2]) for d in os.listdir(os.path.join(proc, f"card{idx}"))
+                if (m := re.fullmatch(r"pcm(\d+)([pc])", d))}
     except OSError:
         return None, False
-    return name, bool(devs) and devs <= {1, 2}
+    speaker_pcms = {(devices[role], direction) for (_, direction), role in wiring.SPEAKER_PCM_IDS.items()}
+    return name, bool(devs) and devs <= speaker_pcms
 
 
-def write_raw_rules(p, card, idx=None):
+def write_raw_rules(p, card, devices, idx=None):
     """This boot's raw-PCM rules (gen.wireplumber_raw_conf): provisioning
     runs before any session, so every user's WirePlumber starts with them,
     while the self-check may still be running. Then the UCM marker
     (gen.UCM_MARKER), for the sessions' UCM: no Speaker device."""
     import gen
 
-    name, only = card_layout(idx, p.proc_asound) if idx is not None else (None, False)
+    name, only = card_layout(idx, devices, p.proc_asound) if idx is not None else (None, False)
     for d in (p.graph, p.raw):
         os.makedirs(d, mode=0o755, exist_ok=True)
         os.chmod(d, 0o755)  # every user's WirePlumber reads it, whatever the caller's umask
-    write_atomic(os.path.join(p.raw, gen.RAW_RULES), gen.wireplumber_raw_conf(card, name, only))
+    write_atomic(os.path.join(p.raw, gen.RAW_RULES), gen.wireplumber_raw_conf(card, devices, name, only))
     write_atomic(os.path.join(p.graph, gen.UCM_MARKER), f"{card}\n")
 
 
@@ -1404,6 +1485,15 @@ def session_stop(p, user, grace=STOP_GRACE_S, kill_wait=KILL_WAIT_S):
     return out
 
 
+def session_helper_unit(graph_unit):
+    """The session helper unit beside `graph_unit`
+    (speakerguardd-graph.service -> speakerguardd-session.service;
+    packaged as speakerguardd-v2-graph.service -> speakerguardd-v2-session.service)."""
+    if graph_unit and graph_unit.endswith("-graph.service"):
+        return graph_unit.removesuffix("-graph.service") + "-session.service"
+    return None
+
+
 def session_start(p, graph_unit, wait=START_WAIT_S):
     """Starts what session_stop recorded: the graph unit first (it links or
     unlinks the speaker graph before PipeWire reads its configuration),
@@ -1421,6 +1511,9 @@ def session_start(p, graph_unit, wait=START_WAIT_S):
         log(f"{user}: systemctl --user start {graph_unit} failed; refusing to start audio session: {(r.stderr or '').strip()[-200:]}")
         return [graph_unit] + order
     unlink(p.session_stopped)
+    helper = session_helper_unit(graph_unit)
+    if helper and "pipewire.service" in order:
+        user_systemctl(user, "reset-failed", helper, timeout=20)
     r = user_systemctl(user, "start", "--no-block", *order, timeout=20)
     if r.returncode != 0:
         log(f"{user}: systemctl --user start failed: {(r.stderr or '').strip()[-200:]}")
@@ -1468,13 +1561,12 @@ def deferral_satisfied(p):
     """With the switch test pending, whether the self-check's record now
     binds exactly what the pending file says it must. speakerguardd-selfcheck
     writes that file from its own currency rule (the record version, every
-    bound field: board, kernel, blob, wiring, audio stack, and the card id
-    the graph opens) when it finds no
-    current pass, and the run after login rewrites it with what that run
+    bound field and the card and PCM endpoints the graph opens) when it
+    finds no current pass, and the run after login rewrites it with what that run
     binds; provisioning compares and never re-derives. A file without a
     version (an older self-check's) is never satisfied, so the test runs."""
     want = read_kv(p.deferred)
-    if not want.get("version"):
+    if not want.get("version") or any(k not in want for k in wiring.SPEAKER_ENDPOINT_FIELDS):
         return False
     b = read_kv(os.path.join(p.state, "selfcheck.bind"))
     try:
@@ -1483,6 +1575,16 @@ def deferral_satisfied(p):
         return False
     return (b.get("result") == "pass" and b.get("kernel") == os.uname().release and b.get("params_sha256") == digest
             and all(b.get(k) == v for k, v in want.items()))
+
+
+def activate_state(p, conf, old, before, digest):
+    """Record the generated graph; when it last changed."""
+    old_us = read_kv(p.graph_state).get("changed_us") or old.get("changed_us")
+    changed_us = old_us if before == digest and old_us else str(time.monotonic_ns() // 1000)
+    mode = read_kv(p.bind).get("voicing_pre", "false")
+    write_atomic(p.graph_state, f"result=pass\nuser={conf['SGV2_USER']}\ndigest={digest}\nchanged_us={changed_us}\nvoicing_pre={mode}\n")
+    log(f"graph for {conf.get('SGV2_MACHINE')} in {p.graph} ({'unchanged' if before == digest else 'new'})")
+    return changed_us
 
 
 def cmd_activate(args, p):
@@ -1519,10 +1621,14 @@ def cmd_activate(args, p):
         log(f"publishing voicing parameters failed: {e}")
         return 1
     digest = graph_digest(p)
-    changed_us = old.get("changed_us") if before == digest and old.get("changed_us") else str(time.monotonic_ns() // 1000)
-    mode = read_kv(p.bind).get("voicing_pre", "false")
-    write_atomic(p.graph_state, f"result=pass\nuser={conf['SGV2_USER']}\ndigest={digest}\nchanged_us={changed_us}\nvoicing_pre={mode}\n")
-    log(f"graph for {conf.get('SGV2_MACHINE')} in {p.graph} ({'unchanged' if before == digest else 'new'})")
+    # The seat may have moved while this ran
+    with host_lock(p):
+        conf = read_kv(p.conf)
+        if not conf.get("SGV2_USER"):
+            clear_graph(p)
+            log(f"{p.conf} no longer names a seat user")
+            return 1
+        changed_us = activate_state(p, conf, old, before, digest)
     if os.path.exists(p.deferred):
         # The switch test passed (the record is current) and its streams are
         # closed: it is no longer pending. Clear the marker before starting
@@ -1608,6 +1714,93 @@ def wait_switch_test(p, limit):
     log(f"the switch test is done ({time.monotonic() - t0:.1f} s)")
 
 
+HANDOVER_WAIT_S = 5.0
+
+
+def late_session(uid):
+    """Where a session says that its PipeWire starts without the graph of a
+    move still under way, so that the move restarts it."""
+    return f"/run/user/{uid}/speakerguardd-late"
+
+
+def handover_done(p, uid):
+    """Whether the configuration names this user and no move is under way.
+    The configuration is read first: a move writes its marker before it and
+    removes it last."""
+    return read_kv(p.conf).get("SGV2_UID") == str(uid) and not os.path.exists(p.handover)
+
+
+def wait_handover(p, limit=HANDOVER_WAIT_S):
+    """In the session that just became active on seat0 (a login, or the
+    greeter after a logout), hold PipeWire until the speakers have been moved
+    to it (handover, a fraction of a second): it then starts with the graph,
+    after the old host has closed the speaker PCMs. Any other session never
+    waits. When the move does not come, PipeWire starts without the graph.
+    This session leaves a note then, and looks once more: the move removes
+    its marker and then looks for the note, so one of the two sees the other."""
+    uid = os.getuid()
+
+    def moved():
+        return handover_done(p, uid)
+
+    try:
+        unlink(late_session(uid))
+    except OSError:
+        pass
+    if limit <= 0 or moved() or read_kv(p.graph_state).get("result") != "pass":
+        return
+    pinned = read_kv(p.override).get("SGV2_SEAT_USER")
+    info = _seat0_active_session()
+    me = by_name(info[0]) if info and info[1] in ("user", "greeter") else None
+    if me is None or me.pw_uid != os.getuid() or (pinned and pinned != me.pw_name):
+        return
+    t0 = time.monotonic()
+    while not moved():
+        if time.monotonic() - t0 >= limit:
+            try:
+                write_atomic(late_session(uid), "")
+            except OSError as e:
+                log(f"cannot leave a note for a late move: {e}")
+            if moved():
+                break
+            log(f"the speakers were not moved to this session within {limit:.0f} s: starting without the speaker graph")
+            return
+        time.sleep(0.05)
+    log(f"the speakers moved to this session ({time.monotonic() - t0:.1f} s)")
+
+
+# A speaker default WirePlumber remembers on the separate spatial sink that
+# speakerguardd made before speakerguardd#355 (sgv2.spatial.<m>): that node
+# is gone, the one speaker sink is sgv2.voicing.<m> with or without spatial
+# audio.
+_SPATIAL_DEFAULT = re.compile(r"(?m)^(default\.configured\.audio\.sink[^=\n]*)=sgv2\.spatial\.([A-Za-z0-9_-]+)[ \t]*$")
+
+
+def migrate_speaker_default():
+    """Point a remembered default on the old spatial sink at the one speaker
+    sink, in WirePlumber's own state file, before WirePlumber starts
+    (graph-user runs ahead of it): otherwise WirePlumber finds no node of
+    that name and falls back to whichever sink has the highest priority,
+    which need not be the speakers. Only that key's value changes; a file
+    that is absent, a link or unreadable is left alone. Never raises."""
+    base = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
+    path = os.path.join(base, "wireplumber", "default-nodes")
+    try:
+        if os.path.islink(path) or not os.path.isfile(path):
+            return False
+        with open(path) as f:
+            text = f.read()
+        new = _SPATIAL_DEFAULT.sub(r"\1=sgv2.voicing.\2", text)
+        if new == text:
+            return False
+        write_atomic(path, new, mode=stat.S_IMODE(os.stat(path).st_mode))
+    except (OSError, UnicodeError) as e:
+        log(f"remembered speaker default not migrated ({path}: {e})")
+        return False
+    log(f"{path}: the remembered speaker default is the one speaker sink now (was the separate spatial sink)")
+    return True
+
+
 def cmd_graph_user(args, p):
     """In the user's session, before PipeWire: link the graph for the seat
     user, and remove the links for every other user. Exits zero when the
@@ -1617,9 +1810,25 @@ def cmd_graph_user(args, p):
     import gen
 
     wait_switch_test(p, args.switch_test_wait)
+    # Not in PipeWire's own pre-start check (--switch-test-wait 0): it comes
+    # after the graph unit, which has waited, and inside PipeWire's start
+    # timeout. The drop-in that runs it outlives a package downgrade, so it
+    # has no option of its own for this.
+    if args.switch_test_wait > 0:
+        wait_handover(p)
+    migrate_speaker_default()
     conf = read_kv(p.conf)
     st = read_kv(p.graph_state)
     seat = conf.get("SGV2_UID") == str(os.getuid()) and st.get("result") == "pass"
+    moving = seat and not handover_done(p, os.getuid())
+    if moving:
+        # The supervisor does not run for this user yet
+        try:
+            write_atomic(late_session(os.getuid()), "")
+        except OSError as e:
+            log(f"cannot leave a note for a late move: {e}")
+        moving = not handover_done(p, os.getuid())
+    seat = seat and not moving
     raw = {}
     # Every user, the seat user before the self-check passes included: no
     # WirePlumber node on the raw speaker or sense PCMs this boot
@@ -1718,7 +1927,8 @@ def cmd_graph_user(args, p):
     if mic and not link_pair(mic, dirs):
         mic = {}
     if not seat:
-        log(f"{not_seat_reason(conf, st)}: no speaker graph here")
+        why = "the speakers are still being moved to this session" if moving else not_seat_reason(conf, st)
+        log(f"{why}: no speaker graph here")
     if not mic and os.path.exists(p.mic_state):
         log("no speakerguardd microphone graph for this session: the distribution's microphone graph is in use")
     if not raw_ok and speaker_link_left:
@@ -1830,34 +2040,401 @@ def upgrade_seat_pending(path=None):
     return stat.S_ISREG(st.st_mode) and st.st_uid in (0, os.geteuid())
 
 
+SEAT_ACL_WAIT_S = 2.0
+
+
+def graph_alsa_nodes(conf_path):
+    """Return [(node_name, card_id)] for every api.alsa.pcm.{sink,source}
+    adapter declared in a generated PipeWire fragment."""
+    try:
+        with open(conf_path) as f:
+            text = f.read()
+    except OSError:
+        return []
+    out = []
+    for m in re.finditer(r"factory\.name\s*=\s*api\.alsa\.pcm\.(?:sink|source)\b([^{}]*)\}", text):
+        body = m.group(1)
+        nm = re.search(r'node\.name\s*=\s*"([^"]+)"', body)
+        cm = re.search(r'api\.alsa\.path\s*=\s*"hw:CARD=([^,"]+),DEV=\d+"', body)
+        if nm:
+            out.append((nm.group(1), cm.group(1) if cm else None))
+    return out
+
+
+def expected_seat_alsa_nodes(p, user):
+    """Return [(node_name, card_id, conf_path)] for every api.alsa.pcm.*
+    adapter provisioned for `user` in this boot (speaker and/or microphone
+    graph)."""
+    out = []
+    st = read_kv(p.graph_state)
+    if st.get("result") == "pass" and st.get("user") == user:
+        for path in sorted(glob.glob(os.path.join(p.graph, "pipewire", "*.conf"))):
+            for node, card in graph_alsa_nodes(path):
+                out.append((node, card, path))
+    mst = read_kv(p.mic_state)
+    if mst.get("result") == "pass" and mst.get("user") == user:
+        name = mst.get("pipewire", "")
+        if name and os.path.basename(name) == name:
+            path = os.path.join(p.mic_graph, "pipewire", name)
+            for node, card in graph_alsa_nodes(path):
+                out.append((node, card, path))
+    return out
+
+
+def user_pipewire_conf_dir(user):
+    """`user`'s pipewire.conf.d directory (matching user_conf_dirs() in their
+    session: $XDG_CONFIG_HOME from systemd --user if absolute, else ~/.config)."""
+    pw = by_name(user)
+    if pw is None or not pw.pw_dir:
+        return None
+    base = os.path.join(pw.pw_dir, ".config")
+    r = user_systemctl(user, "show-environment", timeout=10)
+    if r.returncode == 0:
+        for line in r.stdout.splitlines():
+            if line.startswith("XDG_CONFIG_HOME="):
+                val = line.split("=", 1)[1].strip()
+                if len(val) >= 2 and val[0] == val[-1] and val[0] in "\"'":
+                    val = val[1:-1]
+                if val and os.path.isabs(val):
+                    base = val
+                break
+    return os.path.join(base, "pipewire", "pipewire.conf.d")
+
+
+def is_conf_linked(conf_dir, target):
+    """True when `conf_dir/<basename(target)>` is a symlink to `target`."""
+    if not conf_dir:
+        return False
+    link = os.path.join(conf_dir, os.path.basename(target))
+    try:
+        if not os.path.islink(link):
+            return False
+        cur = os.readlink(link)
+    except OSError:
+        return False
+    return cur == target or os.path.realpath(link) == os.path.realpath(target)
+
+
+def user_pw_nodes(user, timeout=10):
+    """Set of `node.name` values currently in `user`'s running PipeWire, or
+    None if PipeWire could not be queried. Callers must verify pipewire.service
+    is already active first so connecting never socket-activates it."""
+    pw = by_name(user)
+    if pw is None:
+        return None
+    rt = f"/run/user/{pw.pw_uid}"
+    if not os.path.exists(os.path.join(rt, "pipewire-0")):
+        return None
+    env = {"PATH": os.environ.get("PATH") or "/usr/bin:/bin", "HOME": pw.pw_dir,
+           "USER": user, "LOGNAME": user, "XDG_RUNTIME_DIR": rt}
+    cmd = ["setpriv", f"--reuid={pw.pw_uid}", f"--regid={pw.pw_gid}", "--init-groups", "--",
+           "pw-dump", "--no-colors", "Node"]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if r.returncode != 0:
+        return None
+    try:
+        objs = json.loads(r.stdout)
+    except ValueError:
+        return None
+    if not isinstance(objs, list):
+        return None
+    names = set()
+    for obj in objs:
+        if not isinstance(obj, dict) or obj.get("type") not in (None, "PipeWire:Interface:Node"):
+            continue
+        name = ((obj.get("info") or {}).get("props") or {}).get("node.name")
+        if isinstance(name, str):
+            names.add(name)
+    return names
+
+
+def card_control_path(p, card):
+    """Return `/dev/snd/controlC<idx>` for ALSA card id `card`, or None."""
+    if not card:
+        return None
+    link = os.path.join(p.proc_asound, card)
+    try:
+        target = os.readlink(link)
+    except OSError:
+        return None
+    m = re.fullmatch(r"card(\d+)", os.path.basename(target))
+    if not m:
+        return None
+    dev = os.path.join(p.dev_snd, f"controlC{m.group(1)}")
+    return dev if os.path.exists(dev) else None
+
+
+def user_can_access_devices(user, devs):
+    """True when `user` has read and write access to every path in `devs`
+    (checking uid, supplementary groups, and uaccess POSIX ACLs)."""
+    if not devs:
+        return False
+    pw = by_name(user)
+    if pw is None:
+        return False
+    cmd = ["setpriv", f"--reuid={pw.pw_uid}", f"--regid={pw.pw_gid}", "--init-groups", "--",
+           "/bin/sh", "-c", 'for f do test -r "$f" -a -w "$f" || exit 1; done', "_", *devs]
+    try:
+        return subprocess.run(cmd, capture_output=True, timeout=5, stdin=subprocess.DEVNULL).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def refresh_seat_session(p, user, graph_unit=None, acl_wait=SEAT_ACL_WAIT_S):
+    """When the already-provisioned seat user becomes active on seat0, check
+    whether their PipeWire started before this seat session (lingered boot or
+    pre-login SSH, before uaccess granted /dev/snd ACLs) and skipped any of the
+    graph's nofail ALSA adapters. If so, wait briefly for /dev/snd ACLs and
+    restart the audio session so PipeWire opens the speaker, sense and
+    microphone PCMs."""
+    expected = expected_seat_alsa_nodes(p, user)
+    if not expected:
+        return False
+    r = user_systemctl(user, "show", "pipewire.service",
+                       "--property=ActiveState", "--property=ActiveEnterTimestampMonotonic", timeout=20)
+    if r.returncode != 0:
+        return False
+    props = dict(l.split("=", 1) for l in r.stdout.splitlines() if "=" in l)
+    if props.get("ActiveState") != "active":
+        return False
+    try:
+        pw_us = int(props.get("ActiveEnterTimestampMonotonic") or 0)
+    except ValueError:
+        return False
+    seat_us = seat0_session_start_us(user)
+    if not pw_us or not seat_us or pw_us >= seat_us:
+        return False
+    conf_dir = user_pipewire_conf_dir(user)
+    linked = [(node, card) for node, card, path in expected if is_conf_linked(conf_dir, path)]
+    if not linked:
+        return False
+    live_nodes = user_pw_nodes(user)
+    if live_nodes is None:
+        return False
+    missing = [(node, card) for node, card in linked if node not in live_nodes]
+    if not missing:
+        return False
+    controls = sorted({c for _, card in missing if (c := card_control_path(p, card))})
+    if not controls:
+        return False
+    deadline = time.monotonic() + acl_wait
+    while not user_can_access_devices(user, controls):
+        if time.monotonic() >= deadline:
+            if len(controls) == 1 or not any(user_can_access_devices(user, [c]) for c in controls):
+                log(f"{user}'s PipeWire is missing ALSA node(s) {', '.join(n for n, _ in missing)}, "
+                    f"but {', '.join(controls)} is not accessible to {user}: not restarting")
+                return False
+            break
+        time.sleep(0.05)
+    unit = resolve_installed_graph_unit(p, graph_unit) or graph_unit or "speakerguardd-graph.service"
+    log(f"{user}'s PipeWire started before seat0 login and is missing ALSA node(s) "
+        f"{', '.join(n for n, _ in missing)}: restarting audio session")
+    session_restart(p, user, unit)
+    return True
+
+
+def unit_state(unit):
+    """(ActiveState, whether a job is queued for it, its main process or 0)."""
+    r = subprocess.run(["systemctl", "show", "--property=ActiveState", "--property=Job", "--property=MainPID", unit],
+                       capture_output=True, text=True)
+    props = dict(l.split("=", 1) for l in (r.stdout or "").splitlines() if "=" in l)
+    return props.get("ActiveState", ""), props.get("Job", "") not in ("", "0"), int(props.get("MainPID") or 0)
+
+
+@contextlib.contextmanager
+def host_lock(p):
+    """Held while the user the speakers belong to is chosen and written: by
+    provisioning, whose answer may be minutes old by then, and by a move
+    (handover). Whoever comes second looks again at seat0, or at the
+    configuration."""
+    os.makedirs(p.graph, mode=0o755, exist_ok=True)
+    fd = os.open(p.host_lock, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def rehost_conf(text, user, uid):
+    """The generated speakerguardd.conf with another seat user: the name and
+    the uid, and nothing else. Raises Failed unless the text carries each of
+    them exactly once."""
+    if not SAFE.match(user):
+        raise Failed(f"{user!r} cannot be carried in the units' configuration")
+    for pat, new in ((r"(?m)^SGV2_USER=.*$", f"SGV2_USER={user}"),
+                     (r"(?m)^SGV2_UID=.*$", f"SGV2_UID={uid}"),
+                     (r'(?m)^(SGV2_ARGS=".*--uid )\d+( .*")$', rf"\g<1>{uid}\g<2>")):
+        text, n = re.subn(pat, new, text)
+        if n != 1:
+            raise Failed(f"no single {pat} in the configuration")
+    return re.sub(r"(?m); seat user .*$", f"; seat user {user} (seat0).", text)
+
+
+def rehost_state(path, user, uid, **more):
+    """A graph state file (key=value) with another user, if it names one."""
+    st = read_kv(path)
+    if "user" not in st:
+        return
+    st["user"] = user
+    if "uid" in st:
+        st["uid"] = str(uid)
+    st.update(more)
+    write_atomic(path, "".join(f"{k}={v}\n" for k, v in st.items()))
+
+
+def release_host(p, user):
+    """The old host's audio session stops, so that it closes the speaker
+    PCMs, and the configuration may name another. False when it would not
+    stop."""
+    out = session_stop(p, user)
+    return out is None or not out["stuck"]
+
+
+def restart_released(p, user, graph_unit):
+    """The old host's session, when it lives on (another login in the
+    background), starts again, without the graph. A greeter or a login that
+    is ending does not."""
+    if not read_session_record(p)[0]:
+        return
+    r = subprocess.run(["loginctl", "show-user", user, "--property=State", "--value"], capture_output=True, text=True)
+    if r.returncode != 0 or (r.stdout or "").strip() not in ("active", "online", "lingering"):
+        unlink(p.session_stopped)
+        return
+    session_start(p, graph_unit, wait=3.0)
+
+
+def handover(args, p, name, mic=True):
+    with host_lock(p):
+        return locked_handover(args, p, name, mic)
+
+
+def locked_handover(args, p, name, mic):
+    """Move the speakers to `name`, seat0's new host, with nothing
+    provisioned again (a compile, the self-check, the wait for a microphone):
+    none of it depends on the user. The microphone's graph moves with `mic`,
+    so it stays the last login's while the greeter is up. Returns False, changing nothing, when
+    this boot's provisioning has not passed, and None when the old host would
+    not let the speakers go."""
+    pw = by_name(name)
+    conf = read_kv(p.conf)
+    st = read_kv(p.graph_state)
+    if pw is None or not is_generated(p.conf) or not conf.get("SGV2_USER") or st.get("result") not in ("pass", "pending"):
+        return False
+    try:
+        with open(p.conf) as f:
+            text = rehost_conf(f.read(), name, pw.pw_uid)
+    except (OSError, Failed) as e:
+        log(f"cannot move the speakers to {name}: {e}")
+        return False
+    old = conf["SGV2_USER"]
+    graph_unit = resolve_installed_graph_unit(p, getattr(args, "graph_unit", None)) or "speakerguardd-graph.service"
+    log(f"{name} is on seat0 now: moving the speakers from {old}")
+    write_atomic(p.handover, f"{name}\n")
+    try:
+        if not release_host(p, old):
+            # Its PipeWire still holds the speaker PCMs: they stay its own
+            session_start(p, graph_unit, wait=3.0)
+            log(f"{old}'s audio session did not stop: the speakers stay with it")
+            return None
+        now_us = time.monotonic_ns() // 1000
+        write_atomic(p.conf, text)
+        rehost_state(p.graph_state, name, pw.pw_uid, changed_us=str(now_us))
+        if mic:
+            rehost_state(p.mic_state, name, pw.pw_uid)
+        rehost_state(p.spatial_state, name, pw.pw_uid)
+        restart_released(p, old, graph_unit)
+        state, queued, pid = unit_state(args.unit)
+        if state == "activating" and not pid:
+            pass  # still in its pre-start checks: it reads the new configuration
+        elif state in ("active", "activating", "reloading"):
+            # Up, so everything it requires passed in this boot: only the
+            # supervisor starts again, not the provisioning behind it. A
+            # deliberate start: quick logins are not a crash loop (cmd_wake).
+            subprocess.run(["systemctl", "reset-failed", args.unit], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            r = subprocess.run(["systemctl", "restart", "--job-mode=ignore-dependencies", args.unit])
+            if r.returncode != 0:
+                log(f"{args.unit} did not restart: the speakers stay at the kernel's floor")
+        elif not queued and starts_at_boot(args.unit):
+            subprocess.run(["systemctl", "restart", "--no-block", args.unit])
+    finally:
+        unlink(p.handover)
+    # Whatever started before now may have found the move under way
+    done_us = time.monotonic_ns() // 1000
+    ensure_pipewire_graph_requirement(p, graph_unit, name)
+    if st.get("result") == "pass":
+        if os.path.lexists(late_session(pw.pw_uid)):
+            log(f"{name}'s PipeWire started during the move: restarting it on the new graph")
+            session_restart(p, name, graph_unit)
+        else:
+            refresh_session(p, name, done_us, graph_unit)
+    return True
+
+
+# A seat0 change while this runs may not trigger it again (the path unit does
+# not watch meanwhile): look again after a move, this often at most.
+SEAT_ROUNDS = 3
+
+
 def cmd_seat(args, p):
-    """seat0 changed. A regular user other than the provisioned one is
-    active there: retry a boot upgrade waiting for its first seat user, or
-    restart the supervisor, which provisions for them."""
+    """seat0 changed. The greeter, or a regular user other than the
+    provisioned one, is active there: move the speakers to them (handover).
+    A regular user where that cannot be done yet: retry a boot upgrade
+    waiting for its first seat user, or restart the supervisor, which
+    provisions for them. When the active user already has the speakers,
+    refresh their PipeWire session if it started before seat0 login and
+    missed its ALSA adapters."""
     override = read_kv(p.override)
-    if override.get("SGV2_SEAT_USER"):
+    pinned = override.get("SGV2_SEAT_USER")
+    if pinned:
+        unlink(p.handover)
+        provisioned = read_kv(p.conf).get("SGV2_USER")
+        if provisioned == pinned and seat0_user(uid_range(os.path.join(args.etc, "login.defs"))) == pinned:
+            refresh_seat_session(p, pinned, getattr(args, "graph_unit", None))
         return 0
-    user = seat0_user(uid_range(os.path.join(args.etc, "login.defs")))
-    if not user:
-        return 0
-    write_atomic(p.seat_last, user + "\n")
-    if upgrade_seat_pending(getattr(args, "seat_pending", None)):
-        unit = getattr(args, "upgrade_unit", UPGRADE_UNIT)
-        if not starts_at_boot(unit):
-            log(f"{user} is on seat0; nothing starts {unit} (not enabled, not wanted, or masked), so not retrying it")
-            return 0
-        log(f"{user} is on seat0 now and {unit} waited for a seat user: restarting {unit}")
-        subprocess.run(["systemctl", "restart", "--no-block", unit])
-        return 0
-    provisioned = read_kv(p.conf).get("SGV2_USER")
-    if provisioned == user:
-        return 0
-    if not starts_at_boot(args.unit):
-        log(f"{user} is on seat0; nothing starts {args.unit} (not enabled, not wanted, or masked), so nothing to provision")
-        return 0
-    log(f"{user} is on seat0 now (provisioned: {provisioned or 'nobody'}): restarting {args.unit}")
-    subprocess.run(["systemctl", "restart", "--no-block", args.unit])
+    for _ in range(SEAT_ROUNDS):
+        if not seat_round(args, p):
+            break
     return 0
+
+
+def seat_round(args, p):
+    """One look at seat0; True when the speakers moved."""
+    user = seat0_user(uid_range(os.path.join(args.etc, "login.defs")))
+    host = user or seat0_greeter()
+    if not host:
+        return False
+    if user:
+        write_atomic(p.seat_last, user + "\n")
+        if upgrade_seat_pending(getattr(args, "seat_pending", None)):
+            unit = getattr(args, "upgrade_unit", UPGRADE_UNIT)
+            if not starts_at_boot(unit):
+                log(f"{user} is on seat0; nothing starts {unit} (not enabled, not wanted, or masked), so not retrying it")
+                return False
+            log(f"{user} is on seat0 now and {unit} waited for a seat user: restarting {unit}")
+            subprocess.run(["systemctl", "restart", "--no-block", unit])
+            return False
+    conf = read_kv(p.conf)
+    provisioned = conf.get("SGV2_USER")
+    pw = by_name(host)
+    # A greeter's dynamic uid may differ from the one of an earlier greeter
+    # (and a marker left here is a move that was killed: it is made again)
+    if provisioned == host and not os.path.exists(p.handover) and (pw is None or conf.get("SGV2_UID") == str(pw.pw_uid) or user):
+        refresh_seat_session(p, host, getattr(args, "graph_unit", None))
+        return False
+    if not starts_at_boot(args.unit):
+        log(f"{host} is on seat0; nothing starts {args.unit} (not enabled, not wanted, or masked), so nothing to provision")
+        return False
+    moved = handover(args, p, host, mic=bool(user))
+    if moved is not False:
+        return bool(moved)
+    if user:
+        log(f"{user} is on seat0 now (provisioned: {provisioned or 'nobody'}): restarting {args.unit}")
+        subprocess.run(["systemctl", "restart", "--no-block", args.unit])
+    return False
 
 
 # The most of the helper's report read, as the supervisor's read_report.
@@ -2019,7 +2596,7 @@ def cmd_status(args, p):
 
 def main():
     ap = argparse.ArgumentParser(prog="speakerguardd-provision")
-    ap.add_argument("cmd", choices=["run", "activate", "deactivate", "seat", "graph-user", "is-seat", "sleep", "wake", "status",
+    ap.add_argument("cmd", choices=["run", "mic", "activate", "deactivate", "seat", "graph-user", "is-seat", "sleep", "wake", "status",
                                     "session-stop", "session-start"])
     ap.add_argument("--bundle", help="the tuning source (default: the installer's bundle)")
     ap.add_argument("--force", action="store_true", help="compile even if the blob is bound")
@@ -2027,7 +2604,7 @@ def main():
     ap.add_argument("--upgrade-unit", default=UPGRADE_UNIT, help="seat: the boot upgrade unit to retry when waiting for a seat user")
     ap.add_argument("--seat-pending", default=SEAT_PENDING, help="seat: marker written by aurora-speaker-upgrade while waiting for seat0")
     ap.add_argument("--sleep-wait", type=float, default=2.0, help="how long sleep waits for the amps to unlink, and then for the PCMs to close")
-    ap.add_argument("--graph-unit", default="speakerguardd-graph.service", help="the user's graph unit (activate)")
+    ap.add_argument("--graph-unit", default="speakerguardd-graph.service", help="the user's graph unit (activate, deactivate, seat)")
     ap.add_argument("--switch-test-wait", type=float, default=150.0,
                     help="graph-user: how long to hold the session's PipeWire for a pending switch test")
     ap.add_argument("--user", help="session-stop: this user's session (default: the seat user)")
@@ -2042,7 +2619,7 @@ def main():
     ap.add_argument("--card-wait", type=float, default=20.0)
     args = ap.parse_args()
     p = Paths(args.root)
-    return {"run": cmd_run, "activate": cmd_activate, "deactivate": cmd_deactivate, "seat": cmd_seat, "graph-user": cmd_graph_user,
+    return {"run": cmd_run, "mic": cmd_mic, "activate": cmd_activate, "deactivate": cmd_deactivate, "seat": cmd_seat, "graph-user": cmd_graph_user,
             "is-seat": cmd_is_seat, "sleep": cmd_sleep, "wake": cmd_wake, "status": cmd_status,
             "session-stop": cmd_session_stop, "session-start": cmd_session_start}[args.cmd](args, p)
 

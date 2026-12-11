@@ -162,7 +162,9 @@ class OfflineAtBoot(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             ident = types.SimpleNamespace(unit="u" * 64, board="j473", acoustic=12, matches_dt=lambda: True)
             a = types.SimpleNamespace(store=d, adt=None, at_boot=True, chosen=None, installer_dirs=[],
-                                      scratch=os.path.join(d, "scratch"), ipsw=None, no_switch=False)
+                                      scratch=os.path.join(d, "scratch"), ipsw=None, no_switch=False,
+                                      seat_pending=os.path.join(d, "run", "seat-pending"),
+                                      notice=os.path.join(d, "run", "motd.d", "notice"))
             with mock.patch.object(up.collect, "Identity", return_value=ident), \
                     mock.patch.object(up, "interface_mode", return_value=("v2-only", "card")), \
                     mock.patch.object(up, "card_identity", return_value="card"), \

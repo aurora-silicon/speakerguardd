@@ -43,7 +43,7 @@ were made on, so one Mac's proof never admits another. It selects no value.
 | Units that may run without sense | wiring | `tuning:` unit kind (spp3 needs sense) | capability |
 | Volume step and dB level | supervisor operating point | `alsa:` control TLV | capability |
 | Applied sense geometry (format, channels, period) | self-check | `alsa:` applied hw params | capability |
-| Speaker ID (`spid`, the straps' vendor ID) | vendor chain selection in the tuning reader | bundle manifest `speaker_id` and `dt:` `/chosen/asahi,speaker-id` (the loader, from the ADT straps): either alone is used, and the two must agree | capability where the loader exports it (below) |
+| Speaker ID (`spid`, the straps' vendor ID) | vendor chain selection in the tuning reader | bundle manifest `speaker_id` and `dt:` `/chosen/aurora,speaker-id` (legacy `asahi,speaker-id` fallback; the loader, from the ADT straps): either alone is used, and the two must agree | capability where the loader exports it (below) |
 | Playback ceiling under the lease | supervisor grant check | `alsa:` each playback volume control's current maximum from control info, converted to dB using its TLV | capability |
 | Bundle speaker identity (`aid`) | voicing trim keys (below) | `tuning:` the bundle's `aid` (`AID<n>`), carried by the record and checked against the provisioned bundle at generation; no loader exports it | tuning |
 | Interim voicing trims and low-pass | voicing graph | `gate.json` tables keyed by the bundle's speaker identity (`aid`) | tuning (below) |
@@ -104,8 +104,8 @@ fallback is refusal.
 2. **Speaker identity.** Linux has no passive reader of the speaker-ID
    straps. Provider: the loader reads the straps the ADT names
    (`find-speaker-id`, `function-speaker-id0/1`, `valid-speaker-ids`) and
-   exports the ID as `/chosen/asahi,speaker-id`; aura does this
-   (`kboot_audio.c`). Reader: `aurora-speaker-tuning`
+   exports the ID as `/chosen/aurora,speaker-id` (with legacy `asahi,speaker-id`
+   alias); aura does this (`kboot_audio.c`). Reader: `aurora-speaker-tuning`
    (`tuning.rs`, `resolve_speaker_id`) takes an explicit override first,
    then the manifest's `speaker_id` and the device tree's export: either
    alone is used, and when both are present they must agree or the bundle

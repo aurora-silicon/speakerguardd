@@ -429,7 +429,8 @@ class BootRefusalRecord(unittest.TestCase):
         up.refusal_key = lambda identity, *_: test.key
         up.Store.ensure = lambda self: os.makedirs(self.root, mode=0o700, exist_ok=True)
         self.a = lambda boot: types.SimpleNamespace(
-            store=self.dir, adt=None, at_boot=boot, seat_pending=os.path.join(self.dir, "seat-pending"))
+            store=self.dir, adt=None, at_boot=boot, seat_pending=os.path.join(self.dir, "seat-pending"),
+            notice=os.path.join(self.dir, "notice"))
 
     def tearDown(self):
         import shutil
@@ -531,7 +532,8 @@ class FirstBootNoSeatRetry(unittest.TestCase):
     marker and keeps the floor."""
 
     def run_upgrade(self, at_boot, prov_rc, prov_stderr="", selfcheck_err=None, existing_marker=False,
-                    prov_sequence=None, seat_after_mark=None):
+                    prov_sequence=None, seat_after_mark=None, acquire_exc=None, rows=True, mode="dual",
+                    existing_notice=False):
         import contextlib
         import stat
         import subprocess
@@ -544,13 +546,16 @@ class FirstBootNoSeatRetry(unittest.TestCase):
             store = os.path.join(d, "store")
             pconf = os.path.join(d, "etc", "provision.conf")
             marker = os.path.join(d, "run", "seat-pending")
+            notice = os.path.join(d, "run", "motd.d", "50-aurora-speakers.motd")
             if existing_marker:
                 up.mark_seat_pending(marker)
+            if existing_notice:
+                up.write_notice("old", notice)
             bundle = {"manifest.json": json.dumps({"unit_id": "u1", "aid": "AID34", "macos_build": "27.2"}).encode()}
             ident = types.SimpleNamespace(unit="u1", acoustic=34, matches_dt=lambda: True)
             a = types.SimpleNamespace(
                 store=store, adt=None, at_boot=at_boot, force=False, no_switch=False,
-                seat_pending=marker, scratch=os.path.join(d, "scratch"),
+                seat_pending=marker, notice=notice, scratch=os.path.join(d, "scratch"),
                 chosen=collect.CHOSEN_SPID, installer_dirs=[], ipsw=None,
             )
 
@@ -583,6 +588,14 @@ class FirstBootNoSeatRetry(unittest.TestCase):
                 events.append("mark_seat_pending")
                 return real_mark(path)
 
+            acquire_waits = []
+
+            def fake_acquire(i, a, w):
+                acquire_waits.append(w)
+                if acquire_exc is not None:
+                    raise acquire_exc
+                return bundle, {"aid": "AID34", "macos_build": "27.2", "source": "ipsw"}
+
             def fake_seat0_user():
                 events.append(f"seat0_user:marker={os.path.exists(marker)}")
                 return seat_after_mark
@@ -590,10 +603,11 @@ class FirstBootNoSeatRetry(unittest.TestCase):
             patches = [
                 (collect, "Identity", lambda adt=None: ident),
                 (up, "refusal_key", lambda *_a, **_kw: "k1"),
-                (up, "wait_interface_mode", lambda wait: ("dual", "0")),
-                (up, "playback_proof", lambda aid: [{"evidence": "x", "covers": ["a"]}]),
+                (up, "wait_interface_mode", lambda wait: (mode, "0")),
+                (up, "interface_mode", lambda: (mode, "0")),
+                (up, "playback_proof", lambda aid: [{"evidence": "x", "covers": ["a"]}] if rows else []),
                 (up, "card_identity", lambda c: "AppleJ614"),
-                (up, "acquire_waiting", lambda i, a, w: (bundle, {"aid": "AID34", "macos_build": "27.2", "source": "ipsw"})),
+                (up, "acquire_waiting", fake_acquire),
                 (up, "same_speaker_card", lambda m, c, i: None),
                 (up, "PROVISION_CONF", pconf),
                 (up, "tool", lambda name: "/usr/libexec/speakerguardd/" + name),
@@ -631,6 +645,11 @@ class FirstBootNoSeatRetry(unittest.TestCase):
                     "marker_mode": stat.S_IMODE(os.stat(marker).st_mode) if os.path.exists(marker) else None,
                     "marker_dir_mode": stat.S_IMODE(os.stat(os.path.dirname(marker)).st_mode) if os.path.exists(marker) else None,
                     "switched": up.Store(store).state().get("switched"),
+                    "notice": open(notice).read() if os.path.exists(notice) else None,
+                    "acquire_waits": acquire_waits,
+                    "notice_dir_mode": stat.S_IMODE(os.stat(os.path.dirname(notice)).st_mode)
+                    if os.path.exists(notice) else None,
+                    "notice_mode": stat.S_IMODE(os.stat(notice).st_mode) if os.path.exists(notice) else None,
                 }
 
     def test_no_seat_user_at_boot_leaves_floor_skips_refusal_and_marks_pending(self):
@@ -648,6 +667,76 @@ class FirstBootNoSeatRetry(unittest.TestCase):
             self.assertTrue(res["marker_exists"])
             self.assertEqual(res["marker_mode"], 0o600)
             self.assertEqual(res["marker_dir_mode"], 0o700)
+
+    def test_no_network_at_boot_marks_pending_and_says_why(self):
+        """A fresh install's first boot without network (Wi-Fi is joined in
+        the first-run wizard): the first seat0 login retries, nothing is
+        recorded as refused, and a terminal login says why."""
+        from aurora_speaker_upgrade import upgrade as up
+        old_umask = os.umask(0o077)  # main()'s
+        try:
+            res = self.run_upgrade(at_boot=True, prov_rc=0, acquire_exc=up.Unreachable("no route to host"))
+        finally:
+            os.umask(old_umask)
+        self.assertIsInstance(res["exc"], up.Unreachable)
+        self.assertIsInstance(res["exc"], up.Retry)
+        self.assertEqual(res["prov_calls"], 0)
+        self.assertEqual(res["acquire_waits"], [up.NET_WAIT_S])
+        self.assertTrue(res["marker_exists"])
+        self.assertEqual(res["marker_mode"], 0o600)
+        self.assertFalse(res["refused_exists"])
+        self.assertFalse(res["interface_exists"])
+        self.assertIn("muted", res["notice"])
+        self.assertIn("network", res["notice"])
+        self.assertIn("sudo aurora-speaker-upgrade", res["notice"])
+        self.assertEqual(res["notice_mode"], 0o644)
+        self.assertEqual(res["notice_dir_mode"], 0o755)
+
+    def test_no_network_by_hand_marks_nothing(self):
+        from aurora_speaker_upgrade import upgrade as up
+        res = self.run_upgrade(at_boot=False, prov_rc=0, acquire_exc=up.Unreachable("no route to host"))
+        self.assertIsInstance(res["exc"], up.Unreachable)
+        self.assertEqual(res["acquire_waits"], [0])
+        self.assertFalse(res["marker_exists"])
+        self.assertIsNone(res["notice"])
+
+    def test_no_network_on_v2_only_kernel_marks_pending_without_notice(self):
+        """On a v2-only kernel v2's own gate may run the speakers from the
+        installer's bundle: no notice that could be wrong."""
+        from aurora_speaker_upgrade import upgrade as up
+        res = self.run_upgrade(at_boot=True, prov_rc=0, acquire_exc=up.Unreachable("dns"), mode="v2-only")
+        self.assertTrue(res["marker_exists"])
+        self.assertIsNone(res["notice"])
+
+    def test_no_playback_rows_at_boot_says_how_to_switch(self):
+        from aurora_speaker_upgrade import upgrade as up
+        res = self.run_upgrade(at_boot=True, prov_rc=0, rows=False)
+        self.assertEqual(res["rc"], up.EXIT_OK)
+        self.assertEqual(res["prov_calls"], 0)
+        self.assertFalse(res["marker_exists"])
+        self.assertIn("AID34", res["notice"])
+        self.assertIn("sudo aurora-speaker-upgrade --check", res["notice"])
+        res = self.run_upgrade(at_boot=True, prov_rc=0, rows=False, mode="v2-only")
+        self.assertIsNone(res["notice"])
+        res = self.run_upgrade(at_boot=False, prov_rc=0, rows=False, existing_notice=True)
+        self.assertEqual(res["rc"], up.EXIT_OK)
+        self.assertTrue(res["switched"])
+        self.assertIsNone(res["notice"])
+
+    def test_switch_clears_notice(self):
+        from aurora_speaker_upgrade import upgrade as up
+        res = self.run_upgrade(at_boot=True, prov_rc=0, existing_marker=True, existing_notice=True)
+        self.assertEqual(res["rc"], up.EXIT_OK)
+        self.assertTrue(res["switched"])
+        self.assertFalse(res["marker_exists"])
+        self.assertIsNone(res["notice"])
+
+    def test_boot_refusal_says_why(self):
+        from aurora_speaker_upgrade import upgrade as up
+        res = self.run_upgrade(at_boot=True, prov_rc=1, prov_stderr="the tuning does not compile")
+        self.assertIsInstance(res["exc"], up.Refused)
+        self.assertTrue(res["refused_exists"])
+        self.assertIn("refused", res["notice"])
 
     def test_by_hand_no_seat_user_retries_without_marking_pending(self):
         from aurora_speaker_upgrade import upgrade as up
@@ -1075,7 +1164,7 @@ class BootMigrationNeedsPlaybackRows(unittest.TestCase):
 
     def test_reads_the_shipped_gate_data(self):
         # The source tree's gate.json (installed by speakerguardd-v2 as
-        # /usr/share/speakerguardd/gate.json): AID44, AID12, AID21, AID37 and AID42 are proven, AID49 not.
+        # /usr/share/speakerguardd/gate.json): AID44, AID12, AID21, AID37, AID42 and AID49 are proven, AID50 not.
         up = self.up
         paths = up.gate_paths()[1:]
         self.assertTrue(os.path.isfile(paths[0]), paths)
@@ -1084,7 +1173,8 @@ class BootMigrationNeedsPlaybackRows(unittest.TestCase):
         self.assertTrue(up.playback_proof(21, paths=paths))
         self.assertTrue(up.playback_proof(37, paths=paths))
         self.assertTrue(up.playback_proof(42, paths=paths))
-        self.assertEqual(up.playback_proof(49, paths=paths), [])
+        self.assertTrue(up.playback_proof(49, paths=paths))
+        self.assertEqual(up.playback_proof(50, paths=paths), [])
 
 
 if __name__ == "__main__":

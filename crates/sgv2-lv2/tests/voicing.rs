@@ -302,3 +302,171 @@ fn long_silence_stops_the_chain_and_a_new_program_renders_as_on_a_fresh_stream()
         .join()
         .unwrap();
 }
+
+/// Runs `engine` and the reference chain one block on the same input with
+/// the same controls; returns (plugin output lane 0, reference lane 0).
+fn mute_block(
+    engine: &mut voicing::Voicing,
+    reference: &mut Chain,
+    lanes: usize,
+    scalar: f64,
+    db: f64,
+    held: bool,
+) -> (Vec<f32>, Vec<f32>) {
+    mute_block_input(engine, reference, lanes, scalar, db, held, true)
+}
+
+/// [`mute_block`] with the input either playing or cut to exact zero (a
+/// host that mutes the stream ahead of the graph).
+fn mute_block_input(
+    engine: &mut voicing::Voicing,
+    reference: &mut Chain,
+    lanes: usize,
+    scalar: f64,
+    db: f64,
+    held: bool,
+    playing: bool,
+) -> (Vec<f32>, Vec<f32>) {
+    let (l, r) = if playing { ([0.5f32; BLOCK], [-0.25f32; BLOCK]) } else { ([0.0f32; BLOCK], [0.0f32; BLOCK]) };
+    let mut got = vec![vec![0.0f32; BLOCK]; lanes];
+    let mut want = vec![vec![0.0f32; BLOCK]; lanes];
+    {
+        let mut out: Vec<&mut [f32]> = got.iter_mut().map(|v| &mut v[..]).collect();
+        engine.process(&[&l, &r], &mut out, BLOCK, scalar, db);
+    }
+    // a held mute leaves the graph at its last volume; otherwise the plugin
+    // drives its chain with the control (0 for a non-finite one)
+    if !held {
+        reference.set_param(GraphParam::VolumeScalar, if scalar.is_finite() { scalar.clamp(0.0, 1.0) } else { 0.0 });
+        reference.set_param(GraphParam::VolumeDb, if db.is_finite() { db.min(0.0) } else { -200.0 });
+    }
+    {
+        let mut out: Vec<&mut [f32]> = want.iter_mut().map(|v| &mut v[..]).collect();
+        reference.process(&[&l, &r], &mut out, BLOCK);
+    }
+    // every lane gets the same fade gain
+    for c in 1..lanes {
+        for k in 0..BLOCK {
+            let g = if want[0][k] != 0.0 { got[0][k] / want[0][k] } else { 0.0 };
+            if want[c][k] != 0.0 && want[0][k] != 0.0 {
+                assert!((got[c][k] - want[c][k] * g).abs() <= 1e-5, "lane {c} frame {k}");
+            }
+        }
+    }
+    (got.swap_remove(0), want.swap_remove(0))
+}
+
+fn mute_fixture(lanes: usize) -> (voicing::Voicing, Chain) {
+    let spec = fixture::spec(lanes);
+    let blob = blob::with_voicing(&fixture::unit("j413", lanes), &spec).unwrap();
+    let engine = voicing::Voicing::load(Some(&blob), "j413", 48_000.0, lanes);
+    assert!(engine.ready());
+    (engine, Chain::new(spec, 48_000.0, BLOCK).unwrap())
+}
+
+#[test]
+fn mute_fades_out_over_20_ms_then_holds_exact_zero_and_unmute_fades_back_in() {
+    let lanes = 4;
+    let (mut e, mut reference) = mute_fixture(lanes);
+    let fade = (voicing::MUTE_FADE_S * 48_000.0) as usize; // 960 frames
+    for _ in 0..8 {
+        let (got, want) = mute_block(&mut e, &mut reference, lanes, 0.5, -18.0, false);
+        assert_eq!(got, want, "unmuted: the plugin is the chain");
+    }
+    // mute (PipeWire sets the control to its minimum, 0)
+    let mut got = Vec::new();
+    let mut want = Vec::new();
+    for _ in 0..3 {
+        let (g, w) = mute_block(&mut e, &mut reference, lanes, 0.0, -200.0, true);
+        got.extend(g);
+        want.extend(w);
+    }
+    for k in 0..got.len() {
+        let g = (1.0 - (k + 1) as f64 / fade as f64).max(0.0) as f32;
+        assert!((got[k] - want[k] * g).abs() <= 1e-5, "fade-out frame {k}: {} vs {}", got[k], want[k] * g);
+    }
+    assert!(got[fade..].iter().all(|v| *v == 0.0), "exact zero once the fade ends");
+    // the graph kept playing at the last volume under the fade
+    assert!(want[..fade].iter().all(|v| v.abs() > 0.0), "the reference was not muted");
+    // no step anywhere: the biggest frame-to-frame change stays small
+    let jump = got.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+    let level = want[..BLOCK].iter().fold(0.0f32, |a, v| a.max(v.abs()));
+    assert!(jump <= level * 2.5 / fade as f32 + 1e-6, "step {jump} at level {level}");
+    // held muted: exact zeros
+    for _ in 0..4 {
+        let (g, _) = mute_block(&mut e, &mut reference, lanes, 0.0, -200.0, true);
+        assert!(g.iter().all(|v| *v == 0.0));
+    }
+    // unmute fades back in over the same 20 ms
+    let mut got = Vec::new();
+    let mut want = Vec::new();
+    for _ in 0..3 {
+        let (g, w) = mute_block(&mut e, &mut reference, lanes, 0.5, -18.0, false);
+        got.extend(g);
+        want.extend(w);
+    }
+    for k in 0..got.len() {
+        let g = ((k + 1) as f64 / fade as f64).min(1.0) as f32;
+        assert!((got[k] - want[k] * g).abs() <= 1e-5, "fade-in frame {k}");
+    }
+    assert_eq!(got[fade..], want[fade..], "the chain itself once the fade ends");
+}
+
+#[test]
+fn a_stream_that_starts_muted_is_silent_at_once_and_a_bad_control_still_cuts_at_once() {
+    let lanes = 4;
+    let (mut e, mut reference) = mute_fixture(lanes);
+    // nothing played yet: the mute is installed, not faded from full
+    let (g, _) = mute_block(&mut e, &mut reference, lanes, 0.0, -200.0, false);
+    assert!(g.iter().all(|v| *v == 0.0));
+    for _ in 0..3 {
+        mute_block(&mut e, &mut reference, lanes, 0.5, -18.0, false);
+    }
+    let (g, w) = mute_block(&mut e, &mut reference, lanes, 0.5, -18.0, false);
+    assert_eq!(g, w);
+    // a non-finite control is a fault: silent on the very first frame
+    let (g, _) = mute_block(&mut e, &mut reference, lanes, f64::NAN, -18.0, false);
+    assert!(g.iter().all(|v| *v == 0.0));
+    // a valid control afterwards fades in rather than stepping to full
+    let (g, w) = mute_block(&mut e, &mut reference, lanes, 0.5, -18.0, false);
+    assert!(g[0].abs() <= w[0].abs() * 2.0 / 960.0 + 1e-7, "first frame after a fault: {} vs {}", g[0], w[0]);
+    // a reset (a new stream) installs again
+    e.reset();
+    reference.reset();
+    let (g, w) = mute_block(&mut e, &mut reference, lanes, 0.5, -18.0, false);
+    assert_eq!(g, w);
+}
+
+#[test]
+fn a_mute_whose_input_the_host_cuts_is_silent_at_once_and_does_not_hold_the_graph() {
+    // A PipeWire that does not honour soft-mute = false also mutes the
+    // stream ahead of the graph: the input goes to exact zero with the
+    // control. Fading would only pass the graph's ringing on the cut input,
+    // so the plugin cuts at once and lets the control reach the graph.
+    let lanes = 4;
+    let (mut e, mut reference) = mute_fixture(lanes);
+    for _ in 0..8 {
+        mute_block(&mut e, &mut reference, lanes, 0.5, -18.0, false);
+    }
+    for _ in 0..4 {
+        let (g, _) = mute_block_input(&mut e, &mut reference, lanes, 0.0, -200.0, false, false);
+        assert!(g.iter().all(|v| *v == 0.0), "a cut input mutes on the first frame");
+    }
+    // unmute with the input back: the graph was driven to 0 like the
+    // reference (not held), and the output fades in on top of its ramp
+    let mut got = Vec::new();
+    let mut want = Vec::new();
+    for _ in 0..3 {
+        let (g, w) = mute_block(&mut e, &mut reference, lanes, 0.5, -18.0, false);
+        got.extend(g);
+        want.extend(w);
+    }
+    let fade = (voicing::MUTE_FADE_S * 48_000.0) as usize;
+    for k in 0..got.len() {
+        let g = ((k + 1) as f64 / fade as f64).min(1.0) as f32;
+        assert!((got[k] - want[k] * g).abs() <= 1e-5, "unmute frame {k}");
+    }
+    // a mute whose input keeps playing still fades and holds
+    let (g, w) = mute_block(&mut e, &mut reference, lanes, 0.0, -200.0, true);
+    assert!(g[0] != 0.0 && (g[0] - w[0] * (1.0 - 1.0 / fade as f32)).abs() <= 1e-5);
+}

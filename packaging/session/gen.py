@@ -20,6 +20,9 @@ The graph, per machine:
                                                ▲
                                   sense (ALSA) ┘
 
+- On a Mac with spatial audio (speakerguardd#355) the voicing sink takes
+  the 7.1.4 program, with the spatial renderer in front of the voicing in
+  the same filter graph: still the one speaker sink (spatial_pipewire_conf).
 - The voicing stage is the machine's voicing graph, loaded by WirePlumber's
   software-dsp in front of the protect stage. Its output stream targets the
   node named alsa_output.platform-sound.RawSpeakers, which on v2 is the
@@ -27,7 +30,7 @@ The graph, per machine:
 - The protect stage is a filter-chain around one sgv2 LV2 instance: the
   program on AUX0.. and the amps' V/I sense after it.
 - The speaker amps and the sense are ALSA nodes of their own on the speaker
-  card's PCMs 1 and 2 (hw:CARD=<card>,DEV=<n>, a name no aurora-audio rule
+  card's speaker and sense PCMs (hw:CARD=<card>,DEV=<n>, a name no aurora-audio rule
   matches), in one node.group, so the amps' sink drives the sense at the
   same 512-frame quantum. Their class is internal: no client or policy
   links to them.
@@ -276,10 +279,21 @@ def butterworth_q(order):
     return [1.0 / (2.0 * math.sin((2 * k - 1) * math.pi / (2 * order))) for k in range(1, order // 2 + 1)]
 
 
-def voicing_conf(m, c, w):
+def voicing_conf(m, c, w, spatial=False):
     """One stereo chain, in unit-lane order, mapped to physical AUX ports
     with the same map as the protection input. Volume is handled by the
     chain control, so PipeWire must not attenuate the audio a second time.
+
+    With `spatial`, the same sink takes the 7.1.4 program instead: the
+    spatial renderer (12 channels to stereo, docs/SPATIAL-AUDIO.md) runs in
+    the same filter graph in front of the voicing, so the Mac still has one
+    speaker sink, under the same name and with the same volume control, and
+    the voicing, its output stream and everything after it are unchanged.
+    Stereo programs leave FC..TRR silent, and the renderer passes FL and FR
+    through bit-exact. The module carries a load condition on the context
+    property spatial_property(m), which only the spatial fragment
+    provisioning links (spatial_pipewire_conf) sets: the stereo module
+    loads without it, this one with it, never both.
     """
     amps = c["amps"]
     unit = w[0]
@@ -311,18 +325,36 @@ def voicing_conf(m, c, w):
             links += "".join(f' {{ output = "{a}:Out" input = "{b}:In" }}' for a, b in zip(chain, chain[1:]))
             links += f' {{ output = "{chain[-1]}:Out" input = "voicing:in_{ch}" }}'
         inputs = '"lp0s0:In" "lp1s0:In"'
+    channels, positions, condition, spatial_node, spatial_prop = 2, "[ FL FR ]", "", "", ""
+    if spatial:
+        # the renderer's stereo output takes the place of the sink's two
+        # inputs; the sink's inputs are the renderer's twelve
+        stereo = inputs.split()
+        links = "".join(f' {{ output = "spatial:out_{ch}" input = {stereo[ch]} }}' for ch in (0, 1)) + links
+        inputs = " ".join(f'"spatial:in_{i}"' for i in range(SPATIAL_CHANNELS))
+        spatial_node = f' {{ type = lv2 name = spatial plugin = "{SPATIAL_PLUGIN}" }}'
+        channels, positions = SPATIAL_CHANNELS, SPATIAL_POSITIONS
+        spatial_prop = f"\n               sgv2.spatial = true"
+    if spatial_variant(c):
+        condition = f"\n       condition = [ {{ {spatial_property(m)} = {'true' if spatial else '!true'} }} ]"
     links_line = f"\n               links = [{links} ]" if links else ""
     return f"""
     {{ name = libpipewire-module-filter-chain
-       flags = [ nofail ]
+       flags = [ nofail ]{condition}
        args = {{
            node.description = "{speakers_name(c)}"
            media.name = "{speakers_name(c)}"
            filter.graph = {{
-               nodes = [{pre_nodes} {{ type = lv2 name = voicing plugin = "https://aurora-silicon.org/lv2/sgv2#voicing-{amps}ch" }}{extra_nodes} ]{links_line}
+               nodes = [{spatial_node}{pre_nodes} {{ type = lv2 name = voicing plugin = "https://aurora-silicon.org/lv2/sgv2#voicing-{amps}ch" }}{extra_nodes} ]{links_line}
                inputs = [ {inputs} ]
                outputs = [ {outputs} ]
-               capture.volumes = [ {{ control = "voicing:volume" min = 0.0 max = 1.0 scale = cubic }} ]
+               # soft-mute = false: a mute or a zero volume reaches the
+               # graph only as voicing:volume = 0, which the plugin fades
+               # over 20 ms. Without it PipeWire also mutes the stream ahead
+               # of the graph, the voicing filters see their input cut in one
+               # cycle and ring (a burst on mute and on unmute). PipeWire
+               # without the key logs it as unexpected and keeps cutting.
+               capture.volumes = [ {{ control = "voicing:volume" min = 0.0 max = 1.0 scale = cubic soft-mute = false }} ]
            }}
            capture.props = {{
                node.name = "sgv2.voicing.{m}"
@@ -341,23 +373,28 @@ def voicing_conf(m, c, w):
                # takes a playing client's rate (44.1 kHz), and the amps can
                # then never start (resampling is off).
                node.force-rate = {c['rate']}
-               audio.channels = 2
-               audio.position = [ FL FR ]
+               audio.channels = {channels}
+               audio.position = {positions}
                # PipeWire's filter-graph omits softMute/softVolumes when a Props
                # update repeats the current mute or channelVolumes (e.g.
                # `wpctl set-mute 0` when already unmuted), causing audioconvert
                # to clear have_soft_volume and apply channelVolumes a second
                # time ahead of voicing:volume. Pin channelmix gain to unity so
-               # audioconvert never attenuates or boosts the stream; mute still
-               # zeroes output in channelmix, and voicing:volume owns volume
-               # attenuation (including silencing at 0.0).
+               # audioconvert never attenuates or boosts the stream;
+               # voicing:volume owns volume attenuation and, with soft-mute =
+               # false above, the mute (silencing at 0.0).
                channelmix.min-volume = 1.0
                channelmix.max-volume = 1.0
+               # The first volume in a session that saved none: a new user,
+               # and the login screen. WirePlumber starts a node with no
+               # device route at 100 %. 0.064 is the 40 % (cubic) it gives
+               # a device sink; a saved volume still wins.
+               state.default-volume = 0.064
                priority.session = 1000
                node.loop.name = "{SPEAKER_LOOP_NAME}"
                node.loop.class = "{SPEAKER_LOOP_CLASS}"
                sgv2.stage = "voicing-pre"
-               sgv2.machine = "{m}"
+               sgv2.machine = "{m}"{spatial_prop}
            }}
            playback.props = {{
                node.name = "sgv2.voicing.{m}.out"
@@ -422,7 +459,28 @@ def machine(m):
         raise SystemExit(f"fixtures/{m}.json: its device tree names machine {c['key']}")
     # the speaker tables (voicing_pre_bound_db, voicing_pre_lowpass) are
     # keyed by the bundle's speaker identity, as on a running Mac
-    return dict(c, aid=w["aid"]), (w["unit_channels"], w["sense_ports"], w["hash"])
+    return dict(c, aid=w["aid"], **FIXTURE_DEVICES), (w["unit_channels"], w["sense_ports"], w["hash"])
+
+
+# Numbers used by offline fixture generation. Runtime graph generation
+# requires both device fields from the self-check's live ALSA PCM info.
+# hwfact-ok: offline fixtures reproduce the legacy config and never probe or open a card
+FIXTURE_DEVICES = {"speaker_dev": 1, "sense_dev": 2}
+
+
+def raw_matches(card, devices):
+    # PipeWire's ALSA SPA device emits this property before WirePlumber
+    # applies monitor rules (including for ACP and split UCM nodes).
+    paths, ids = [], []
+    for (_, direction), role in wiring.SPEAKER_PCM_IDS.items():
+        dev = devices[role]
+        if dev is None:
+            continue
+        stream = "playback" if direction == "p" else "capture"
+        match = f'api.alsa.pcm.stream = "{stream}"'
+        paths.append(f'            {{ api.alsa.path = "hw:{card},{dev}", {match} }}')
+        ids.append(f'            {{ alsa.id = "{card}", alsa.device = {dev}, {match} }}')
+    return "\n".join(paths + ids)
 
 
 def pipewire_conf(m, c, w, source=None, voicing_pre=None):
@@ -435,6 +493,8 @@ def pipewire_conf(m, c, w, source=None, voicing_pre=None):
     # before the description carried them is of a Mac whose PCMs are as wide
     # as its amps: nothing else passed the switch test.
     speaker_pcm, sense_pcm = c.get("speaker_pcm", amps), c.get("sense_pcm", sense)
+    speaker_dev = c["speaker_dev"]
+    sense_dev = c["sense_dev"]
     uri = f"https://aurora-silicon.org/lv2/sgv2#{c['plugin']}"
     # filter-chain feeds capture channel i to inputs[i] and playback channel
     # j from outputs[j]: the lists put each physical channel on its unit port.
@@ -463,7 +523,7 @@ def pipewire_conf(m, c, w, source=None, voicing_pre=None):
             node.description       = "{c['name']} speaker sense (protection only)"
             media.class            = "Audio/Source/Internal"
             node.link-group        = "{n['group']}"
-            api.alsa.path          = "hw:CARD={c['card']},DEV=2"
+            api.alsa.path          = "hw:CARD={c['card']},DEV={sense_dev}"
             audio.format           = "S16LE"
             audio.rate             = {c['rate']}
             audio.channels         = {sense_pcm}
@@ -522,7 +582,7 @@ context.objects = [
             # scheduling is unchanged): session tools list the pair as part
             # of the protection graph, never as a device sink or source.
             node.link-group        = "{n['group']}"
-            api.alsa.path          = "hw:CARD={c['card']},DEV=1"
+            api.alsa.path          = "hw:CARD={c['card']},DEV={speaker_dev}"
             audio.format           = "{c['speaker_format']}"
             audio.rate             = {c['rate']}
             audio.channels         = {speaker_pcm}
@@ -652,21 +712,26 @@ context.modules = [
     }}
 ]
 """
-    return text.rsplit("]", 1)[0] + voicing_conf(m, c, w) + "]\n" if enabled else text
+    if not enabled:
+        return text
+    modules = voicing_conf(m, c, w)
+    if spatial_variant(c):
+        modules += voicing_conf(m, c, w, spatial=True)
+    return text.rsplit("]", 1)[0] + modules + "]\n"
 
 
 RAW_RULES = "59-sgv2-raw.conf"
 # Exists while this boot's raw-PCM rules are in force: speakerguardd v2 owns
-# the speaker PCM. alsa-ucm-conf-asahi's macaudio HiFi verb then has no
+# the speaker PCM. alsa-ucm-conf-aurora's macaudio HiFi verb then has no
 # Speaker device (its node would be disabled anyway), so desktops list no
 # "Speakers" port of the card beside the voicing sink, and WirePlumber's UCM
 # probe never opens the raw speaker PCM.
 UCM_MARKER = "speakerguardd-owns-speakers"
 
 
-def wireplumber_raw_conf(card, card_name=None, speakers_only=False):
+def wireplumber_raw_conf(card, devices, card_name=None, speakers_only=False):
     """Only the rules that keep WirePlumber off the raw speaker and sense
-    PCMs (devices 1 and 2 of the speaker card): written by provisioning on
+    PCMs: written by provisioning on
     every v2 boot and linked for every user from the start of the session,
     before the self-check has generated the graph. Without them a session
     that starts during the self-check probes the raw PCMs (open, hw_params,
@@ -702,10 +767,7 @@ def wireplumber_raw_conf(card, card_name=None, speakers_only=False):
 monitor.alsa.rules = [
     {{
         matches = [
-            {{ api.alsa.path = "hw:{card},1" }}
-            {{ api.alsa.path = "hw:{card},2" }}
-            {{ alsa.id = "{card}", alsa.device = 1 }}
-            {{ alsa.id = "{card}", alsa.device = 2 }}
+{raw_matches(card, devices)}
         ]
         actions = {{
             update-props = {{
@@ -720,6 +782,7 @@ monitor.alsa.rules = [
 def wireplumber_conf(m, c, source=None, voicing_pre=None):
     enabled = voicing_enabled(c.get("board", m)) if voicing_pre is None else voicing_pre
     card = c["card"]
+    devices = {role: c[role] for role in wiring.SPEAKER_PCM_IDS.values()}
     text = f"""# Generated by packaging/session/gen.py from {source or f'fixtures/{m}.json'}; do not edit.
 # speakerguardd v2 on the {c['name']}: the only path to the speaker amps is the protect stage.
 
@@ -730,10 +793,7 @@ monitor.alsa.rules = [
     # rules see only the ALSA monitor's nodes, never sgv2's own.
     {{
         matches = [
-            {{ api.alsa.path = "hw:{card},1" }}
-            {{ api.alsa.path = "hw:{card},2" }}
-            {{ alsa.id = "{card}", alsa.device = 1 }}
-            {{ alsa.id = "{card}", alsa.device = 2 }}
+{raw_matches(card, devices)}
         ]
         actions = {{
             update-props = {{
@@ -777,12 +837,12 @@ node.software-dsp.rules = [
 #   named as macOS names it ("MacBook Air Microphone", wiring.family_name).
 # - The processed source is a filter-chain around the sgv2_mic plugin, which
 #   runs the blob provisioning compiled from this Mac's own tuning
-#   (/run/speakerguardd/mic.bin). It has the priority asahi-audio gives its
+#   (/run/speakerguardd/mic.bin). It has the priority aurora-audio gives its
 #   microphone filter, so the headset rules that sit above that still do.
-# - WirePlumber's own node for the array's PCM is disabled. asahi-audio's
+# - WirePlumber's own node for the array's PCM is disabled. aurora-audio's
 #   microphone filter (its node.software-dsp rule for hw:<card>,<n>) is
 #   attached to that node, so with these files there is exactly one
-#   processed source, and without them asahi-audio's is unchanged.
+#   processed source, and without them aurora-audio's is unchanged.
 # - The processed source follows the card's "Internal Mic Jack" (the lid,
 #   the control UCM's JackControl names for the distribution's own graph):
 #   the filter-chain is its own PipeWire client (`pipewire -c` the chain
@@ -808,72 +868,52 @@ MIC_RAW_PRIORITY = 100
 MIC_PARAMS = "/run/speakerguardd/mic.bin"
 
 SPATIAL_PIPEWIRE = "sgv2-spatial-{}.conf"
-SPATIAL_PRIORITY = 900
 SPATIAL_PARAMS = "/run/speakerguardd/spatial.bin"
+SPATIAL_PLUGIN = "https://aurora-silicon.org/lv2/sgv2#spatial-12ch"
+SPATIAL_CHANNELS = 12
 SPATIAL_POSITIONS = "[ FL FR FC LFE RL RR SL SR TFL TFR TRL TRR ]"
+# The rate every spatial blob is compiled for (provisioning's spatial_step);
+# the renderer is silent at any other.
+SPATIAL_RATE = 48000
 
 
-def spatial_pipewire_conf(m, name, rate=48000, source=None, family=None):
-    """PipeWire 7.1.4 spatial sink feeding `sgv2.voicing.<m>`.
+def spatial_property(m):
+    """The PipeWire context property that selects the spatial speaker sink
+    of machine `m`: set only by the spatial fragment."""
+    return f"sgv2.spatial.{m}"
+
+
+def spatial_variant(c):
+    """Whether the speaker graph of description `c` carries the spatial
+    variant of its sink: a Mac with more than one speaker amp (the ones
+    provisioning compiles a spatial blob for, when the bundle advertises
+    spatial playback) at the rate the blob is compiled for. A mono Mac's
+    graph stays exactly as it was."""
+    return c["amps"] >= 2 and c["rate"] == SPATIAL_RATE
+
+
+def spatial_pipewire_conf(m, name, rate=SPATIAL_RATE, source=None, family=None):
+    """The spatial fragment: selects the 7.1.4 variant of `sgv2.voicing.<m>`.
 
     Written into /run/speakerguardd-graph/spatial/pipewire only when
-    provisioning compiles a valid bound spatial blob for this Mac. Sits
-    strictly upstream of the voicing and protect stages, on the dedicated
-    speaker RT data loop, at priority 900 (below the default stereo voicing
-    sink at 1000) so ordinary stereo defaults stay unchanged.
+    provisioning compiles a valid bound spatial blob for this Mac, and
+    linked for the session only while that blob is whole (spatial_ready).
+    It sets one context property; the speaker graph (pipewire_conf) loads
+    its sink with the spatial renderer in front of the voicing when the
+    property is set, and the stereo sink otherwise. So the Mac lists one
+    speaker sink, "<Mac> Speakers", either way, as macOS does: no second
+    sink, no node of its own, and nothing after the voicing changes.
     """
-    inputs = " ".join(f'"spatial:in_{i}"' for i in range(12))
     spk = speakers_name({"family": family or wiring.family_name(None, name), "name": name})
-    desc = f"{spk} (Spatial Audio)"
     return f"""# Generated by packaging/session/gen.py from {source or f'fixtures/{m}.json'}; do not edit.
-# speakerguardd v2: 7.1.4 spatial audio sink for the {spk}.
+# speakerguardd v2: 7.1.4 spatial audio for the {spk}.
+# The speaker graph (sgv2-{m}.conf) then loads "{spk}" with the spatial
+# renderer in front of the voicing: one speaker sink, 12 channels in
+# (stereo passes through bit-exact), the same name and volume.
 
-context.modules = [
-    {{   name = libpipewire-module-filter-chain
-        flags = [ nofail ]
-        args = {{
-            node.description = "{desc}"
-            media.name       = "{desc}"
-            filter.graph = {{
-                nodes = [
-                    {{ type = lv2 name = spatial plugin = "https://aurora-silicon.org/lv2/sgv2#spatial-12ch" }}
-                ]
-                inputs  = [ {inputs} ]
-                outputs = [ "spatial:out_0" "spatial:out_1" ]
-            }}
-            capture.props = {{
-                node.name          = "sgv2.spatial.{m}"
-                node.description   = "{desc}"
-                media.class        = "Audio/Sink"
-                # The sink the user sees; see the voicing sink above.
-                node.virtual       = false
-                device.icon-name   = "audio-speakers"
-                audio.rate         = {rate}
-                node.force-rate    = {rate}
-                audio.channels     = 12
-                audio.position     = {SPATIAL_POSITIONS}
-                priority.session   = {SPATIAL_PRIORITY}
-                node.loop.name     = "{SPEAKER_LOOP_NAME}"
-                node.loop.class    = "{SPEAKER_LOOP_CLASS}"
-                sgv2.stage         = "spatial"
-                sgv2.machine       = "{m}"
-            }}
-            playback.props = {{
-                node.name          = "sgv2.spatial.{m}.out"
-                target.object      = "sgv2.voicing.{m}"
-                audio.rate         = {rate}
-                audio.channels     = 2
-                audio.position     = [ FL FR ]
-                node.loop.name     = "{SPEAKER_LOOP_NAME}"
-                node.loop.class    = "{SPEAKER_LOOP_CLASS}"
-                node.passive       = true
-                stream.dont-remix  = true
-                channelmix.disable = true
-                resample.disable   = true
-            }}
-        }}
-    }}
-]
+context.properties = {{
+    {spatial_property(m)} = true
+}}
 """
 
 
@@ -937,7 +977,7 @@ context.objects = [
             # apps list only the processed source.
             media.class            = "Audio/Source/Internal"
             # The same PCM as hw:{d['card']},{d['dev']}, under the name no
-            # asahi-audio rule matches (WirePlumber's own node for it is
+            # aurora-audio rule matches (WirePlumber's own node for it is
             # disabled while this file is linked).
             api.alsa.path          = "hw:CARD={d['card']},DEV={d['dev']}"
             audio.rate             = {d['rate']}
@@ -1041,18 +1081,25 @@ context.modules = [
 
 def mic_wireplumber_conf(d, source=None):
     k = d["key"]
+    # The low-power microphone's PCM (lpai), where the running card has one,
+    # is never a user source: it stays a kernel ALSA device (behind its own
+    # capture indicator), so WirePlumber's node for it is disabled as well.
+    lp = d.get("lpmic_dev")
+    lpmic_matches = "" if lp is None else (
+        f'\n            {{ api.alsa.path = "hw:{d["card"]},{lp}" }}'
+        f'\n            {{ alsa.id = "{d["card"]}", alsa.device = {lp} }}')
     return f"""# Generated by packaging/session/gen.py from {source or f'fixtures/{k}.json'}; do not edit.
 # speakerguardd v2 on the {k.upper()}: the built-in microphone is sgv2's processed source.
 
 monitor.alsa.rules = [
     # WirePlumber's own node for the microphone array's PCM (UCM and
-    # pro-audio profiles alike): never created, so asahi-audio's microphone
+    # pro-audio profiles alike): never created, so aurora-audio's microphone
     # filter, which is attached to it, is not created either. sgv2's own
     # nodes (sgv2-mic-{k}.conf) are the array and the processed source.
     {{
         matches = [
             {{ api.alsa.path = "hw:{d['card']},{d['dev']}" }}
-            {{ alsa.id = "{d['card']}", alsa.device = {d['dev']} }}
+            {{ alsa.id = "{d['card']}", alsa.device = {d['dev']} }}{lpmic_matches}
         ]
         actions = {{
             update-props = {{

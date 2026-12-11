@@ -15,12 +15,13 @@ it. The allow-list, and why each item is per unit:
 - ADT `target-type` and `serial-number` (root): the board name the restore
   image is searched for, and the unit identity a bundle is bound to (only
   the serial number's hash is kept, see audio_tuning.unit_id).
-- `/chosen/asahi,speaker-id` (the boot chain reads the speaker strap): which
-  vendor's speakers this unit carries, for tunings that select by it.
+- `/chosen/aurora,speaker-id` (with legacy `asahi,speaker-id` fallback; the
+  boot chain reads the speaker strap): which vendor's speakers this unit
+  carries, for tunings that select by it.
 - The speaker ID recorded in this unit's own installer bundle
   (`installer_speaker_id`), as a fallback when an older boot chain does not
-  publish `/chosen/asahi,speaker-id`. No macOS speaker tuning or lsm2
-  readback is read from the installer bundle.
+  publish `/chosen/aurora,speaker-id` (or `asahi,speaker-id`). No macOS
+  speaker tuning or lsm2 readback is read from the installer bundle.
 - Whether the live device tree has a speaker card (dt_speaker_card: an
   enabled apple,macaudio node with a Speaker link). Nothing from it goes
   into the bundle; a boot run uses it to decide whether to wait for the
@@ -41,9 +42,9 @@ DT = "/proc/device-tree"
 INSTALLER_BUNDLES = ("/lib/firmware/vendor/apple/audio-tuning",
                      "/run/aurora-firmware/vendorfw/apple/audio-tuning")
 # The HAL's invalid strap value. aura (aura#121) publishes it in
-# /chosen/asahi,speaker-id when the strap read is invalid, as macOS's
-# IORegistry reports it; the installer keeps it as reported in a bundle. It
-# is never a vendor index: it counts as no speaker ID.
+# /chosen/aurora,speaker-id (and legacy asahi,speaker-id) when the strap read
+# is invalid, as macOS's IORegistry reports it; the installer keeps it as
+# reported in a bundle. It is never a vendor index: it counts as no speaker ID.
 INVALID_SPEAKER_ID = 0xFFFF
 
 

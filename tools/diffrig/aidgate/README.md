@@ -240,6 +240,25 @@ Commit the new `parity.json` in the same PR as the code change it attests. `test
 that the file is consistent with its own tolerance, and `cargo test` (`crates/aurora-speaker-tuning/tests/parity_law.rs`)
 fails while the file's `law` differs from the code's.
 
+### Law changes that render nothing differently (`attest.py relaw`)
+
+The law hashes whole files, so a change that cannot touch the voicing (for example a protection
+compiler fix inside `compile.rs`) still makes `parity.json` stale. When the macOS references for
+every release are not at hand, `relaw` carries the file over instead of a full gate, and only when
+the new code provably gates every tuning exactly as the old code did:
+
+```text
+attest.py relaw --parity packaging/session/parity.json --old-bin BIN_OF_THE_FILE --new-bin BIN \
+    --prog prog --variants 25C56=variants-25C56.json[:MATRIX] ... (one per release block) --out parity.json
+```
+
+It refuses unless: the old build's law is the file's law; a variants file is given for every
+release block and none other, with exactly the block's tuning keys; and for every tuning, both
+builds give the same `voicing-check` result (all steps and the key; only `law` differs), the same
+volume law at every slider, and byte-identical `voicing-render` output at full volume and at every
+slider point, with no render failing on either side. Then it rewrites `law` and nothing else.
+Any difference means a real re-gate (`attest.py gate`) with macOS references.
+
 ### Builds without a Mac (`ipsw_units.py`)
 
 A release can be attested without booting a Mac on it when its units load on the reference

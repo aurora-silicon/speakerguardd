@@ -450,6 +450,11 @@ impl Default for ChannelParams {
     }
 }
 
+/// The low-band release value the unit declares as its default (its
+/// declared range is -1 to 20000 ms): band 0 releases with the fast
+/// release time.
+pub const LOW_BAND_RELEASE_FOLLOWS_FAST: f32 = -1.0;
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Params {
@@ -469,6 +474,9 @@ pub struct Params {
     pub attack_time_ms: f32,
     pub fast_release_time_ms: f32,
     pub slow_release_time_ms: f32,
+    /// Band 0's release. The unit declares -1 as its default
+    /// ([`LOW_BAND_RELEASE_FOLLOWS_FAST`]): band 0 then releases with
+    /// `fast_release_time_ms` (see [`Params::low_band_release_ms`]).
     pub low_band_release_time_ms: f32,
     pub filterbank_latency_ms: f32,
     pub speaker_response_lookahead_ms: f32,
@@ -693,6 +701,19 @@ impl Params {
         }
     }
 
+    /// The release band 0 runs with: `low_band_release_time_ms`, or the
+    /// fast release when it holds the unit's own default, -1. Measured on
+    /// macOS 27.2 (26B8125): a preset with -1 renders bit-identically to the
+    /// same preset with the low-band release set to its fast release, and
+    /// differently from every other value tried.
+    pub fn low_band_release_ms(&self) -> f32 {
+        if self.low_band_release_time_ms == LOW_BAND_RELEASE_FOLLOWS_FAST {
+            self.fast_release_time_ms
+        } else {
+            self.low_band_release_time_ms
+        }
+    }
+
     /// Structural checks only: the model trusts the tuning's values.
     pub fn validate(&self) -> Result<(), InitError> {
         let n = self.channels as usize;
@@ -704,7 +725,7 @@ impl Params {
         if !(pos(self.attack_time_ms)
             && pos(self.fast_release_time_ms)
             && pos(self.slow_release_time_ms)
-            && pos(self.low_band_release_time_ms))
+            && pos(self.low_band_release_ms()))
         {
             return Err(InitError::Invalid("controller times"));
         }
@@ -3373,7 +3394,7 @@ impl Run {
             idle: p.low_rail_idle_power_w as f64,
             ratio: p.low_rail_power_ratio as f64,
             a_fast: release_lambda(rate, p.fast_release_time_ms as f64 * 1e-3),
-            a_low: release_lambda(rate, p.low_band_release_time_ms as f64 * 1e-3),
+            a_low: release_lambda(rate, p.low_band_release_ms() as f64 * 1e-3),
             slow_lambda: release_lambda(rate, p.slow_release_time_ms as f64 * 1e-3),
             slow_step: settle_step(ctl_dt, p.slow_release_time_ms as f64 * 1e-3),
             linked_power: 1.0,
