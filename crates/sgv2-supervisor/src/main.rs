@@ -51,9 +51,17 @@ fn main() {
     std::process::exit(linux::run());
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "windows")]
+mod windows;
+
+#[cfg(target_os = "windows")]
 fn main() {
-    eprintln!("speakerguardd runs on Linux only");
+    std::process::exit(windows::run());
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+fn main() {
+    eprintln!("speakerguardd runs on Linux and Windows");
     std::process::exit(78);
 }
 

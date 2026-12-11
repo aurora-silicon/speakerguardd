@@ -1,0 +1,18 @@
+[package]
+name = "sgv2-apo"
+description = "Windows Audio Processing Object (sAPO) COM DLL hosting speakerguardd v2 (sgv2-core)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "sgv2_apo"
+crate-type = ["cdylib"]
+
+[dependencies]
+sgv2-win = { path = "../sgv2-win" }
+
+[lints]
+workspace = true

@@ -14,6 +14,7 @@ pub mod pace;
 pub mod selfcheck;
 pub mod supervise;
 pub mod thermal;
+pub mod win_kernel;
 
 // In the library, not under tests/: an integration test would also build
 // the `speakerguardd` binary, and in release that binary (panic = "abort")

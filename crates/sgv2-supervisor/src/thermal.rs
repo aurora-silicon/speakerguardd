@@ -34,7 +34,10 @@
 
 use sgv2_core::blob::Header;
 use sgv2_core::{HandOff, Health, HANDOFF_NODES, MAX_CHANNELS};
+#[cfg(unix)]
 use sgv2_lv2::page::PageHeader;
+#[cfg(not(unix))]
+use sgv2_win::page::PageHeader;
 use std::sync::atomic::Ordering;
 
 /// Older than this, the speakers have cooled: the start state applies.
@@ -292,14 +295,20 @@ mod tests {
         let h = blob();
         let engine = Header { payload_crc: h.payload_crc ^ 0x55, ..h };
         let path = std::env::temp_dir().join(format!("sgv2-thermal-{}", std::process::id()));
+        #[cfg(unix)]
         let page = sgv2_lv2::page::EnginePage::create(&path.to_string_lossy()).unwrap();
-        std::fs::remove_file(&path).unwrap();
+        #[cfg(not(unix))]
+        let page = sgv2_win::page::EnginePage::create(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
         let hp = page.header();
         let last = || last_page(hp, &engine, h.payload_crc, BOOT, BOARD);
         assert_eq!(last(), None); // nothing ran on it
         hp.params_crc.store(engine.payload_crc, Ordering::Release);
         // the file was written, then 0.6 s later the engine's last record came
+        #[cfg(unix)]
         let t = sgv2_lv2::handoff::boottime_ns();
+        #[cfg(not(unix))]
+        let t = sgv2_win::page::boottime_ns();
         hp.saved.publish_at(&hot(&h), t);
         let mut cooler = hot(&h);
         cooler.node[0][0] = 10.0;

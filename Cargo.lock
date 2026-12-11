@@ -312,6 +312,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "sgv2-apo"
+version = "1.0.0-alpha.2"
+dependencies = [
+ "sgv2-win",
+]
+
+[[package]]
 name = "sgv2-bench"
 version = "1.0.0-alpha.2"
 dependencies = [
@@ -350,6 +357,14 @@ dependencies = [
  "libc",
  "sgv2-core",
  "sgv2-lv2",
+ "sgv2-win",
+]
+
+[[package]]
+name = "sgv2-win"
+version = "1.0.0-alpha.2"
+dependencies = [
+ "sgv2-core",
 ]
 
 [[package]]
