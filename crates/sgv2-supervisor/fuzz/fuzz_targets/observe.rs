@@ -83,13 +83,14 @@ fn run(u: &mut Unstructured) -> Result<()> {
             }
         }
         let owner = [PID, 0, 99, e.pid][u.int_in_range(0..=3usize)?];
-        let p = match u.int_in_range(0..=7u8)? {
+        let p = match u.int_in_range(0..=8u8)? {
             0 => PcmState::Closed,
             1 => PcmState::Open { owner },
             2 => PcmState::Xrun { owner },
             3 => PcmState::Stopped { owner },
             4 => PcmState::Opening,
             5 => PcmState::Unknown,
+            6 => PcmState::Setup { owner },
             _ => PcmState::Running { owner },
         };
         let s = SessionReport {

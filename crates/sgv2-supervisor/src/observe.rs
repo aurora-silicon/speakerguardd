@@ -39,14 +39,14 @@
 //!    frame count restarts) and the heartbeat pauses: lane B2 measured up to
 //!    63 ms on the J616s.
 //! 5. From then on the grant is renewed while the engine beats and the PCM
-//!    is Closed, Open (OPEN, SETUP, PREPARED) or RUNNING, owned by the
-//!    engine's process, or in an XRUN the sink is recovering from (below).
-//!    PAUSED, SUSPENDED, an unknown state, or an XRUN that outlasts the
-//!    heartbeat bound releases at once, as does any other fault. The kernel stops the stream, the
-//!    helper unlinks the amps, the protect stage falls back to the dummy
-//!    driver (the hold or the client keeps it running) and beats again; the
-//!    sink keeps the PCM PREPARED and retries its start, and the sequence
-//!    resumes at 3 from there.
+//!    is Closed, Setup (OPEN, SETUP), Open (PREPARED) or RUNNING, owned by
+//!    the engine's process, or in an XRUN the sink is recovering from
+//!    (below). PAUSED, SUSPENDED, an unknown state, or an XRUN that outlasts
+//!    the heartbeat bound releases at once, as does any other fault. The
+//!    kernel stops the stream, the helper unlinks the amps, the protect
+//!    stage falls back to the dummy driver (the hold or the client keeps it
+//!    running) and beats again; the sink keeps the PCM PREPARED and retries
+//!    its start, and the sequence resumes at 3 from there.
 //! 6. With no client stream playing (the helper reports `play=0` once it has
 //!    unlinked and suspended the amps and the sense, so both PCMs are
 //!    Closed), a clean tick gives the grant back as idle: the kernel floors
@@ -62,20 +62,35 @@
 //! The heartbeat bound is two quanta plus a tick, plus [`START_GRACE_NS`]
 //! where the driver switch happens and nothing can play:
 //! - Closed: strict. Anyone could open and start the PCM while it is granted.
-//! - Open, owned by the engine's process: + grace. The PCM is not running,
-//!   only that process holds it and can start it, and it can do so only by
-//!   running the graph, which beats.
+//! - Setup (OPEN, SETUP), owned by the engine's process, entered from a
+//!   fresh heartbeat (outside sleep or graph settle): grace of
+//!   [`PREPARE_GRACE_NS`]. The kernel refuses `SNDRV_PCM_TRIGGER_START`
+//!   (`-EBADFD`) until `snd_pcm_prepare` completes and moves the stream to
+//!   PREPARED, and `snd_pcm_prepare` runs synchronously on PipeWire's data
+//!   thread while the stream stays in SETUP (blocking engine beats for the
+//!   driver's prepare duration, e.g. AOP back-end firmware round trips).
+//!   Once SETUP finishes, the same pre-prepare beat gets a one-shot handoff
+//!   until the first post-prepare beat: at most [`START_GRACE_NS`] while
+//!   Open (PREPARED), and at most two quanta (`stale_ns - tick_ns`) once
+//!   RUNNING is observed so DMA never runs past the strict heartbeat bound
+//!   (`2 quanta + tick`) without a new beat. Re-entering Setup without a
+//!   new beat never resets either deadline, and an already-stale beat
+//!   never arms this grace.
+//! - Open (PREPARED), owned by the engine's process: + grace. The PCM is
+//!   not running, only that process holds it and can start it, and it can
+//!   do so only by running the graph, which beats.
 //! - Opening (the status read waits behind an open in progress, so the
 //!   last proof is Closed and no stream can start until the open returns):
 //!   grace of [`OPENING_GRACE_NS`]. The sink's open blocks the graph's data
 //!   thread, so the engine cannot beat during it (~190 ms on the J700).
 //!   Once that open completes, the same pre-open beat keeps this allowance
 //!   for at most [`START_GRACE_NS`], until the first post-open beat. The PCM
-//!   reader can see Open/RUNNING before the graph runs again; reducing the
-//!   allowed age at that instant would make the old beat stale retroactively.
-//!   This handoff never extends Opening's heartbeat-age bound, survives a
-//!   transition only to the engine's own Open/RUNNING PCM, and ends at the
-//!   next beat (or any other PCM state).
+//!   reader can see Setup/Open/RUNNING before the graph runs again; reducing
+//!   the allowed age at that instant would make the old beat stale
+//!   retroactively. This handoff never extends Opening's heartbeat-age
+//!   bound, survives a transition only to the engine's own
+//!   Setup/Open/RUNNING PCM, and ends at the next beat (or any other PCM
+//!   state).
 //! - RUNNING: + grace for [`START_GRACE_NS`] after it is first seen running,
 //!   strict from then on.
 //! - For [`GRANT_GRACE_WINDOW_NS`] after each grant, in any of those states,
@@ -182,7 +197,13 @@ pub trait EngineView {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PcmState {
     Closed,
-    /// Open and being set up or started (OPEN, SETUP, PREPARED).
+    /// Open and being configured or prepared (OPEN, SETUP): ALSA refuses
+    /// `SNDRV_PCM_TRIGGER_START` (`-EBADFD`) until `snd_pcm_prepare` moves
+    /// the stream to `PREPARED`.
+    Setup {
+        owner: u32,
+    },
+    /// Prepared and ready to start (PREPARED).
     Open {
         owner: u32,
     },
@@ -221,6 +242,7 @@ impl PcmState {
             PcmState::Unknown => (4, 0),
             PcmState::Xrun { owner } => (5, owner),
             PcmState::Opening => (6, 0),
+            PcmState::Setup { owner } => (7, owner),
         };
         k << 32 | u64::from(o)
     }
@@ -234,13 +256,15 @@ impl PcmState {
             3 => PcmState::Running { owner },
             5 => PcmState::Xrun { owner },
             6 => PcmState::Opening,
+            7 => PcmState::Setup { owner },
             _ => PcmState::Unknown,
         }
     }
 
     pub fn owner(self) -> Option<u32> {
         match self {
-            PcmState::Open { owner }
+            PcmState::Setup { owner }
+            | PcmState::Open { owner }
             | PcmState::Xrun { owner }
             | PcmState::Stopped { owner }
             | PcmState::Running { owner } => Some(owner),
@@ -312,6 +336,14 @@ pub const GRANT_GRACE_NS: u64 = 100_000_000;
 /// until the open returns. The J700's first open after a grant takes about
 /// 190 ms; the supervisor's view keeps Opening for at most this long.
 pub const OPENING_GRACE_NS: u64 = 500_000_000;
+/// Extra heartbeat age tolerated while the engine's own PCM is in
+/// [`PcmState::Setup`] (`OPEN`/`SETUP`, where `snd_pcm_prepare` runs
+/// synchronously on the graph's data thread and the kernel refuses
+/// `SNDRV_PCM_TRIGGER_START` with `-EBADFD`). Same ceiling as
+/// [`OPENING_GRACE_NS`]: a wedged audio server still releases within half a
+/// second, while driver/firmware prepare round trips do not read as an
+/// engine stall.
+pub const PREPARE_GRACE_NS: u64 = OPENING_GRACE_NS;
 /// Extra heartbeat age tolerated, after the first grant that follows a
 /// system sleep, while the engine's PCM is opening or open but not running
 /// and the engine has not beaten since that grant (see the module notes).
@@ -350,9 +382,18 @@ pub struct Observer {
     was_running: bool,
     grace_until: Option<u64>,
     /// The engine beat seen while Opening, and the one-shot deadline for
-    /// handing it to Open/RUNNING. Cleared on a new beat or any other state.
+    /// handing it to Setup/Open/RUNNING. Cleared on a new beat or any other
+    /// state.
     opening_beat: Option<(u32, u64)>,
     opening_handoff_until: Option<u64>,
+    /// The engine pid whose heartbeat was fresh on the previous tick (outside
+    /// sleep/graph settle), so entering Setup cannot resurrect a stale beat.
+    last_fresh_engine: Option<u32>,
+    /// The engine beat `(pid, seq)` active when Setup was entered from a fresh
+    /// heartbeat, plus its one-shot handoff deadlines once Setup finishes.
+    prepare_beat: Option<(u32, u64)>,
+    prepare_handoff_until: Option<u64>,
+    prepare_running_since: Option<u64>,
     /// When the current XRUN was first seen.
     xrun_since: Option<u64>,
     granted_at: Option<u64>,
@@ -400,6 +441,10 @@ impl Observer {
             grace_until: None,
             opening_beat: None,
             opening_handoff_until: None,
+            last_fresh_engine: None,
+            prepare_beat: None,
+            prepare_handoff_until: None,
+            prepare_running_since: None,
             xrun_since: None,
             granted_at: None,
             expected_wiring: None,
@@ -557,6 +602,22 @@ impl Observer {
             None => false,
         };
 
+        let restarted = self.last_seq_before.is_some_and(|l| e.seq < l);
+        let owned_by_engine = |owner: u32| e.valid && owner != 0 && owner == e.pid;
+        let strict_fresh = e.valid
+            && self.quantum.filter(|q| (1..=MAX_QUANTUM).contains(q)).is_some_and(|q| {
+                let strict = stale_ns(q, self.rate, self.tick_ns);
+                self.last_advance_ns.is_some_and(|t| now_ns.saturating_sub(t) <= strict)
+                    && e.mono_ns <= now_ns
+                    && now_ns - e.mono_ns <= strict
+            });
+        let settling_now = held_after_sleep || self.settle_since.is_some() || self.graph_settle.is_some();
+        let running_window = self
+            .quantum
+            .filter(|q| (1..=MAX_QUANTUM).contains(q))
+            .map(|q| stale_ns(q, self.rate, self.tick_ns).saturating_sub(self.tick_ns))
+            .unwrap_or(0);
+
         let closed = matches!(p, PcmState::Closed);
         let running = matches!(p, PcmState::Running { .. });
         if running && !self.was_running {
@@ -572,8 +633,8 @@ impl Observer {
                 self.opening_handoff_until = None;
                 0
             }
-            PcmState::Open { owner } | PcmState::Running { owner }
-                if e.valid && owner != 0 && owner == e.pid && self.opening_beat == Some((e.pid, e.seq)) =>
+            PcmState::Setup { owner } | PcmState::Open { owner } | PcmState::Running { owner }
+                if owned_by_engine(owner) && self.opening_beat == Some((e.pid, e.seq)) =>
             {
                 let until = *self.opening_handoff_until.get_or_insert(now_ns.saturating_add(START_GRACE_NS));
                 if now_ns < until {
@@ -587,6 +648,74 @@ impl Observer {
             _ => {
                 self.opening_beat = None;
                 self.opening_handoff_until = None;
+                0
+            }
+        };
+        let prepare_grace = match p {
+            PcmState::Setup { owner } if owned_by_engine(owner) && !settling_now => {
+                if self.prepare_beat == Some((e.pid, e.seq)) {
+                    let handoff_ok = self.prepare_handoff_until.is_none_or(|u| now_ns < u);
+                    let run_ok =
+                        self.prepare_running_since.is_none_or(|r0| now_ns.saturating_sub(r0) <= running_window);
+                    if handoff_ok && run_ok {
+                        PREPARE_GRACE_NS
+                    } else {
+                        self.prepare_beat = None;
+                        self.prepare_handoff_until = None;
+                        self.prepare_running_since = None;
+                        0
+                    }
+                } else if strict_fresh || (!restarted && self.last_fresh_engine == Some(e.pid)) {
+                    self.prepare_beat = Some((e.pid, e.seq));
+                    self.prepare_handoff_until = None;
+                    self.prepare_running_since = None;
+                    PREPARE_GRACE_NS
+                } else {
+                    self.prepare_beat = None;
+                    self.prepare_handoff_until = None;
+                    self.prepare_running_since = None;
+                    0
+                }
+            }
+            PcmState::Open { owner }
+                if owned_by_engine(owner) && !settling_now && self.prepare_beat == Some((e.pid, e.seq)) =>
+            {
+                let until = *self.prepare_handoff_until.get_or_insert(now_ns.saturating_add(START_GRACE_NS));
+                let run_ok = self.prepare_running_since.is_none_or(|r0| now_ns.saturating_sub(r0) <= running_window);
+                if now_ns < until && run_ok {
+                    PREPARE_GRACE_NS
+                } else {
+                    self.prepare_beat = None;
+                    self.prepare_handoff_until = None;
+                    self.prepare_running_since = None;
+                    0
+                }
+            }
+            PcmState::Running { owner }
+                if owned_by_engine(owner) && !settling_now && self.prepare_beat == Some((e.pid, e.seq)) =>
+            {
+                let until = *self.prepare_handoff_until.get_or_insert(now_ns.saturating_add(START_GRACE_NS));
+                if self.prepare_running_since.is_some() || now_ns < until {
+                    let run0 = *self.prepare_running_since.get_or_insert(now_ns);
+                    if now_ns.saturating_sub(run0) <= running_window {
+                        PREPARE_GRACE_NS
+                    } else {
+                        self.prepare_beat = None;
+                        self.prepare_handoff_until = None;
+                        self.prepare_running_since = None;
+                        0
+                    }
+                } else {
+                    self.prepare_beat = None;
+                    self.prepare_handoff_until = None;
+                    self.prepare_running_since = None;
+                    0
+                }
+            }
+            _ => {
+                self.prepare_beat = None;
+                self.prepare_handoff_until = None;
+                self.prepare_running_since = None;
                 0
             }
         };
@@ -608,7 +737,7 @@ impl Observer {
         let resume_grace = match self.resume_grant {
             Some((t, seq0)) if e.valid && e.seq == seq0 && now_ns.saturating_sub(t) < RESUME_GRACE_NS => match p {
                 PcmState::Opening => RESUME_GRACE_NS,
-                PcmState::Open { owner } if owner != 0 && owner == e.pid => RESUME_GRACE_NS,
+                PcmState::Setup { owner } | PcmState::Open { owner } if owner != 0 && owner == e.pid => RESUME_GRACE_NS,
                 _ => 0,
             },
             _ => {
@@ -616,7 +745,7 @@ impl Observer {
                 0
             }
         };
-        let grace = start_grace.max(grant_grace).max(opening_handoff).max(resume_grace);
+        let grace = start_grace.max(grant_grace).max(opening_handoff).max(prepare_grace).max(resume_grace);
 
         let heartbeat_fresh = match self.quantum.filter(|q| (1..=MAX_QUANTUM).contains(q)) {
             Some(q) => {
@@ -672,6 +801,7 @@ impl Observer {
             Some(Some(_)) => true,
         };
         let heartbeat_fresh = heartbeat_fresh && !settling && !graph_settling;
+        self.last_fresh_engine = (heartbeat_fresh && e.valid && e.pid != 0).then_some(e.pid);
         // only the plugin's host process may hold the speaker PCM
         let pcm_owner_ok = match p.owner() {
             Some(owner) => owner == e.pid && e.pid != 0,
@@ -687,12 +817,16 @@ impl Observer {
             (Some(t), Some(q)) => now_ns.saturating_sub(t) <= stale_ns(q, self.rate, self.tick_ns),
             _ => false,
         };
-        let pcm_state_ok =
-            matches!(p, PcmState::Closed | PcmState::Opening | PcmState::Open { .. } | PcmState::Running { .. })
-                || recovering;
+        let pcm_state_ok = matches!(
+            p,
+            PcmState::Closed
+                | PcmState::Opening
+                | PcmState::Setup { .. }
+                | PcmState::Open { .. }
+                | PcmState::Running { .. }
+        ) || recovering;
         // A new engine generation: another process, a page that became
         // valid, or a sequence that restarted.
-        let restarted = self.last_seq_before.is_some_and(|l| e.seq < l);
         if self.engine_pid != Some((e.pid, e.valid)) || restarted || self.generation_ns.is_none() {
             if self.engine_pid != Some((e.pid, e.valid)) || restarted {
                 self.generation_ns = Some(now_ns);
@@ -769,7 +903,8 @@ pub fn parse_pcm_status(text: &str) -> PcmState {
     }
     match (state.as_deref(), owner) {
         (Some("RUNNING" | "DRAINING"), Some(o)) => PcmState::Running { owner: o },
-        (Some("OPEN" | "SETUP" | "PREPARED"), Some(o)) => PcmState::Open { owner: o },
+        (Some("OPEN" | "SETUP"), Some(o)) => PcmState::Setup { owner: o },
+        (Some("PREPARED"), Some(o)) => PcmState::Open { owner: o },
         (Some("XRUN"), Some(o)) => PcmState::Xrun { owner: o },
         (Some(_), Some(o)) => PcmState::Stopped { owner: o },
         _ => PcmState::Unknown,
@@ -780,6 +915,7 @@ pub fn parse_pcm_status(text: &str) -> PcmState {
 /// owner that cannot be mapped is Unknown.
 pub fn owner_to_tgid(state: PcmState, tgid: &mut dyn FnMut(u32) -> Option<u32>) -> PcmState {
     match state {
+        PcmState::Setup { owner } => tgid(owner).map_or(PcmState::Unknown, |o| PcmState::Setup { owner: o }),
         PcmState::Open { owner } => tgid(owner).map_or(PcmState::Unknown, |o| PcmState::Open { owner: o }),
         PcmState::Xrun { owner } => tgid(owner).map_or(PcmState::Unknown, |o| PcmState::Xrun { owner: o }),
         PcmState::Stopped { owner } => tgid(owner).map_or(PcmState::Unknown, |o| PcmState::Stopped { owner: o }),
@@ -794,18 +930,20 @@ pub fn parse_tgid(status: &str) -> Option<u32> {
 }
 
 /// Fold every substream of the speaker PCM into one state. The worst state
-/// wins (Unknown, then Stopped, Xrun, Running, Open, Closed), and two different
-/// owners are a foreign opener (owner 0, which never matches the plugin).
+/// wins (Unknown, then Stopped, Xrun, Running, Open, Setup, Opening, Closed),
+/// and two different owners are a foreign opener (owner 0, which never
+/// matches the plugin).
 pub fn combine(states: &[PcmState]) -> PcmState {
     fn rank(x: PcmState) -> u8 {
         match x {
             PcmState::Closed => 0,
             PcmState::Opening => 1,
-            PcmState::Open { .. } => 1,
-            PcmState::Running { .. } => 2,
-            PcmState::Xrun { .. } => 3,
-            PcmState::Stopped { .. } => 4,
-            PcmState::Unknown => 5,
+            PcmState::Setup { .. } => 2,
+            PcmState::Open { .. } => 3,
+            PcmState::Running { .. } => 4,
+            PcmState::Xrun { .. } => 5,
+            PcmState::Stopped { .. } => 6,
+            PcmState::Unknown => 7,
         }
     }
     let mut out = PcmState::Closed;
@@ -823,6 +961,7 @@ pub fn combine(states: &[PcmState]) -> PcmState {
     }
     let o = owner.unwrap_or(0);
     match out {
+        PcmState::Setup { .. } => PcmState::Setup { owner: o },
         PcmState::Open { .. } => PcmState::Open { owner: o },
         PcmState::Xrun { .. } => PcmState::Xrun { owner: o },
         PcmState::Stopped { .. } => PcmState::Stopped { owner: o },
@@ -1601,6 +1740,10 @@ mod tests {
         assert_eq!(parse_pcm_status(run), PcmState::Running { owner: 342135 });
         let prep = "state: PREPARED\nowner_pid   : 12\n";
         assert_eq!(parse_pcm_status(prep), PcmState::Open { owner: 12 });
+        for setup in ["OPEN", "SETUP"] {
+            let t = format!("state: {setup}\nowner_pid   : 12\n");
+            assert_eq!(parse_pcm_status(&t), PcmState::Setup { owner: 12 }, "{setup}");
+        }
         assert_eq!(parse_pcm_status("garbage"), PcmState::Unknown);
         for stopped in ["PAUSED", "SUSPENDED", "DISCONNECTED"] {
             let t = format!("state: {stopped}\nowner_pid   : 12\n");
@@ -1609,10 +1752,12 @@ mod tests {
         assert_eq!(parse_pcm_status("state: XRUN\nowner_pid   : 12\n"), PcmState::Xrun { owner: 12 });
         for st in [
             PcmState::Closed,
+            PcmState::Setup { owner: 6 },
             PcmState::Open { owner: 7 },
             PcmState::Xrun { owner: 9 },
             PcmState::Stopped { owner: 8 },
             PcmState::Running { owner: u32::MAX },
+            PcmState::Opening,
             PcmState::Unknown,
         ] {
             assert_eq!(PcmState::unpack(st.pack()), st);
@@ -1623,6 +1768,8 @@ mod tests {
         assert_eq!(parse_tgid(status), Some(4242));
         let mut map = |tid: u32| if tid == 4250 { Some(4242) } else { None };
         assert_eq!(owner_to_tgid(PcmState::Running { owner: 4250 }, &mut map), PcmState::Running { owner: 4242 });
+        assert_eq!(owner_to_tgid(PcmState::Setup { owner: 4250 }, &mut map), PcmState::Setup { owner: 4242 });
+        assert_eq!(owner_to_tgid(PcmState::Setup { owner: 1 }, &mut map), PcmState::Unknown);
         assert_eq!(owner_to_tgid(PcmState::Open { owner: 1 }, &mut map), PcmState::Unknown);
         assert_eq!(owner_to_tgid(PcmState::Closed, &mut map), PcmState::Closed);
         // the thread's own id never passes for the process
@@ -1640,6 +1787,11 @@ mod tests {
     fn substreams_fold_into_one_state() {
         use PcmState::*;
         assert_eq!(combine(&[Closed, Closed]), Closed);
+        assert_eq!(combine(&[Closed, Setup { owner: 5 }]), Setup { owner: 5 });
+        assert_eq!(combine(&[Opening, Setup { owner: 5 }]), Setup { owner: 5 });
+        assert_eq!(combine(&[Setup { owner: 5 }, Open { owner: 5 }]), Open { owner: 5 });
+        assert_eq!(combine(&[Setup { owner: 5 }, Open { owner: 6 }]), Open { owner: 0 });
+        assert_eq!(combine(&[Setup { owner: 5 }, Running { owner: 5 }]), Running { owner: 5 });
         assert_eq!(combine(&[Closed, Open { owner: 5 }]), Open { owner: 5 });
         assert_eq!(combine(&[Open { owner: 5 }, Running { owner: 5 }]), Running { owner: 5 });
         assert_eq!(combine(&[Running { owner: 5 }, Open { owner: 6 }]), Running { owner: 0 });
@@ -2314,5 +2466,245 @@ mod tests {
             assert!(fresh || k < 2);
         }
         assert!(!o.graph_settling());
+    }
+
+    /// A mid-stream re-prepare (`RUNNING -> [XRUN] -> SETUP -> [PREPARED] ->
+    /// RUNNING`, well past `GRANT_GRACE_WINDOW_NS`) where `snd_pcm_prepare`
+    /// blocks PipeWire's data thread for 62–200 ms: the lease stays renewed
+    /// through `Setup` and the one-shot handoff into `Open`/`Running`, and
+    /// steady-state `Running` is strict again on the first post-prepare beat.
+    #[test]
+    fn midstream_reprepare_survives_slow_prepare_without_releasing() {
+        use crate::lease::{Action, Lease};
+
+        let run = PcmState::Running { owner: PID };
+        let setup = PcmState::Setup { owner: PID };
+        let open = PcmState::Open { owner: PID };
+        let xrun = PcmState::Xrun { owner: PID };
+
+        for (with_xrun, with_open, prepare_ms) in
+            [(false, true, 65u64), (false, false, 65), (true, true, 65), (true, false, 180)]
+        {
+            let mut o = Observer::new(7, 48_000, TICK);
+            let mut lease = Lease::default();
+            let mut seq = 0u64;
+            let mut now = 1_000_000_000u64;
+            let mut mono = now;
+            let mut step = |o: &mut Observer, now: u64, beat_now: bool, pcm: PcmState| {
+                if beat_now {
+                    seq += 1;
+                    mono = now - 1_000;
+                }
+                let obs = o.observe(&mut || now, &mut E(beat(seq, 512, mono)), &mut P(pcm), &mut S(session(now)));
+                Observation { route_ok: true, amps_ok: true, ..obs }
+            };
+            // Steady playback well past GRANT_GRACE_WINDOW_NS (500 ms).
+            let mut granted = false;
+            for _ in 0..50 {
+                now += TICK;
+                let a = lease.tick(step(&mut o, now, true, run));
+                if a == Action::Renew && !granted {
+                    granted = true;
+                    o.note_grant(now);
+                }
+            }
+            assert!(lease.held());
+            // Optional XRUN tick before do_drop -> SETUP.
+            if with_xrun {
+                now += TICK;
+                assert_eq!(lease.tick(step(&mut o, now, false, xrun)), Action::Renew);
+            }
+            // snd_pcm_prepare runs in SETUP with no engine beats.
+            for k in 0..(prepare_ms / 10) {
+                now += TICK;
+                assert_eq!(
+                    lease.tick(step(&mut o, now, false, setup)),
+                    Action::Renew,
+                    "setup tick {k} ({with_xrun}, {with_open}, {prepare_ms} ms)"
+                );
+            }
+            // Optional PREPARED tick before snd_pcm_start.
+            if with_open {
+                now += TICK;
+                assert_eq!(lease.tick(step(&mut o, now, false, open)), Action::Renew, "prepared handoff");
+            }
+            // First Running tick after prepare, before the first period IRQ beat.
+            now += TICK;
+            assert_eq!(lease.tick(step(&mut o, now, false, run)), Action::Renew, "running handoff");
+            // First post-prepare beat arrives within one quantum: the 500 ms
+            // prepare allowance is gone immediately.
+            now += TICK;
+            let strict = stale_ns(512, 48_000, TICK);
+            assert_eq!(lease.tick(step(&mut o, now, true, run)), Action::Renew, "first post-prepare beat");
+            // After steady running past START_GRACE_NS, strict bound applies.
+            for _ in 0..6 {
+                now += TICK;
+                assert_eq!(lease.tick(step(&mut o, now, true, run)), Action::Renew);
+            }
+            let last_beat = now - 1_000;
+            assert!(step(&mut o, last_beat + strict, false, run).heartbeat_fresh);
+            assert!(!step(&mut o, last_beat + strict + 1, false, run).heartbeat_fresh);
+        }
+    }
+
+    /// After a slow `Setup`, `Running` never runs past the strict two-quantum
+    /// handoff bound without a post-prepare beat (so DMA stays within
+    /// `2 quanta + tick` of real start), and `Open` (`PREPARED`) expires at
+    /// `START_GRACE_NS`.
+    #[test]
+    fn prepare_handoff_keeps_running_within_strict_bound() {
+        let setup = PcmState::Setup { owner: PID };
+        let open = PcmState::Open { owner: PID };
+        let run = PcmState::Running { owner: PID };
+
+        for q in [512u64, 2048] {
+            let period = q * 1_000_000_000 / 48_000;
+            let mut o = Observer::new(7, 48_000, TICK);
+            let mut seq = 0u64;
+            let mut t = 1_000_000_000u64;
+            for _ in 0..5 {
+                t += period;
+                seq += 1;
+                o.observe(&mut || t, &mut E(beat(seq, q, t)), &mut P(run), &mut S(session(t)));
+            }
+            let last = t;
+            let old = beat(seq, q, last);
+            let at = |o: &mut Observer, now: u64, pcm: PcmState| {
+                o.observe(&mut || now, &mut E(old), &mut P(pcm), &mut S(session(now))).heartbeat_fresh
+            };
+            // 100 ms prepare in Setup (well past START_GRACE_NS at 512).
+            let mut now = last + TICK;
+            while now <= last + 100_000_000 {
+                assert!(at(&mut o, now, setup), "q={q} setup at {}", now - last);
+                now += TICK;
+            }
+            // Transitions to Running with no beat: strictly bounded by 2 quanta.
+            let run0 = now;
+            let two_quanta = stale_ns(q, 48_000, TICK) - TICK;
+            assert!(at(&mut o, run0, run), "q={q} first running tick");
+            assert!(at(&mut o, run0 + two_quanta, run), "q={q} at two_quanta");
+            assert!(!at(&mut o, run0 + two_quanta + 1, run), "q={q} past two_quanta must be stale");
+        }
+
+        // Hanging in Open (PREPARED) after Setup expires at START_GRACE_NS.
+        let mut o = Observer::new(7, 48_000, TICK);
+        let (seq, last) = steady(&mut o, run);
+        let old = beat(seq, 512, last - 1);
+        let at = |o: &mut Observer, now: u64, pcm: PcmState| {
+            o.observe(&mut || now, &mut E(old), &mut P(pcm), &mut S(session(now))).heartbeat_fresh
+        };
+        assert!(at(&mut o, last + 100_000_000, setup));
+        let prep_done = last + 110_000_000;
+        assert!(at(&mut o, prep_done, open));
+        assert!(at(&mut o, prep_done + START_GRACE_NS - 1, open));
+        assert!(!at(&mut o, prep_done + START_GRACE_NS, open));
+        // Entering Running after the Open handoff already expired stays stale.
+        assert!(!at(&mut o, prep_done + START_GRACE_NS + 1, run));
+    }
+
+    /// `Setup` cannot resurrect an already-stale beat, cannot run forever,
+    /// cannot reset its handoff by bouncing `Running -> Setup -> Running`
+    /// without a new beat, cannot cross a fault or generation change, and
+    /// cannot satisfy `graph_settle` or `after_sleep` without real beats.
+    #[test]
+    fn prepare_grace_cannot_resurrect_oscillate_or_bypass_settle() {
+        let setup = PcmState::Setup { owner: PID };
+        let open = PcmState::Open { owner: PID };
+        let run = PcmState::Running { owner: PID };
+
+        // 1. An already-stale beat entering Setup stays stale.
+        for from in [PcmState::Closed, open, run] {
+            let mut o = Observer::new(7, 48_000, TICK);
+            let (seq, last) = steady(&mut o, from);
+            let old = beat(seq, 512, last - 1);
+            let stale_t = last + stale_ns(512, 48_000, TICK) + START_GRACE_NS + TICK;
+            assert!(!o.observe(&mut || stale_t, &mut E(old), &mut P(from), &mut S(session(stale_t))).heartbeat_fresh);
+            assert!(
+                !o.observe(&mut || stale_t + TICK, &mut E(old), &mut P(setup), &mut S(session(stale_t + TICK)))
+                    .heartbeat_fresh,
+                "stale beat from {from:?} must not resurrect in Setup"
+            );
+        }
+
+        // 2. Staying in Setup forever is bounded by PREPARE_GRACE_NS.
+        {
+            let mut o = Observer::new(7, 48_000, TICK);
+            let (seq, last) = steady(&mut o, run);
+            let old = beat(seq, 512, last - 1);
+            let deadline = (last - 1) + stale_ns(512, 48_000, TICK) + PREPARE_GRACE_NS;
+            assert!(
+                o.observe(&mut || last + TICK, &mut E(old), &mut P(setup), &mut S(session(last + TICK)))
+                    .heartbeat_fresh
+            );
+            assert!(o.observe(&mut || deadline, &mut E(old), &mut P(setup), &mut S(session(deadline))).heartbeat_fresh);
+            assert!(
+                !o.observe(&mut || deadline + 1, &mut E(old), &mut P(setup), &mut S(session(deadline + 1)))
+                    .heartbeat_fresh
+            );
+        }
+
+        // 3. Bouncing Setup -> Running -> Setup -> Running without a new beat
+        //    never resets the running deadline.
+        {
+            let mut o = Observer::new(7, 48_000, TICK);
+            let (seq, last) = steady(&mut o, run);
+            let old = beat(seq, 512, last - 1);
+            let at = |o: &mut Observer, now: u64, pcm: PcmState| {
+                o.observe(&mut || now, &mut E(old), &mut P(pcm), &mut S(session(now))).heartbeat_fresh
+            };
+            assert!(at(&mut o, last + 100_000_000, setup));
+            let run0 = last + 110_000_000;
+            let two_quanta = stale_ns(512, 48_000, TICK) - TICK;
+            assert!(at(&mut o, run0, run));
+            assert!(at(&mut o, run0 + 10_000_000, setup));
+            assert!(at(&mut o, run0 + 15_000_000, run));
+            assert!(!at(&mut o, run0 + two_quanta + 1, run), "oscillating Setup/Running must not extend");
+        }
+
+        // 4. Faults, foreign owners, and engine generation changes clear it.
+        {
+            let mut base = Observer::new(7, 48_000, TICK);
+            let (seq, last) = steady(&mut base, run);
+            let old = beat(seq, 512, last - 1);
+            for (e, pcm) in [
+                (old, PcmState::Closed),
+                (old, PcmState::Unknown),
+                (old, PcmState::Stopped { owner: PID }),
+                (old, PcmState::Xrun { owner: PID }),
+                (old, PcmState::Setup { owner: PID + 1 }),
+                (EngineState { pid: PID + 1, ..old }, PcmState::Setup { owner: PID + 1 }),
+                (EngineState { valid: false, ..old }, setup),
+                (EngineState { seq: seq - 1, ..old }, setup),
+            ] {
+                let mut o = Observer::new(7, 48_000, TICK);
+                let (s, l) = steady(&mut o, run);
+                assert_eq!((s, l), (seq, last));
+                let t1 = last + 100_000_000;
+                assert!(o.observe(&mut || t1, &mut E(old), &mut P(setup), &mut S(session(t1))).heartbeat_fresh);
+                o.observe(&mut || t1 + TICK, &mut E(e), &mut P(pcm), &mut S(session(t1 + TICK)));
+                assert!(
+                    !o.observe(&mut || t1 + 2 * TICK, &mut E(old), &mut P(run), &mut S(session(t1 + 2 * TICK)))
+                        .heartbeat_fresh,
+                    "{e:?}, {pcm:?}"
+                );
+            }
+        }
+
+        // 5. During graph_settle or after_sleep, sitting in Setup without beats
+        //    never satisfies the settle window.
+        {
+            let mut o = Observer::new(7, 48_000, TICK);
+            let (seq, last) = steady(&mut o, run);
+            let old = beat(seq, 512, last - 1);
+            o.note_fault_release(&Observation { heartbeat_fresh: false, ..Observation::default() });
+            for k in 1..40u64 {
+                let t = last + k * TICK;
+                assert!(
+                    !o.observe(&mut || t, &mut E(old), &mut P(setup), &mut S(session(t))).heartbeat_fresh,
+                    "graph_settle satisfied without beats at tick {k}"
+                );
+            }
+            assert!(o.graph_settling());
+        }
     }
 }
