@@ -638,7 +638,12 @@ fn main() {
                             exit(1);
                         }
                     }
-                    Err(e) => diags.from_error("mechanisms", &e),
+                    Err(e) => {
+                        diags.from_error("mechanisms", &e);
+                        if a.json {
+                            println!("{}", serde_json::to_string_pretty(&diags).unwrap());
+                        }
+                    }
                 }
             } else if a.cmd == "plan" {
                 match aurora_speaker_tuning::voicing::topology::plan(&t) {
