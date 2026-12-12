@@ -6,8 +6,9 @@ the rendered audio, the public meters and lsm2's own debug logs (LSMv2EnableLogg
 
 A case is a dict:
   name     lsm2-law-* or atsp-law-*
-  unit     "lsm2" (AID44 strip, propstrip 6632 + 64004, run-time 64008) or "atsp"
-  aid      atsp AID (default 3)
+  unit     "lsm2" or "atsp"
+  aid      AID for the strip and its properties (default 44 for lsm2, 3 for atsp)
+  ch       lsm2 stream width (default 2). Set ch=4 for a four-channel case.
   gen      callable(n_ch) -> float32 array (frames, ch); written to SIG at run time
   params   ["ID=VALUE" ...] global-scope parameters, set before and after Initialize
   cfprops  extra ["ID=fixture.json" ...] (cal/); lsm2 also gets cal/runtime-lsm2.json
@@ -16,7 +17,7 @@ A case is a dict:
 
 Each case directory under OUT holds run.out.f32.gz, run.state.csv.gz, trace.jsonl.gz,
 run.meta.json and, for lsm2, lsm2.npz with the decoded controller logs:
-  frame[k,16], power[k,97], thermal[k,11] and (when logged) signal[k,2561].
+  frame[k,5*ch+5], thermal[k,5*ch], power and (when logged) signal.
 Everything is Apple-derived output: the directory is mode 700 and never committed.
 
   capture_lsm2atsp_laws.py OUT CASES.py [case-substring ...]
@@ -58,12 +59,19 @@ def _npz_logs(d, keep_signal=True):
 def run_case(c, outroot, force=False):
     unit = c["unit"]
     aid = c.get("aid", 44 if unit == "lsm2" else 3)
-    nch = 2 if unit == "lsm2" else ce.atsp_channels(aid)
+    if unit == "lsm2":
+        nch = c.get("ch", capture.CH[unit])
+        # Validate against rig_host.m MAXCH before replacing a previous capture.
+        if type(nch) is not int or not 1 <= nch <= 8:
+            raise ValueError(f"{c['name']}: invalid channel count {nch!r}")
+    else:
+        nch = ce.atsp_channels(aid)
     q = c.get("q", 512)
     d = os.path.abspath(os.path.join(outroot, c["name"]))
     sig = os.path.join(SIG, f"{c['name']}.{nch}ch.f32")
     x = np.ascontiguousarray(c["gen"](nch), dtype=np.float32)
-    assert x.ndim == 2 and x.shape[1] == nch, x.shape
+    if x.ndim != 2 or x.shape[1] != nch:
+        raise ValueError(f"{c['name']}: expected {nch} channels, got shape {x.shape}")
     x.tofile(sig)
     os.chmod(sig, 0o600)
     env = dict(os.environ, DYLD_INSERT_LIBRARIES=os.path.join(BIN, "prefshim.dylib"),
@@ -76,7 +84,7 @@ def run_case(c, outroot, force=False):
     cc.pop("gen")
     runtime_file, cfprops = capture.resolve_cfprops(cc, use_runtime=(unit == "lsm2"))
     if unit == "lsm2":
-        props, paths = capture.propstrip_props("lsm2")
+        props, paths = ce.propstrip(unit, aid)
         for pr in props:
             args += ["--prop", pr]
         for pr in paths:
@@ -100,7 +108,8 @@ def run_case(c, outroot, force=False):
     t0 = time.time()
     while True:
         rc, out, err, pid = capture.run_host(args + (["--pace", str(pace)] if pace else []), env, d)
-        open(os.path.join(d, "host.log"), "w").write(out + err)
+        with open(os.path.join(d, "host.log"), "w") as f:
+            f.write(out + err)
         if rc:
             raise RuntimeError(f"{c['name']}: rig_host rc={rc}: {err[-400:]}")
         logs = os.listdir(os.path.join(d, "logs"))
@@ -111,15 +120,15 @@ def run_case(c, outroot, force=False):
         pace /= 2.5
         for f in logs:
             os.unlink(os.path.join(d, "logs", f))
-    meta = json.load(open(os.path.join(d, "run.meta.json")))
+    with open(os.path.join(d, "run.meta.json")) as f:
+        meta = json.load(f)
     capture.check_host(c["name"], meta, len(x))
     meta.update(case=cc, aid=aid, host_pid=pid, pace=pace, wall_s=round(time.time() - t0, 2),
                 runtime_file=runtime_file, cfprops=cfprops)
-    json.dump(meta, open(os.path.join(d, "run.meta.json"), "w"), indent=1, default=str)
     # schema trace (the shared writers), then compact storage
     old_sig = capture.SIG
     if unit == "lsm2":
-        capture.write_trace(d, cc, meta)
+        capture.write_trace(d, dict(cc, ch=nch), meta)
         _npz_logs(d, c.get("keep_signal", True))
     else:
         ce.write_trace(d, dict(cc, aid=aid), meta)
@@ -129,7 +138,8 @@ def run_case(c, outroot, force=False):
         ce.gz(os.path.join(d, f))
     # the key is written last: an interrupted case is never taken as cached
     meta["inputs_sha256"] = key
-    json.dump(meta, open(os.path.join(d, "run.meta.json"), "w"), indent=1, default=str)
+    with open(os.path.join(d, "run.meta.json"), "w") as f:
+        json.dump(meta, f, indent=1, default=str)
     for root, dirs, files in os.walk(d):
         for f in files:
             os.chmod(os.path.join(root, f), 0o600)
