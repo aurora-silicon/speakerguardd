@@ -227,6 +227,64 @@ fn cli_lsm2_mitigation_disabled_reports_mechanism_and_refuses_compile() {
 }
 
 #[test]
+fn cli_lsm2_out_of_range_bank_keeps_independent_refusals() {
+    let files = lsm2_files(|m| {
+        m.insert(id::controller(id::C_USE_FAST_PEAK), 1.0);
+        m.insert(id::CH_TUNING, 3.0);
+        m.remove(&id::channel(0, id::CH_POWER_AMP_MODEL));
+        // The other channels still use bank 0.
+        m.insert(id::thermal(0, id::T_ENABLE), 0.0);
+    });
+    let dir = scratch("m-cli-lsm2-bank");
+    write_dir(&dir, &files, &manifest_json(&files, "25G83"));
+    let bin = env!("CARGO_BIN_EXE_aurora-speaker-tuning");
+    let out = std::process::Command::new(bin).args(["mechanisms", "--json"]).arg(&dir).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let expected = [
+        "UseFastPeakSampleControl",
+        "Ch0Tuning selects bank 3 instead of 0",
+        "channel 0 lacks saved PowerAmpModel",
+        "thermal bank 0 disabled",
+    ];
+    assert_eq!(parsed["mechanisms"], serde_json::json!(expected));
+
+    let blob = dir.join("out.bin");
+    let comp = std::process::Command::new(bin)
+        .args(["compile", "--board", "j413", "--unit-id", &test_unit()])
+        .arg(&dir)
+        .arg("-o")
+        .arg(&blob)
+        .output()
+        .unwrap();
+    assert_eq!(comp.status.code(), Some(1));
+    assert!(!blob.exists());
+    let stderr = String::from_utf8_lossy(&comp.stderr);
+    for want in expected {
+        assert!(stderr.contains(want), "missing {want}: {stderr}");
+    }
+}
+
+#[test]
+fn cli_lsm2_malformed_selector_returns_json_diagnostics() {
+    let files = lsm2_files(|m| {
+        m.insert(id::CH_TUNING, 0.5);
+    });
+    let dir = scratch("m-cli-lsm2-selector");
+    write_dir(&dir, &files, &manifest_json(&files, "25G83"));
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_aurora-speaker-tuning"))
+        .args(["mechanisms", "--json"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(parsed["items"].as_array().unwrap().iter().any(|d| {
+        d["code"] == "mechanisms" && d["message"].as_str().unwrap().contains("ChTuning 0.5 is not a selector")
+    }));
+}
+
+#[test]
 fn lsm2_guarded_reports_non_passive_admittance_lr2() {
     let companion = aurora_speaker_tuning::lsid::Companion {
         box_name: "lsid".to_owned(),
@@ -272,11 +330,21 @@ fn lsm2_guarded_reports_non_passive_admittance_lr2() {
         m.insert(id::model(id::MANAGER_DISPLACEMENT, 2, id::M_ENABLE_RES2), 1.0);
     });
     let mut t_bank = load(&files_bank, "m-lsm2-bank-vs-type");
-    t_bank.lsid = Some(companion);
+    t_bank.lsid = Some(companion.clone());
     let rep = mechanisms::unsupported(&t_bank).unwrap();
     assert!(rep.contains(&"thermal bank 2 disabled".to_owned()), "{rep:?}");
     assert!(rep.contains(&"bank 2 displacement resonator 2".to_owned()), "{rep:?}");
     assert!(!rep.iter().any(|s| s.contains("bank 1")), "{rep:?}");
+
+    let files = lsm2_files(|m| {
+        for base_id in sgv2_core::lsm2::companion::base_ids() {
+            m.entry(base_id).or_insert(0.0);
+        }
+        m.insert(id::CH_TUNING, 3.0);
+    });
+    let mut invalid = load(&files, "m-lsm2-guarded-bank");
+    invalid.lsid = Some(companion);
+    assert_eq!(mechanisms::unsupported(&invalid).unwrap(), vec!["Ch0Tuning selects bank 3 (max 2)"]);
 }
 
 #[test]

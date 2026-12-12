@@ -1124,8 +1124,8 @@ fn static_lsid_lanes_resolve_thermal_and_models_from_tuning_bank() {
 
     let (mut unit, _) = released(&guarded);
     let params = *unit.params();
-    for c in 0..4 {
-        let b = tunings[c] as usize;
+    for (c, &bank) in tunings.iter().enumerate() {
+        let b = bank as usize;
         let cp = params.ch[c];
         let (rv, tv, rm, tm, amb) = bank_thermal[b];
         let (rdc, bl, mms_g, rms, kms) = bank_model[b];

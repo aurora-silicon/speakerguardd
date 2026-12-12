@@ -171,23 +171,14 @@ fn collect_lsm2_base(
     let mut selected_amp_model = None;
     for c in 0..n as u32 {
         let bank = whole(id::CH_TUNING + c, "ChTuning")?;
-        if bank > 2 {
-            return Err(bad(format!("Ch{c}Tuning {bank} is not a bank 0..=2")));
-        }
-        if bank != 0 && !(static_release && bank <= 2) {
-            let msg = if static_release {
-                format!("Ch{c}Tuning selects bank {bank} (max 2)")
-            } else {
-                format!("Ch{c}Tuning selects bank {bank} instead of 0")
-            };
-            push_unique(out, msg);
+        if !static_release && bank != 0 {
+            push_unique(out, format!("Ch{c}Tuning selects bank {bank} instead of 0"));
+        } else if bank > 2 {
+            push_unique(out, format!("Ch{c}Tuning selects bank {bank} (max 2)"));
         }
         let ty = whole(id::CH_SPEAKER_TYPE + c, "ChSpeakerType")?;
         if ty > 2 {
             return Err(bad(format!("Ch{c}SpeakerType {ty} is not a type A/B/C")));
-        }
-        if get(id::thermal(bank, id::T_ENABLE))? == 0.0 {
-            push_unique(out, format!("thermal bank {bank} disabled"));
         }
         let model_key = id::channel(c, id::CH_POWER_AMP_MODEL);
         if g.get(model_key).is_none() {
@@ -207,6 +198,14 @@ fn collect_lsm2_base(
                     push_unique(out, format!("amplifier model {model} enables its {rail} rail"));
                 }
             }
+        }
+        // The amplifier selector above is per channel. Only the thermal
+        // and model fields below require a valid bank to form a saved ID.
+        if bank > 2 {
+            continue;
+        }
+        if get(id::thermal(bank, id::T_ENABLE))? == 0.0 {
+            push_unique(out, format!("thermal bank {bank} disabled"));
         }
         for (m, manager) in [
             (id::MANAGER_ADMITTANCE, "admittance"),
