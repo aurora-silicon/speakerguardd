@@ -22,17 +22,18 @@ spec.loader.exec_module(rig)
 
 
 class SineWindows(unittest.TestCase):
-    def compare(self, split, seconds=0.04, **options):
-        # Both renderers pass through the same samples, except that the
-        # reference halves channel 1 for the first 10 ms of every program.
+    def compare(self, split, seconds=0.04, quieter="reference", **options):
+        # Halve channel 1 for the first 10 ms on just one side.
         def render(cmd, **kwargs):
             if cmd[0] == "reference":
-                samples = np.fromfile(cmd[cmd.index("--in") + 1], "<f4").reshape(-1, 2)
-                samples[:rig.FS // 100, 1] *= 0.5
-                samples.tofile(cmd[cmd.index("--out") + 1])
+                src, dst = cmd[cmd.index("--in") + 1], cmd[cmd.index("--out") + 1]
             else:
                 self.assertEqual(cmd[0], "candidate")
-                Path(cmd[-1]).write_bytes(Path(cmd[-2]).read_bytes())
+                src, dst = cmd[-2:]
+            samples = np.fromfile(src, "<f4").reshape(-1, 2)
+            if cmd[0] == quieter:
+                samples[:rig.FS // 100, 1] *= 0.5
+            samples.tofile(dst)
             return subprocess.CompletedProcess(cmd, 0)
 
         with tempfile.TemporaryDirectory() as work, patch.object(rig.subprocess, "run", render), \
@@ -64,12 +65,35 @@ class SineWindows(unittest.TestCase):
                 self.assertEqual(report["summary"]["over"], 1)
                 self.assertEqual(status, 1)
 
+    def test_quieter_onset_is_reported_without_failing_the_excess_check(self):
+        for split in (False, True):
+            with self.subTest(split=split):
+                status, report = self.compare(split, quieter="candidate")
+                sine, pink = report["rows"]
+                self.assertEqual(sine["diff_db"], [0, 0])
+                self.assertEqual(sine["window_diff_db"], [0, 0])
+                self.assertAlmostEqual(report["summary"]["min_diff_db"], -6.0206, places=4)
+                self.assertEqual(sine["window_min_diff_db"][0], 0)
+                self.assertAlmostEqual(sine["window_min_diff_db"][1], -6.0206, places=4)
+                self.assertEqual(pink["window_min_diff_db"], pink["diff_db"])
+                self.assertEqual(report["summary"]["over"], 0)
+                self.assertEqual(status, 0)
+
     def test_windows_below_floor_are_ignored(self):
         for split in (False, True):
             with self.subTest(split=split):
                 status, report = self.compare(split, window_floor_db=-1)
                 self.assertEqual(status, 0)
                 self.assertEqual(report["rows"][0]["window_diff_db"], [0, 0])
+                self.assertEqual(report["rows"][0]["window_min_diff_db"], [0, 0])
+                self.assertEqual(report["summary"]["min_diff_db"], 0)
+
+    def test_quieter_onset_below_reference_floor_is_excluded(self):
+        for split in (False, True):
+            with self.subTest(split=split):
+                status, report = self.compare(split, quieter="candidate", window_floor_db=-1)
+                self.assertEqual(status, 0)
+                self.assertEqual(report["rows"][0]["window_min_diff_db"], [0, 0])
                 self.assertEqual(report["summary"]["min_diff_db"], 0)
 
     def test_short_render_uses_nonzero_steady_difference(self):
@@ -79,6 +103,7 @@ class SineWindows(unittest.TestCase):
                 sine = report["rows"][0]
                 self.assertAlmostEqual(sine["diff_db"][1], 6.0206, places=4)
                 self.assertEqual(sine["window_diff_db"], sine["diff_db"])
+                self.assertEqual(sine["window_min_diff_db"], sine["diff_db"])
                 self.assertEqual(status, 1)
 
 
