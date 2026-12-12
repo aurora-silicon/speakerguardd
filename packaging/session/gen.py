@@ -393,6 +393,11 @@ def voicing_conf(m, c, w, spatial=False):
                priority.session = 1000
                node.loop.name = "{SPEAKER_LOOP_NAME}"
                node.loop.class = "{SPEAKER_LOOP_CLASS}"
+               # Match the protect stage across brief driver changes (#193).
+               # Pausing either stream flushes it, and a playback pause
+               # also resets the filter graph. Keep the negotiated quantum.
+               node.lock-quantum = true
+               node.pause-on-idle = false
                sgv2.stage = "voicing-pre"
                sgv2.machine = "{m}"{spatial_prop}
            }}
@@ -404,6 +409,7 @@ def voicing_conf(m, c, w, spatial=False):
                audio.position = {aux(amps)}
                node.loop.name = "{SPEAKER_LOOP_NAME}"
                node.loop.class = "{SPEAKER_LOOP_CLASS}"
+               node.pause-on-idle = false
                node.passive = true
                stream.dont-remix = true
                channelmix.disable = true

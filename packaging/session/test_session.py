@@ -1210,6 +1210,25 @@ class Generated(unittest.TestCase):
                     voicing = text.split(f'node.name = "sgv2.voicing.{m}"', 1)[1].split("}", 1)[0]
                     self.assertIn(f"node.force-rate = {c['rate']}", voicing)
 
+    def test_voicing_keeps_its_filters_across_idle_without_driving_the_amps(self):
+        for m in gen.machines():
+            c, w = voiced(m)
+            conf = gen.pipewire_conf(m, c, w, voicing_pre=True)
+            mods = self.voicing_modules(conf)
+            self.assertTrue(mods, m)
+            for mod in mods:
+                capture = mod.split("capture.props = {", 1)[1].split("}", 1)[0]
+                playback = mod.split("playback.props = {", 1)[1].split("}", 1)[0]
+                self.assertIn("node.lock-quantum = true", capture, m)
+                self.assertIn("node.pause-on-idle = false", capture, m)
+                self.assertIn("node.pause-on-idle = false", playback, m)
+                self.assertIn("node.passive = true", playback, m)
+            # Both sinks still pause when the helper unlinks them.
+            for sink in ("speaker", "hold"):
+                name = gen.names(m)[sink]
+                props = conf.split(f'node.name              = "{name}"', 1)[1].split("}", 1)[0]
+                self.assertRegex(props, r"node\.pause-on-idle\s*=\s*true", m)
+
     def test_the_protect_stage_runs_only_while_fed_or_linked_and_the_hold_has_no_device(self):
         # No always-process: with nothing playing the stage and the voicing
         # stop. Its output is not passive, so a link to the amps or to the
