@@ -30,7 +30,7 @@ ExecStartPre=/usr/lib/speakerguardd-k114/speakerguardd-k114-sense
 ExecStartPre=/bin/sh -c 'i=0; while [ $$i -lt 60 ]; do /usr/bin/amixer -c AppleK114 cset name="Speaker Protection Interface" 0 >/dev/null 2>&1 && { /usr/bin/logger -t speakerguardd-k114 "Speaker Volume Unlock interface selected"; exit 0; }; i=$$((i+1)); sleep 1; done; /usr/bin/logger -t speakerguardd-k114 "could not select the interface in 60s"; exit 1'
 # The udev rule starts this unit when the K114's sense PCM appears; the daemon
 # also waits for the card, and binds only the K114's card.
-ExecStart=/usr/lib/speakerguardd-k114/speakerguardd -c /usr/share/speakerguardd-k114 -C AppleK114 --wait-for-card 30
+ExecStart=/usr/bin/speakerguardd -c /usr/share/speakerguardd-k114 -C AppleK114 --wait-for-card 30
 UMask=0066
 # Time the daemon is held up is bounded only by the card's 250 ms lease: run
 # ahead of normal tasks (below PipeWire's audio threads, 83-88), keep every
