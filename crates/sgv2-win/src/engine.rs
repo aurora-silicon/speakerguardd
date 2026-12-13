@@ -103,6 +103,7 @@ impl Scratch {
 pub struct WindowsEngine {
     unit: LoadedUnit,
     prestage: Option<Box<PreStage>>,
+    prestage_from_tuning: bool,
     voicing: Option<Box<Chain>>,
     channels: usize,
     sample_rate: u32,
@@ -129,6 +130,7 @@ impl WindowsEngine {
         let mut engine = WindowsEngine {
             unit: LoadedUnit::FailSafe(FailSafe::new(UnitKind::Atsp, Health::NO_PARAMS)),
             prestage: None,
+            prestage_from_tuning: false,
             voicing: None,
             channels: ch,
             sample_rate,
@@ -166,7 +168,7 @@ impl WindowsEngine {
             return engine;
         }
 
-        let Some(prestage) = Self::build_prestage(raw, sample_rate) else {
+        let Some((prestage, prestage_from_tuning)) = Self::build_prestage(raw, sample_rate) else {
             engine.load_error = Some(LoadError::PreStage);
             return engine;
         };
@@ -189,6 +191,7 @@ impl WindowsEngine {
 
         engine.unit = unit;
         engine.prestage = Some(prestage);
+        engine.prestage_from_tuning = prestage_from_tuning;
         engine.voicing = voicing;
         engine.params_crc = engine_crc;
         engine.load_error = None;
@@ -216,9 +219,10 @@ impl WindowsEngine {
     }
 
     #[inline(never)]
-    fn build_prestage(raw: &[u8], sample_rate: u32) -> Option<Box<PreStage>> {
+    fn build_prestage(raw: &[u8], sample_rate: u32) -> Option<(Box<PreStage>, bool)> {
         let pre_params = blob::prestage(raw, f64::from(sample_rate)).ok()?;
-        Some(Box::new(PreStage::new(pre_params)))
+        let from_tuning = pre_params.from_tuning();
+        Some((Box::new(PreStage::new(pre_params)), from_tuning))
     }
 
     #[inline(never)]
@@ -388,6 +392,19 @@ impl WindowsEngine {
                 false
             }
         } else if let Some(pre) = &mut self.prestage {
+            // On 4-channel quad speaker arrays (e.g. J813 LW/RW/LT/RT), Windows
+            // audiodg.exe delivers stereo app mixes on FL/FR with BL/BR zeroed.
+            // Mirror L/R into lanes 2/3 before per-lane crossover filtering so
+            // tweeters receive their high-passed band rather than silence.
+            if ch == 4 && self.prestage_from_tuning {
+                let rear_silent = self.scratch.in_buf[2][..n].iter().all(|&v| v == 0.0)
+                    && self.scratch.in_buf[3][..n].iter().all(|&v| v == 0.0);
+                if rear_silent {
+                    let [b0, b1, b2, b3, ..] = &mut self.scratch.in_buf;
+                    b2[..n].copy_from_slice(&b0[..n]);
+                    b3[..n].copy_from_slice(&b1[..n]);
+                }
+            }
             let mut in_slices: [&mut [f32]; MAX_CHANNELS] = {
                 let [b0, b1, b2, b3, b4, b5, b6, b7] = &mut self.scratch.in_buf;
                 [

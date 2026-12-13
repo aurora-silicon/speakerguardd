@@ -237,7 +237,9 @@ mod tests {
     use crate::lease::Observation;
     use crate::machine::Machine;
     use crate::supervise::{Event, Expect, Fatal, Supervisor};
-    use sgv2_win::ioctl::{NtasiMcaSgv2AmpStatus, NtasiMcaSgv2AtspProvision, NtasiMcaSgv2LeaseResp};
+    use sgv2_win::ioctl::{
+        NtasiMcaSgv2AmpStatus, NtasiMcaSgv2AtspProvision, NtasiMcaSgv2LeaseResp, NtasiMcaSgv2ProfileProvision,
+    };
 
     struct MockDevice {
         info: NtasiMcaSgv2Info,
@@ -307,6 +309,11 @@ mod tests {
         }
         fn provision_atsp(&mut self, _prov: &NtasiMcaSgv2AtspProvision) -> Result<(), DeviceError> {
             self.info.atsp_provisioned = 1;
+            Ok(())
+        }
+        fn provision_profile(&mut self, prov: &NtasiMcaSgv2ProfileProvision) -> Result<(), DeviceError> {
+            self.info.atsp_provisioned = 1;
+            self.info.provisioned_crc = prov.params_crc;
             Ok(())
         }
         fn set_crossover(&mut self, declared: bool) -> Result<(), DeviceError> {

@@ -28,7 +28,9 @@ use sgv2_supervisor::thermal::{self, Persisted};
 use sgv2_supervisor::win_kernel::{amp_family, WindowsKernel, WINDOWS_LEASE_MS, WINDOWS_ROUTE};
 use sgv2_win::apo::CLSID_AURORA_SGV2_APO_STR;
 use sgv2_win::ioctl::win32::AppleMcaDevice;
-use sgv2_win::ioctl::{build_atsp_provision_from_blob, DeviceError, NtasiMcaSgv2Info, Sgv2Device};
+use sgv2_win::ioctl::{
+    build_atsp_provision_from_blob, build_profile_provision_from_blob, DeviceError, NtasiMcaSgv2Info, Sgv2Device,
+};
 use sgv2_win::page::{
     boottime_ns, mono_ns, EnginePage, DEFAULT_DATA_DIR, DEFAULT_ENGINE_PAGE_PATH, DEFAULT_PARAMS_PATH,
     DEFAULT_THERMAL_PATH, DEFAULT_TUNING_DIRS, LAYOUT, MAGIC, WINDOWS_ESP_ROOTS,
@@ -811,6 +813,23 @@ fn cmd_provision(args: &[String]) -> i32 {
             return EX_CONFIG;
         }
         let _ = dev.release_lease();
+    } else {
+        let prov = match build_profile_provision_from_blob(&blob) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("speakerguardd provision: build profile provision failed: {e}");
+                return EX_CONFIG;
+            }
+        };
+        if let Err(e) = dev.acquire() {
+            eprintln!("speakerguardd provision: SGV2_ACQUIRE failed: {e:?}");
+            return EX_UNAVAILABLE;
+        }
+        if let Err(e) = dev.provision_profile(&prov) {
+            eprintln!("speakerguardd provision: SGV2_PROVISION_PROFILE failed: {e:?}");
+            return EX_CONFIG;
+        }
+        let _ = dev.release_lease();
     }
 
     println!(
@@ -951,7 +970,10 @@ fn run_supervisor(opts: &RunOpts) -> i32 {
         return EX_UNAVAILABLE;
     }
 
-    // Provision kernel ATSP from the verified blob if this board runs ATSP.
+    // Provision kernel protection profile from the verified blob.
+    // ATSP boards (e.g. J313) receive full thermal parameters for in-kernel
+    // AppleAtspCore; LSM2/SPP3 boards (e.g. J813) register their verified
+    // profile binding and MUST run with live sgv2_apo.dll DSP protection.
     if hdr.unit == UnitKind::Atsp as u32 {
         let prov = match build_atsp_provision_from_blob(&blob) {
             Ok(p) => p,
@@ -964,7 +986,20 @@ fn run_supervisor(opts: &RunOpts) -> i32 {
             eprintln!("speakerguardd: SGV2_PROVISION_ATSP failed: {e:?}");
             return EX_CONFIG;
         }
+    } else {
+        let prov = match build_profile_provision_from_blob(&blob) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("speakerguardd: build profile provision failed: {e}");
+                return EX_CONFIG;
+            }
+        };
+        if let Err(e) = dev.provision_profile(&prov) {
+            eprintln!("speakerguardd: SGV2_PROVISION_PROFILE failed: {e:?}");
+            return EX_CONFIG;
+        }
     }
+    let effective_require_apo = opts.require_apo || hdr.unit != UnitKind::Atsp as u32;
 
     let from_tuning = sgv2_core::blob::prestage(&blob, f64::from(hdr.sample_rate))
         .map(|p| p.from_tuning())
@@ -1005,7 +1040,7 @@ fn run_supervisor(opts: &RunOpts) -> i32 {
 
     eprintln!(
         "speakerguardd: running on board={board_str} amps={} muted={} require_apo={} lease={}ms crc={:#010x}",
-        info.amp_count, opts.muted, opts.require_apo, opts.lease_ms, engine_crc
+        info.amp_count, opts.muted, effective_require_apo, opts.lease_ms, engine_crc
     );
 
     let start = Instant::now();
@@ -1056,7 +1091,7 @@ fn run_supervisor(opts: &RunOpts) -> i32 {
         }
 
         let stream_demand = kernel.last_info().is_some_and(|i| i.stream_demand != 0);
-        let heartbeat_ok = if opts.require_apo && stream_demand { apo_fresh } else { true };
+        let heartbeat_ok = if effective_require_apo && stream_demand { apo_fresh } else { true };
         let plugin_ok = apo_crc_ok && apo_health_ok;
 
         let obs = Observation {
@@ -1503,7 +1538,10 @@ fn attach_or_detach_device_classes(attach: bool) -> usize {
             }
             idx += 1;
             let iface_name = String::from_utf16_lossy(&name_buf[..(cch as usize).min(name_buf.len())]);
-            if !iface_name.to_ascii_lowercase().contains("ntas0080") {
+            let iface_lower = iface_name.to_ascii_lowercase();
+            let is_mca = iface_lower.contains("ntas0080");
+            let is_aop = iface_lower.contains("aura8157") || iface_lower.contains("ntas0081");
+            if !is_mca && !is_aop {
                 continue;
             }
             // Enumerate reference-string subkeys (e.g. `#Apple Internal Speakers`, `#...`).
@@ -1534,6 +1572,13 @@ fn attach_or_detach_device_classes(attach: bool) -> usize {
                 ridx += 1;
                 let ref_name = String::from_utf16_lossy(&rbuf[..(rcch as usize).min(rbuf.len())]);
                 if !ref_name.starts_with('#') {
+                    continue;
+                }
+                let ref_lower = ref_name.to_ascii_lowercase();
+                if is_aop && !ref_lower.contains("speaker") {
+                    continue;
+                }
+                if ref_lower.contains("headphone") || ref_lower.contains("microphone") {
                     continue;
                 }
                 let fx0_path = format!(r"{iface_path}\{ref_name}\Device Parameters\FX\0");
@@ -1594,21 +1639,31 @@ fn attach_or_detach_mmdevices(attach: bool) -> usize {
         let props_path = format!(r"{MMDEVICES_RENDER_KEY}\{ep_id}\Properties");
         let is_apple_speakers = reg_open(HKEY_LOCAL_MACHINE, &props_path, KEY_READ)
             .map(|pk| {
-                let fields = [
-                    reg_query_sz(pk, PKEY_DEVICE_FRIENDLY_NAME).unwrap_or_default().to_ascii_lowercase(),
-                    reg_query_sz(pk, PKEY_DEVICE_FULL_NAME).unwrap_or_default().to_ascii_lowercase(),
-                    reg_query_sz(pk, PKEY_DEVICE_DESC).unwrap_or_default().to_ascii_lowercase(),
-                    reg_query_sz(pk, PKEY_DEVICE_IFACE_NAME).unwrap_or_default().to_ascii_lowercase(),
-                    reg_query_sz(pk, PKEY_ENDPOINT_DEVINST).unwrap_or_default().to_ascii_lowercase(),
-                ];
+                let fn_name = reg_query_sz(pk, PKEY_DEVICE_FRIENDLY_NAME).unwrap_or_default().to_ascii_lowercase();
+                let full_name = reg_query_sz(pk, PKEY_DEVICE_FULL_NAME).unwrap_or_default().to_ascii_lowercase();
+                let desc = reg_query_sz(pk, PKEY_DEVICE_DESC).unwrap_or_default().to_ascii_lowercase();
+                let iface = reg_query_sz(pk, PKEY_DEVICE_IFACE_NAME).unwrap_or_default().to_ascii_lowercase();
+                let devinst = reg_query_sz(pk, PKEY_ENDPOINT_DEVINST).unwrap_or_default().to_ascii_lowercase();
                 // SAFETY: closing opened registry handle.
                 unsafe { RegCloseKey(pk) };
-                fields.iter().any(|s| {
-                    s.contains("apple internal speakers")
-                        || s.contains("apple mca")
-                        || s.contains("ntas0080")
-                        || s.contains("apple speaker")
-                })
+                // Check endpoint-specific fields only (`fn_name` and `devinst`), never the parent
+                // adapter name/description (`desc`, `iface`, `full_name`), which on multi-circuit
+                // AppleAopAudio mentions microphones and headphone jack for every endpoint.
+                let endpoint_id_fields = [&fn_name, &devinst];
+                let is_non_speaker = endpoint_id_fields
+                    .iter()
+                    .any(|s| s.contains("headphone") || s.contains("microphone"));
+                let is_aop_speaker = (devinst.contains("aura8157") || devinst.contains("ntas0081"))
+                    && endpoint_id_fields.iter().any(|s| s.contains("speaker"));
+                let is_mca_or_named_speaker = [&fn_name, &full_name, &desc, &iface, &devinst]
+                    .iter()
+                    .any(|s| {
+                        s.contains("apple internal speakers")
+                            || s.contains("apple mca")
+                            || s.contains("ntas0080")
+                            || s.contains("apple speaker")
+                    });
+                !is_non_speaker && (is_aop_speaker || is_mca_or_named_speaker)
             })
             .unwrap_or(false);
         if !is_apple_speakers {

@@ -39,6 +39,12 @@ pub const IOCTL_NTASI_MCA_SGV2_RENEW_LEASE: u32 =
     ctl_code(NTASI_MCA_DEVICE_TYPE, 0x814, METHOD_BUFFERED, FILE_WRITE_ACCESS);
 pub const IOCTL_NTASI_MCA_SGV2_RELEASE_LEASE: u32 =
     ctl_code(NTASI_MCA_DEVICE_TYPE, 0x815, METHOD_BUFFERED, FILE_WRITE_ACCESS);
+pub const IOCTL_NTASI_MCA_SGV2_PROVISION_PROFILE: u32 =
+    ctl_code(NTASI_MCA_DEVICE_TYPE, 0x816, METHOD_BUFFERED, FILE_WRITE_ACCESS);
+
+pub const NTASI_MCA_SGV2_UNIT_ATSP: u32 = 1;
+pub const NTASI_MCA_SGV2_UNIT_SPP3: u32 = 2;
+pub const NTASI_MCA_SGV2_UNIT_LSM2: u32 = 3;
 
 pub const NTASI_MCA_SGV2_VERSION: u32 = 1;
 pub const NTASI_MCA_SGV2_MAX_AMPS: usize = 6;
@@ -64,6 +70,10 @@ pub struct Guid {
 
 pub const GUID_DEVINTERFACE_APPLE_MCA_AUDIO: Guid =
     Guid { data1: 0x6c1f_37e0, data2: 0x2c9a, data3: 0x4b3e, data4: [0x9d, 0x1a, 0x51, 0xa4, 0xe0, 0xc6, 0xa5, 0x01] };
+
+/// `{5b7e0a92-1c48-4f3d-9a6f-2b8d5c0e7f21}` — `GUID_DEVINTERFACE_APPLE_AOP_AUDIO`.
+pub const GUID_DEVINTERFACE_APPLE_AOP_AUDIO: Guid =
+    Guid { data1: 0x5b7e_0a92, data2: 0x1c48, data3: 0x4f3d, data4: [0x9a, 0x6f, 0x2b, 0x8d, 0x5c, 0x0e, 0x7f, 0x21] };
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -193,6 +203,18 @@ pub struct NtasiMcaSgv2AtspProvision {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NtasiMcaSgv2ProfileProvision {
+    pub version: u32,
+    pub size: u32,
+    pub board: [u8; NTASI_MCA_SGV2_BOARD_LEN],
+    pub params_crc: u32,
+    pub unit_kind: u32,
+    pub channels: u32,
+    pub sample_rate: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct NtasiMcaSgv2CrossoverReq {
     pub version: u32,
     pub size: u32,
@@ -227,6 +249,7 @@ const _: () = assert!(core::mem::size_of::<NtasiMcaSgv2AmpStatus>() == 48);
 const _: () = assert!(core::mem::size_of::<NtasiMcaSgv2Info>() == 496);
 const _: () = assert!(core::mem::size_of::<NtasiMcaSgv2AtspSlot>() == 48);
 const _: () = assert!(core::mem::size_of::<NtasiMcaSgv2AtspProvision>() == 128);
+const _: () = assert!(core::mem::size_of::<NtasiMcaSgv2ProfileProvision>() == 32);
 const _: () = assert!(core::mem::size_of::<NtasiMcaSgv2CrossoverReq>() == 16);
 const _: () = assert!(core::mem::size_of::<NtasiMcaSgv2LeaseReq>() == 24);
 const _: () = assert!(core::mem::size_of::<NtasiMcaSgv2LeaseResp>() == 24);
@@ -236,6 +259,38 @@ const _: () = assert!(IOCTL_NTASI_MCA_SGV2_ACQUIRE == 0x8A11_A048);
 const _: () = assert!(IOCTL_NTASI_MCA_SGV2_SET_CROSSOVER == 0x8A11_A04C);
 const _: () = assert!(IOCTL_NTASI_MCA_SGV2_RENEW_LEASE == 0x8A11_A050);
 const _: () = assert!(IOCTL_NTASI_MCA_SGV2_RELEASE_LEASE == 0x8A11_A054);
+const _: () = assert!(IOCTL_NTASI_MCA_SGV2_PROVISION_PROFILE == 0x8A11_A058);
+
+/// Translate any verified `SGV2PRM\0` blob (`atsp`, `spp3`, or `lsm2`) into a
+/// kernel `NTASI_MCA_SGV2_PROFILE_PROVISION` binding record.
+pub fn build_profile_provision_from_blob(bytes: &[u8]) -> Result<NtasiMcaSgv2ProfileProvision, String> {
+    let (hdr, _) = blob::Header::parse(bytes).map_err(|e| format!("invalid SGV2PRM blob: {e:?}"))?;
+    let unit_kind = if hdr.unit == UnitKind::Atsp as u32 {
+        NTASI_MCA_SGV2_UNIT_ATSP
+    } else if hdr.unit == UnitKind::Spp3 as u32 {
+        NTASI_MCA_SGV2_UNIT_SPP3
+    } else if hdr.unit == UnitKind::Lsm2 as u32 {
+        NTASI_MCA_SGV2_UNIT_LSM2
+    } else {
+        return Err(format!("unsupported SGV2PRM unit {:#010x}", hdr.unit));
+    };
+    if hdr.channels == 0 || hdr.channels as usize > NTASI_MCA_SGV2_MAX_AMPS {
+        return Err(format!("unsupported channel count {}", hdr.channels));
+    }
+    let engine_crc = blob::engine_crc(bytes).map_err(|e| format!("engine crc: {e:?}"))?;
+    if engine_crc == 0 {
+        return Err("zero engine CRC in SGV2PRM blob".into());
+    }
+    Ok(NtasiMcaSgv2ProfileProvision {
+        version: NTASI_MCA_SGV2_VERSION,
+        size: core::mem::size_of::<NtasiMcaSgv2ProfileProvision>() as u32,
+        board: hdr.machine,
+        params_crc: engine_crc,
+        unit_kind,
+        channels: hdr.channels,
+        sample_rate: hdr.sample_rate,
+    })
+}
 
 /// Translate a verified compiled `atsp` `SGV2PRM\0` blob into the kernel
 /// `NTASI_MCA_SGV2_ATSP_PROVISION` record (preserving per-channel L/R slots).
@@ -321,11 +376,12 @@ pub enum DeviceError {
     Os(u32, String),
 }
 
-/// Abstract IOCTL interface to `AppleMcaAudio.sys`, mocked in cross-platform tests.
+/// Abstract IOCTL interface to `AppleMcaAudio.sys` / `AppleAopAudio.sys`, mocked in tests.
 pub trait Sgv2Device {
     fn get_info(&mut self) -> Result<NtasiMcaSgv2Info, DeviceError>;
     fn acquire(&mut self) -> Result<(), DeviceError>;
     fn provision_atsp(&mut self, prov: &NtasiMcaSgv2AtspProvision) -> Result<(), DeviceError>;
+    fn provision_profile(&mut self, prov: &NtasiMcaSgv2ProfileProvision) -> Result<(), DeviceError>;
     fn set_crossover(&mut self, declared: bool) -> Result<(), DeviceError>;
     fn renew_lease(&mut self, req: &NtasiMcaSgv2LeaseReq) -> Result<NtasiMcaSgv2LeaseResp, DeviceError>;
     fn release_lease(&mut self) -> Result<(), DeviceError>;
@@ -423,7 +479,8 @@ pub mod win32 {
         }
     }
 
-    /// Live Win32 device handle to `AppleMcaAudio.sys` (`GUID_DEVINTERFACE_APPLE_MCA_AUDIO`).
+    /// Live Win32 device handle to `AppleMcaAudio.sys` (`GUID_DEVINTERFACE_APPLE_MCA_AUDIO`)
+    /// or `AppleAopAudio.sys` (`GUID_DEVINTERFACE_APPLE_AOP_AUDIO`).
     pub struct AppleMcaDevice {
         handle: *mut c_void,
         path: String,
@@ -433,11 +490,11 @@ pub mod win32 {
     unsafe impl Send for AppleMcaDevice {}
 
     impl AppleMcaDevice {
-        pub fn open(write: bool) -> Result<Self, DeviceError> {
-            // SAFETY: Win32 SetupDi enumeration for our device interface GUID.
+        fn open_guid(guid: &Guid, write: bool) -> Result<Self, DeviceError> {
+            // SAFETY: Win32 SetupDi enumeration for the target device interface GUID.
             let set = unsafe {
                 SetupDiGetClassDevsW(
-                    &GUID_DEVINTERFACE_APPLE_MCA_AUDIO,
+                    guid,
                     core::ptr::null(),
                     core::ptr::null_mut(),
                     DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
@@ -447,89 +504,118 @@ pub mod win32 {
                 return Err(DeviceError::NoDevice);
             }
 
-            let mut ifdata = SpDeviceInterfaceData {
-                cb_size: core::mem::size_of::<SpDeviceInterfaceData>() as u32,
-                interface_class_guid: GUID_DEVINTERFACE_APPLE_MCA_AUDIO,
-                flags: 0,
-                reserved: 0,
-            };
-            // SAFETY: valid device info set and interface data struct.
-            let enum_ok = unsafe {
-                SetupDiEnumDeviceInterfaces(
-                    set,
-                    core::ptr::null_mut(),
-                    &GUID_DEVINTERFACE_APPLE_MCA_AUDIO,
-                    0,
-                    &mut ifdata,
-                )
-            };
-            if enum_ok == 0 {
-                // SAFETY: valid error query and handle close.
-                let err = unsafe { GetLastError() };
-                unsafe { SetupDiDestroyDeviceInfoList(set) };
-                if err == ERROR_NO_MORE_ITEMS {
-                    return Err(DeviceError::NoDevice);
-                }
-                return Err(DeviceError::Os(err, format!("SetupDiEnumDeviceInterfaces: {err}")));
-            }
-
-            let mut buf = [0u8; 2048];
-            // SP_DEVICE_INTERFACE_DETAIL_DATA_W.cbSize is 8 on 64-bit Windows (4-byte DWORD + 2-byte WCHAR + 2-byte pad).
-            let cb_detail: u32 = 8;
-            buf[..4].copy_from_slice(&cb_detail.to_le_bytes());
-            let mut req: u32 = 0;
-            // SAFETY: buf is 2048 bytes, cbSize written at offset 0.
-            let det_ok = unsafe {
-                SetupDiGetDeviceInterfaceDetailW(
-                    set,
-                    &mut ifdata,
-                    buf.as_mut_ptr(),
-                    buf.len() as u32,
-                    &mut req,
-                    core::ptr::null_mut(),
-                )
-            };
-            // SAFETY: done with SetupDi list.
-            unsafe { SetupDiDestroyDeviceInfoList(set) };
-            if det_ok == 0 {
-                let err = unsafe { GetLastError() };
-                return Err(DeviceError::Os(err, format!("SetupDiGetDeviceInterfaceDetailW: {err}")));
-            }
-
-            let path_ptr = unsafe { buf.as_ptr().add(4).cast::<u16>() };
-            let mut wlen = 0usize;
-            while wlen < (buf.len() - 4) / 2 {
-                // SAFETY: reading UTF-16 path within `buf`.
-                if unsafe { *path_ptr.add(wlen) } == 0 {
+            let mut last_err = DeviceError::NoDevice;
+            let mut idx = 0u32;
+            loop {
+                let mut ifdata = SpDeviceInterfaceData {
+                    cb_size: core::mem::size_of::<SpDeviceInterfaceData>() as u32,
+                    interface_class_guid: *guid,
+                    flags: 0,
+                    reserved: 0,
+                };
+                // SAFETY: valid device info set and interface data struct.
+                let enum_ok = unsafe {
+                    SetupDiEnumDeviceInterfaces(set, core::ptr::null_mut(), guid, idx, &mut ifdata)
+                };
+                if enum_ok == 0 {
+                    // SAFETY: valid error query.
+                    let err = unsafe { GetLastError() };
+                    if err != ERROR_NO_MORE_ITEMS {
+                        last_err = DeviceError::Os(err, format!("SetupDiEnumDeviceInterfaces: {err}"));
+                    }
                     break;
                 }
-                wlen += 1;
-            }
-            // SAFETY: `wlen` UTF-16 code units inside `buf`.
-            let wslice = unsafe { core::slice::from_raw_parts(path_ptr, wlen) };
-            let path = String::from_utf16_lossy(wslice);
+                idx += 1;
 
-            let access = if write { GENERIC_READ | GENERIC_WRITE } else { GENERIC_READ };
-            // SAFETY: opening enumerated device interface path.
-            let handle = unsafe {
-                CreateFileW(
-                    path_ptr,
-                    access,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE,
-                    core::ptr::null_mut(),
-                    OPEN_EXISTING,
-                    0,
-                    core::ptr::null_mut(),
-                )
-            };
-            if handle == INVALID_HANDLE_VALUE || handle.is_null() {
-                let err = unsafe { GetLastError() };
-                if err == ERROR_ACCESS_DENIED {
-                    return Err(DeviceError::Denied);
+                let mut buf = [0u8; 2048];
+                // SP_DEVICE_INTERFACE_DETAIL_DATA_W.cbSize is 8 on 64-bit Windows.
+                let cb_detail: u32 = 8;
+                buf[..4].copy_from_slice(&cb_detail.to_le_bytes());
+                let mut req: u32 = 0;
+                // SAFETY: buf is 2048 bytes, cbSize written at offset 0.
+                let det_ok = unsafe {
+                    SetupDiGetDeviceInterfaceDetailW(
+                        set,
+                        &mut ifdata,
+                        buf.as_mut_ptr(),
+                        buf.len() as u32,
+                        &mut req,
+                        core::ptr::null_mut(),
+                    )
+                };
+                if det_ok == 0 {
+                    let err = unsafe { GetLastError() };
+                    last_err = DeviceError::Os(err, format!("SetupDiGetDeviceInterfaceDetailW: {err}"));
+                    continue;
                 }
-                return Err(DeviceError::Os(err, format!("CreateFileW({path}): {err}")));
+
+                let path_ptr = unsafe { buf.as_ptr().add(4).cast::<u16>() };
+                let mut wlen = 0usize;
+                while wlen < (buf.len() - 4) / 2 {
+                    // SAFETY: reading UTF-16 path within `buf`.
+                    if unsafe { *path_ptr.add(wlen) } == 0 {
+                        break;
+                    }
+                    wlen += 1;
+                }
+                // SAFETY: `wlen` UTF-16 code units inside `buf`.
+                let wslice = unsafe { core::slice::from_raw_parts(path_ptr, wlen) };
+                let path = String::from_utf16_lossy(wslice);
+
+                let access = if write { GENERIC_READ | GENERIC_WRITE } else { GENERIC_READ };
+                // SAFETY: opening enumerated device interface path.
+                let handle = unsafe {
+                    CreateFileW(
+                        path_ptr,
+                        access,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE,
+                        core::ptr::null_mut(),
+                        OPEN_EXISTING,
+                        0,
+                        core::ptr::null_mut(),
+                    )
+                };
+                if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+                    let err = unsafe { GetLastError() };
+                    last_err = if err == ERROR_ACCESS_DENIED {
+                        DeviceError::Denied
+                    } else {
+                        DeviceError::Os(err, format!("CreateFileW({path}): {err}"))
+                    };
+                    continue;
+                }
+
+                let mut dev = AppleMcaDevice { handle, path };
+                // Verify this instance actually implements the SGV2 interlock (skips capture-only AOP devices).
+                match dev.get_info() {
+                    Ok(info) if info.version == NTASI_MCA_SGV2_VERSION => {
+                        // SAFETY: done with SetupDi list.
+                        unsafe { SetupDiDestroyDeviceInfoList(set) };
+                        return Ok(dev);
+                    }
+                    Ok(_) => {
+                        last_err = DeviceError::NoDevice;
+                    }
+                    Err(e) => {
+                        last_err = e;
+                    }
+                }
             }
-            Ok(AppleMcaDevice { handle, path })
+
+            // SAFETY: done with SetupDi list.
+            unsafe { SetupDiDestroyDeviceInfoList(set) };
+            Err(last_err)
+        }
+
+        pub fn open(write: bool) -> Result<Self, DeviceError> {
+            match Self::open_guid(&GUID_DEVINTERFACE_APPLE_MCA_AUDIO, write) {
+                Ok(dev) => Ok(dev),
+                Err(mca_err) => match Self::open_guid(&GUID_DEVINTERFACE_APPLE_AOP_AUDIO, write) {
+                    Ok(dev) => Ok(dev),
+                    Err(DeviceError::NoDevice) => Err(mca_err),
+                    Err(aop_err) => Err(aop_err),
+                },
+            }
         }
 
         pub fn path(&self) -> &str {
@@ -585,6 +671,16 @@ pub mod win32 {
                 Some(prov),
                 None,
                 "SGV2_PROVISION_ATSP",
+            )?;
+            Ok(())
+        }
+
+        fn provision_profile(&mut self, prov: &NtasiMcaSgv2ProfileProvision) -> Result<(), DeviceError> {
+            self.ioctl::<NtasiMcaSgv2ProfileProvision, ()>(
+                IOCTL_NTASI_MCA_SGV2_PROVISION_PROFILE,
+                Some(prov),
+                None,
+                "SGV2_PROVISION_PROFILE",
             )?;
             Ok(())
         }
