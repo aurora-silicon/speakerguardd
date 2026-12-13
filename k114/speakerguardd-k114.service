@@ -1,0 +1,48 @@
+[Unit]
+Description=Speaker Protection Daemon (feed-forward), MacBook Pro K114 (provisional profile)
+# Restarts are safe: until the daemon renews the card's volume lock the
+# speakers sit at the card's safe level.  A restarted daemon resumes the
+# thermal model only after a clean stop, and otherwise starts it at the
+# coils' limit.  A crash loop gives up after five attempts and leaves the
+# speakers at that level.
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+# Hand-off: a speakersafetyd already running on this card is stopped first, since two
+# daemons cannot share the volume lock. A later start of speakersafetyd is skipped by its
+# ExecCondition (50-k114-guard.conf), so this one-way stop is the whole transition.
+ExecStartPre=/bin/sh -c 'state=$$(/usr/bin/systemctl show -P LoadState speakersafetyd.service) || exit 1; [ "$$state" = not-found ] || exec /usr/bin/systemctl stop speakersafetyd.service'
+# The sense words are zero while a V/I sense switch is off, and the daemon
+# would then see no power.
+ExecStartPre=/usr/lib/speakerguardd-k114/speakerguardd-k114-sense
+# The macaudio driver creates "Speaker Protection Interface" with a per-bind
+# default of "Speaker Volume Unlock" that has NOT been selected yet. Until an
+# administrator writes it, macaudio_slk_lock() returns -EPERM, this daemon
+# exits at startup, and the driver keeps the speaker volumes pinned at the
+# safe floor (see the driver's comment in sound/soc/apple/macaudio.c). The
+# write below is that documented opt-in: it hands the volume lock to this
+# daemon, which then governs the volumes from its thermal model. It does not
+# bypass protection; the driver refuses to unlock anything until a lock owner
+# holds the lease. Waits for the card, since udev can start this unit before
+# ALSA has published the controls.
+ExecStartPre=/bin/sh -c 'i=0; while [ $$i -lt 60 ]; do /usr/bin/amixer -c AppleK114 cset name="Speaker Protection Interface" 0 >/dev/null 2>&1 && { /usr/bin/logger -t speakerguardd-k114 "Speaker Volume Unlock interface selected"; exit 0; }; i=$$((i+1)); sleep 1; done; /usr/bin/logger -t speakerguardd-k114 "could not select the interface in 60s"; exit 1'
+# The udev rule starts this unit when the K114's sense PCM appears; the daemon
+# also waits for the card, and binds only the K114's card.
+ExecStart=/usr/lib/speakerguardd-k114/speakerguardd -c /usr/share/speakerguardd-k114 -C AppleK114 --wait-for-card 30
+UMask=0066
+# Time the daemon is held up is bounded only by the card's 250 ms lease: run
+# ahead of normal tasks (below PipeWire's audio threads, 83-88), keep every
+# page resident (the daemon calls mlockall), and stop a runaway loop.
+CPUSchedulingPolicy=fifo
+CPUSchedulingPriority=50
+LimitMEMLOCK=64M
+LimitRTTIME=1s
+RuntimeDirectory=speakerguardd
+RuntimeDirectoryPreserve=yes
+Restart=on-failure
+RestartSec=1
+
+[Install]
+WantedBy=multi-user.target
