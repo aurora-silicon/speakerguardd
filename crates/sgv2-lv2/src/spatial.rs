@@ -50,8 +50,10 @@ impl Spatial {
         match &mut self.engine {
             Some(e) => e.process(inputs, output, frames),
             None => {
-                output[0][..frames].fill(0.0);
-                output[1][..frames].fill(0.0);
+                for o in output.iter_mut() {
+                    let n = frames.min(o.len());
+                    o[..n].fill(0.0);
+                }
             }
         }
     }
