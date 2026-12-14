@@ -249,6 +249,38 @@ def pcm_state(idx, dev, d):
     return st.get("state", "open")
 
 
+# One retry of the whole silent switch test when only its own streams were
+# lost, after this settle (speakerguardd#401).
+STREAM_RETRY_SETTLE_S = 2.0
+
+
+class StreamLost(wiring.Refused):
+    """The self-check lost its own zero-sample or sense stream: another client
+    opened or reset the card (an unrelated card's probe makes PipeWire or
+    WirePlumber probe every card). Nothing about the wiring was measured, so
+    the test may run once more; a wiring result is never retried."""
+
+
+def pcm_holders(idx, dev, d):
+    """Processes that hold the substream's device node open, as comm[pid]."""
+    node = f"/dev/snd/pcmC{idx}D{dev}{d}"
+    out = []
+    try:
+        pids = [p for p in os.listdir("/proc") if p.isdecimal()]
+    except OSError:
+        return out
+    for pid in pids:
+        fds = f"/proc/{pid}/fd"
+        try:
+            if not any(os.readlink(os.path.join(fds, fd)) == node for fd in os.listdir(fds)):
+                continue
+            with open(f"/proc/{pid}/comm") as f:
+                out.append(f"{f.read().strip()}[{pid}]")
+        except OSError:
+            continue
+    return out
+
+
 class Control:
     """The card's control device: "Speaker Protection" owned by this process."""
 
@@ -581,15 +613,33 @@ class Streams:
                 self.capture_error = str(e)
                 self.capture_cv.notify_all()
 
+    def _lost(self, why):
+        """A StreamLost with what the card and the recorder showed at the loss."""
+        parts = [why]
+        rec = self.rec
+        if rec is not None and rec.poll() is not None:
+            try:
+                err = rec.stderr.read().decode(errors="replace").strip()[-300:]
+            except (OSError, ValueError):
+                err = ""
+            parts.append(f"arecord exited {rec.returncode}" + (f": {err}" if err else ""))
+        if self.idx is not None:
+            st = pcm_status(self.idx, self.sense, "c")
+            parts.append(f"sense PCM {st.get('state', 'closed')}, owner {st.get('owner_pid', 'none')}")
+            holders = pcm_holders(self.idx, self.sense, "c")
+            if holders:
+                parts.append("held by " + ", ".join(holders))
+        return StreamLost("; ".join(parts))
+
     def _health(self):
         if self.capture_error:
-            raise wiring.Refused(f"sense capture failed: {self.capture_error}")
+            raise self._lost(f"sense capture failed: {self.capture_error}")
         if time.monotonic() >= self.capture_deadline:
             raise wiring.Refused("silent switch test exceeded its 30-second capture deadline")
         if not self._owned(self.rec, self.sense, "c"):
-            raise wiring.Refused("sense capture stopped or is not owned by the self-check")
+            raise self._lost("sense capture stopped or is not owned by the self-check")
         if not self._ours():
-            raise wiring.Refused(f"the zero-sample stream on hw:{self.card},{self.spk} stopped during the switch test")
+            raise self._lost(f"the zero-sample stream on hw:{self.card},{self.spk} stopped during the switch test")
         if self.lease.lapsed or self.lease.err:
             raise wiring.Refused(f"the self-check's own lease lapsed during the switch test ({self.lease.err or 'ETIMEDOUT'})")
 
@@ -636,9 +686,9 @@ class Streams:
         while not self._owned(self.rec, self.sense, "c"):
             if self.rec.poll() is not None:
                 err = self.rec.stderr.read().decode(errors="replace").strip()
-                raise wiring.Refused(f"sense capture could not start before playback: {err}")
+                raise self._lost(f"sense capture could not start before playback: {err}")
             if time.monotonic() >= deadline:
-                raise wiring.Refused("sense capture did not become owned/RUNNING before playback")
+                raise self._lost("sense capture did not become owned/RUNNING before playback")
             time.sleep(0.01)
         self._check_sense_params()
         self.lease = Lease(self.ctl)
@@ -754,7 +804,20 @@ def switch_codes(n):
 
 def check_sense(ctl, idx, card, devs, w, runs, widths=None):
     """The switch test. Returns (errors, speaker format). `widths` are the
-    speaker and sense PCMs' channel counts where they are not the amps'."""
+    speaker and sense PCMs' channel counts where they are not the amps'.
+    A test that lost only its own streams (StreamLost: nothing measured)
+    runs once more after a short settle; any other failure stands."""
+    try:
+        return _check_sense_once(ctl, idx, card, devs, w, runs, widths)
+    except StreamLost as e:
+        log(f"the silent switch test lost its own stream ({e}); another client touched the card, "
+            f"running it once more in {STREAM_RETRY_SETTLE_S:.0f} s")
+    runs.clear()
+    time.sleep(STREAM_RETRY_SETTLE_S)
+    return _check_sense_once(ctl, idx, card, devs, w, runs, widths)
+
+
+def _check_sense_once(ctl, idx, card, devs, w, runs, widths=None):
     errs = []
     amps = w["amps"]
     n = len(amps)
