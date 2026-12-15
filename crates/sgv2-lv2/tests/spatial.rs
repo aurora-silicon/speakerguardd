@@ -168,3 +168,16 @@ fn bad_board_rate_or_blob_produces_silence_and_health_one() {
     }
     assert!(spatial::instantiate_offline_channels(Some(&b), "j000", 48_000.0, 6).is_null());
 }
+
+#[test]
+fn unloaded_spatial_clamps_short_output_buffers() {
+    let mut sp = spatial::Spatial::load(None, "j000", 48_000.0);
+    assert!(!sp.ready());
+    let zeros = [0.0f32; 64];
+    let ins: [&[f32]; CHANNELS] = [&zeros; CHANNELS];
+    let mut o0 = [1.0f32; 16];
+    let mut o1 = [1.0f32; 8];
+    sp.process(&ins, &mut [&mut o0[..], &mut o1[..]], 64);
+    assert!(o0.iter().all(|&v| v == 0.0));
+    assert!(o1.iter().all(|&v| v == 0.0));
+}

@@ -60,6 +60,9 @@ use alloc::vec::Vec;
 
 /// The local mask's slope (per unit of gain). Fitted, see the module notes.
 pub const MASK_SLOPE: f64 = 15.0;
+/// Cap on per-bin periodogram power so prefix sums across all bins never
+/// overflow f64 to `inf - inf = NaN`. Far above any f32 sample squared.
+const MAX_BIN_POWER: f64 = 1e290;
 
 /// The suppressor's compiled parameters (the strip preset's global scope,
 /// IDs 0..13, and the bound noise profile).
@@ -240,7 +243,12 @@ impl Run {
     /// `|x(k)|^2 pnorm` into `dst` (as many bins as `dst` holds).
     fn periodogram(x: &[Complex], pnorm: f64, dst: &mut [f64]) {
         for (t, c) in dst.iter_mut().zip(x) {
-            *t = (c.re * c.re + c.im * c.im) * pnorm;
+            if !c.re.is_finite() || !c.im.is_finite() {
+                *t = 0.0;
+            } else {
+                let p = (c.re * c.re + c.im * c.im) * pnorm;
+                *t = if p.is_finite() { p.min(MAX_BIN_POWER) } else { MAX_BIN_POWER };
+            }
         }
     }
 
@@ -254,8 +262,22 @@ impl Run {
         for ((sv, r), (t, nz)) in s.iter_mut().zip(&self.raw).zip(self.tmp.iter_mut().zip(shifted)) {
             *sv = self.a_s * *sv + (1.0 - self.a_s) * r;
             let noise = nz * self.p.multiplier;
-            let d = *sv + noise;
-            *t = if d > 0.0 { (*sv / d).clamp(self.floor, 1.0) } else { 1.0 };
+            *t = if !noise.is_finite() {
+                self.floor
+            } else {
+                let d = *sv + noise;
+                if !d.is_finite() {
+                    if *sv >= noise {
+                        1.0
+                    } else {
+                        self.floor
+                    }
+                } else if d > 0.0 {
+                    (*sv / d).clamp(self.floor, 1.0)
+                } else {
+                    1.0
+                }
+            };
         }
         if self.p.artifact {
             let (mut kept, mut all) = (0.0, 0.0);
@@ -263,7 +285,8 @@ impl Run {
                 kept += t * t * sv;
                 all += sv;
             }
-            let prob = if all > 0.0 { kept / all } else { 1.0 };
+            let prob =
+                if all > 0.0 && all.is_finite() && kept.is_finite() { (kept / all).clamp(0.0, 1.0) } else { 1.0 };
             let ml = self.p.min_len;
             let thr = self.p.threshold;
             // under the threshold: the gain and mask boxes grow
@@ -306,6 +329,11 @@ impl Run {
         let bins = self.p.bins();
         if m >= self.p.mics || x.len() < bins || self.p.bypass {
             return;
+        }
+        for v in &mut x[..bins] {
+            if !v.re.is_finite() || !v.im.is_finite() {
+                *v = Complex::ZERO;
+            }
         }
         Self::periodogram(&x[..bins], self.pnorm, &mut self.tmp);
         Self::boxed(&mut self.cum, &self.tmp, &mut self.raw, self.p.min_len, 0);
@@ -582,5 +610,33 @@ pub(crate) mod tests {
         Run::boxed(&mut cum, &src, &mut dst, 9, 4);
         assert!(dst.iter().all(|d| *d <= 15.0 / 9.0 + 1e-12));
         assert!((dst[4] - 15.0 / 9.0).abs() < 1e-12, "{dst:?}");
+    }
+
+    #[test]
+    fn process_spectrum_sanitizes_nonfinite_and_overflowing_bins_and_recovers() {
+        let mut p = params(1, 480);
+        let mut r = Run::new(&p, 48_000.0).unwrap();
+        let bins = p.bins();
+        for bad in [Complex::new(f64::NAN, 0.0), Complex::new(f64::INFINITY, -1.0), Complex::new(1e200, 1e200)] {
+            let mut spec = vec![Complex::new(1.0, 0.5); bins];
+            spec[10] = bad;
+            r.process_spectrum(0, &mut spec);
+            assert!(spec.iter().all(|c| c.re.is_finite() && c.im.is_finite()), "non-finite output after {bad:?}");
+            assert!(r.s.iter().all(|v| v.is_finite()), "non-finite PSD state after {bad:?}");
+            assert!(r.g.iter().all(|v| v.is_finite()), "non-finite gain state after {bad:?}");
+            // Subsequent clean block must remain finite across all bins.
+            let mut clean = vec![Complex::new(0.25, -0.25); bins];
+            r.process_spectrum(0, &mut clean);
+            assert!(clean.iter().all(|c| c.re.is_finite() && c.im.is_finite()));
+        }
+        // Extreme finite profile * multiplier that overflows f64 must clamp to floor, never NaN.
+        p.profile.fill(f64::MAX);
+        p.multiplier = 2.0;
+        assert!(p.valid(1, 48_000.0));
+        let mut r = Run::new(&p, 48_000.0).unwrap();
+        let mut spec = vec![Complex::new(1e200, 0.0); bins];
+        r.process_spectrum(0, &mut spec);
+        assert!(spec.iter().all(|c| c.re.is_finite() && c.im.is_finite()));
+        assert!(r.g.iter().all(|v| v.is_finite()));
     }
 }
