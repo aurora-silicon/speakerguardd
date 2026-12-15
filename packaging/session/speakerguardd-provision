@@ -1558,6 +1558,12 @@ def activate_state(p, conf, old, before, digest):
     return changed_us
 
 
+def generate_graph(p):
+    import gen
+
+    gen.generate_graph(p.state, os.path.join(p.graph, "pipewire"), os.path.join(p.graph, "wireplumber"))
+
+
 def cmd_activate(args, p):
     """The self-check passed: generate the graph from its record, then
     bring the seat user's session onto it."""
@@ -1578,12 +1584,11 @@ def cmd_activate(args, p):
         return 0
     old = read_kv(p.graph_state)
     before = old.get("digest") if old.get("result") == "pass" else None
-    gen = [os.path.join(HERE, "speakerguardd-selfcheck"), "generate", "--state", p.state,
-           "--pipewire-dir", os.path.join(p.graph, "pipewire"), "--wireplumber-dir", os.path.join(p.graph, "wireplumber")]
-    r = subprocess.run([sys.executable, "-I", *gen], capture_output=True, text=True, timeout=60)
-    if r.returncode != 0:
+    try:
+        generate_graph(p)
+    except (OSError, ValueError, KeyError, TypeError, SystemExit, wiring.Refused) as e:
         clear_graph(p)
-        log(f"generating the graph failed: {r.stderr.strip()[-500:]}")
+        log(f"generating the graph failed: {str(e)[-500:]}")
         return 1
     try:
         publish_voicing_parameters(p, previous_voicing=old.get("voicing_pre") == "true")

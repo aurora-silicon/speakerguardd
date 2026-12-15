@@ -1119,6 +1119,95 @@ monitor.alsa.rules = [
 """
 
 
+
+SELFCHECK_BOUND = ("board", "kernel", "params_sha256", "wiring", "audio")
+
+
+def _read_bind(path):
+    try:
+        with open(path) as f:
+            return dict(l.split("=", 1) for l in f.read().splitlines() if "=" in l)
+    except OSError:
+        return {}
+
+
+def _write_atomic(path, text, mode=0o644):
+    tmp = path + ".new"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC | os.O_NOFOLLOW, mode)
+    try:
+        os.fchmod(fd, mode)
+        os.write(fd, text.encode())
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.rename(tmp, path)
+
+
+def selfcheck_record_matches(report, bind):
+    """Require agreement between the flat proof and its graph description."""
+    r = report["record"]
+    c = report.get("machine")
+    if bind.get("result") != "pass" or r.get("result") != "pass" or not c:
+        return False
+    for key in SELFCHECK_BOUND:
+        default = "-" if key == "audio" else None
+        if str(r.get(key, default)) != bind.get(key, default):
+            return False
+    return all(k in r and k in c and r[k] == c[k] and str(r[k]) == bind.get(k)
+               for k in wiring.SPEAKER_ENDPOINT_FIELDS)
+
+
+def generate_graph(state, pipewire_dir, wireplumber_dir, log=None):
+    """Generate the PipeWire and WirePlumber speaker graph files from a
+    passing, bound self-check record."""
+    with open(os.path.join(state, "selfcheck.json")) as f:
+        report = json.load(f)
+    rec, w, c = report["record"], report["wiring"], report.get("machine")
+    if rec["result"] != "pass":
+        raise SystemExit("the self-check has not passed: nothing to generate")
+    if not c:
+        raise SystemExit("the self-check record has no machine description: run it again")
+    units = wiring.qualification(state, rec["board"], os.uname().release)
+    qualification_policy(rec["board"], units)
+    m = rec["key"]
+    c = dict(c, board=rec["board"], aid=w.get("aid"))
+    enabled = runtime_voicing_enabled(rec["board"])
+    bind_path = os.path.join(state, "provision.bind")
+    bound_mode = False
+    if os.path.exists(bind_path):
+        with open(bind_path) as f:
+            bound_mode = any(line.strip() == "voicing_pre=true" for line in f)
+    if enabled != bound_mode:
+        raise SystemExit("voicing gate changed since compilation: run speakerguardd-provision again")
+    try:
+        with open(os.path.join(state, "provision.json")) as f:
+            provisioned = json.load(f)
+    except (OSError, ValueError) as e:
+        raise SystemExit(f"the provisioning record cannot be read ({e}): run speakerguardd-provision again")
+    # The graph and raw-PCM exclusions must describe the same ALSA
+    # endpoints. Older records without device numbers are regenerated.
+    for field in wiring.SPEAKER_ENDPOINT_FIELDS:
+        if field not in c or field not in provisioned or c[field] != provisioned[field]:
+            raise SystemExit(f"{field} changed between provisioning and self-check: run both again")
+    if not selfcheck_record_matches(report, _read_bind(os.path.join(state, "selfcheck.bind"))):
+        raise SystemExit("the self-check report and binding disagree: run it again")
+    if type(c["speaker_dev"]) is not int or (c["sense"] and type(c["sense_dev"]) is not int):
+        raise SystemExit("the self-check record does not identify the required speaker PCMs: run it again")
+    if enabled and provisioned.get("aid") != c["aid"]:
+        raise SystemExit(f"the self-check record names speaker identity {c['aid']!r}, the provisioned bundle "
+                         f"{provisioned.get('aid')!r}: run speakerguardd-provision and the self-check again")
+    src = f"the self-check of {rec['board']} ({rec['kernel']})"
+    for d, name, text in (
+        (pipewire_dir, f"sgv2-{m}.conf", pipewire_conf(m, c, (w["unit_channels"], w["sense_ports"], w["hash"]), src, voicing_pre=enabled)),
+        (wireplumber_dir, f"60-sgv2-{m}.conf", wireplumber_conf(m, c, src, voicing_pre=enabled)),
+    ):
+        os.makedirs(d, mode=0o755, exist_ok=True)
+        os.chmod(d, 0o755)  # the seat user's PipeWire and WirePlumber read it, whatever the caller's umask
+        _write_atomic(os.path.join(d, name), text)
+        if log is not None:
+            log(f"wrote {os.path.join(d, name)}")
+
+
 def outputs():
     for m in machines():
         c, w = machine(m)
