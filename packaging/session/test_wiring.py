@@ -2640,9 +2640,11 @@ class Capabilities(unittest.TestCase):
         c, w = gen.machine("j616")
         graph = gen.pipewire_conf("j616", c, w, voicing_pre=True)
         self.assertIn(f'plugin = "{gen.SPATIAL_PLUGIN}"', graph)
-        self.assertEqual(gen.SPATIAL_PLUGIN, "https://aurora-silicon.org/lv2/sgv2#spatial-12ch")
+        self.assertEqual(gen.SPATIAL_PLUGIN, "https://aurora-silicon.org/lv2/sgv2#spatial-8ch")
         with open(os.path.join(HERE, "..", "..", "crates", "sgv2-lv2", "lv2", "sgv2.lv2", "manifest.ttl")) as f:
-            self.assertIn("https://aurora-silicon.org/lv2/sgv2#spatial-12ch", f.read())
+            manifest = f.read()
+            self.assertIn("https://aurora-silicon.org/lv2/sgv2#spatial-8ch", manifest)
+            self.assertIn("https://aurora-silicon.org/lv2/sgv2#spatial-12ch", manifest)
 
     def test_pipewire_adapters_and_modules_are_nofail(self):
         """Every generated PipeWire adapter object and filter-chain module must

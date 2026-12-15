@@ -18,8 +18,8 @@
 //!
 //! `--preset-param ID=VALUE` sets an atsp AU parameter in the decoded
 //! parameters before initialisation; `--param ID=VALUE` sets one at run time
-//! after initialisation, `--param-at FRAME:ID=VALUE` at the slice starting
-//! on that frame (the unit's `set_parameter`).
+//! after initialisation, `--param-at FRAME:ID=VALUE` before the first slice
+//! starting at or after that frame (the unit's `set_parameter`).
 //!
 //! `--cfprop ID=FILE` hands the unit the same run-time and case properties
 //! (by ID, from the same fixture files) as the macOS reference got. Every
@@ -80,6 +80,10 @@ fn usage() -> ExitCode {
 }
 
 fn parse_args() -> Option<Args> {
+    parse_args_from(std::env::args().skip(1))
+}
+
+fn parse_args_from<I: IntoIterator<Item = String>>(args: I) -> Option<Args> {
     let mut a = Args {
         unit: UnitKind::Spp3,
         blob: None,
@@ -101,9 +105,13 @@ fn parse_args() -> Option<Args> {
     };
     let id_val = |v: &str| -> Option<(u32, f32)> {
         let (i, x) = v.split_once('=')?;
-        Some((i.parse().ok()?, x.parse().ok()?))
+        let x: f32 = x.parse().ok()?;
+        if !x.is_finite() {
+            return None;
+        }
+        Some((i.parse().ok()?, x))
     };
-    let mut it = std::env::args().skip(1);
+    let mut it = args.into_iter();
     while let Some(k) = it.next() {
         let v = it.next()?;
         match k.as_str() {
@@ -126,7 +134,10 @@ fn parse_args() -> Option<Args> {
             "--limit-frames" => a.limit_frames = v.parse().ok()?,
             "--preset-param" => a.preset_params.push(id_val(&v)?),
             "--rate" => a.rate = v.parse().ok()?,
-            "--param" => a.params_at.push((0, id_val(&v)?.0, id_val(&v)?.1)),
+            "--param" => {
+                let (i, x) = id_val(&v)?;
+                a.params_at.push((0, i, x));
+            }
             "--param-at" => {
                 let (f, rest) = v.split_once(':')?;
                 let (i, x) = id_val(rest)?;
@@ -151,6 +162,9 @@ fn parse_args() -> Option<Args> {
     if a.input.is_empty() || a.channels == 0 || a.channels > MAX_CHANNELS {
         return None;
     }
+    if a.sense.is_some() && (a.sense_channels == 0 || a.sense_channels > MAX_CHANNELS) {
+        return None;
+    }
     if !a.case.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)) {
         return None;
     }
@@ -166,10 +180,16 @@ fn read_f32(path: &str, channels: usize) -> io::Result<Vec<Vec<f32>>> {
 
 /// Stream channel c takes file channel c mod `file` (the rig host's map).
 fn map_channels(file: Vec<Vec<f32>>, channels: usize) -> Vec<Vec<f32>> {
+    if file.is_empty() {
+        return vec![Vec::new(); channels];
+    }
     (0..channels).map(|c| file[c % file.len()].clone()).collect()
 }
 
 fn deinterleave(bytes: &[u8], channels: usize) -> Vec<Vec<f32>> {
+    if channels == 0 {
+        return Vec::new();
+    }
     let frames = bytes.len() / 4 / channels;
     let mut out = vec![Vec::with_capacity(frames); channels];
     for (i, w) in bytes.chunks_exact(4).take(frames * channels).enumerate() {
@@ -190,7 +210,11 @@ fn parse_cpms(text: &str) -> Option<[f32; 4]> {
         let k = k.trim().trim_matches('"');
         let j = KEYS.iter().position(|&x| x == k)?;
         let mw: f64 = v.trim().parse().ok()?;
-        w[j] = (mw * 1e-3) as f32;
+        let watts = (mw * 1e-3) as f32;
+        if !mw.is_finite() || mw < 0.0 || !watts.is_finite() {
+            return None;
+        }
+        w[j] = watts;
     }
     Some(w)
 }
@@ -307,7 +331,7 @@ fn audio_gain(input: &[f32], start: usize, latency: usize, out: &[f32]) -> Optio
         ei += (i as f64) * (i as f64);
         eo += (*o as f64) * (*o as f64);
     }
-    if ei < out.len() as f64 * 1e-12 {
+    if !ei.is_finite() || !eo.is_finite() || ei < out.len() as f64 * 1e-12 {
         None
     } else {
         Some((eo / ei).sqrt() as f32)
@@ -345,7 +369,10 @@ impl Event {
         Some(match k {
             "reset" => Event::Reset,
             "sleep" => {
-                v?.parse::<f64>().ok()?;
+                let secs = v?.parse::<f64>().ok()?;
+                if !secs.is_finite() || secs < 0.0 {
+                    return None;
+                }
                 Event::Sleep
             }
             "tsjump" | "classinfo" => Event::None,
@@ -379,18 +406,25 @@ fn render(
     trace: &mut dyn Write,
     mut audio: Option<&mut dyn Write>,
 ) -> io::Result<()> {
+    if slices.is_empty() || slices.contains(&0) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "slices must be non-empty and positive"));
+    }
     let frames = program.first().map_or(0, Vec::len);
     let channels = program.len();
-    let latency = unit.latency_frames();
+    let mut latency = unit.latency_frames();
     let max_slice = slices.iter().copied().max().unwrap_or(512);
     let mut outbuf = vec![vec![0.0f32; max_slice]; channels];
     let zeros = vec![0.0f32; max_slice];
+    let mut sense_pad = vec![vec![0.0f32; max_slice]; sense.len()];
     let mut t = Telemetry::new();
     let unit_name = fourcc(kind);
     let cfprop_ids: Vec<String> = cfprops.iter().map(u32::to_string).collect();
     let cfprop_ids = cfprop_ids.join(",");
     let (mut pos, mut k) = (0usize, 0usize);
     let mut next_event = 0usize;
+    let mut sorted_params = params_at.to_vec();
+    sorted_params.sort_by_key(|(f, _, _)| *f);
+    let mut next_param = 0usize;
     while pos < frames {
         // rig_host applies an event before the first call that starts at or
         // after its frame; it never splits a call
@@ -411,24 +445,41 @@ fn render(
                     if p == Some(0) && saved {
                         unit.restore_state(&rec, 0.0);
                     }
+                    latency = unit.latency_frames();
                 }
             }
         }
         next_event += due;
-        for &(f, id, v) in params_at {
-            if f == pos && !unit.set_parameter(id, v) {
+        let due_params = sorted_params[next_param..].iter().take_while(|(f, _, _)| *f <= pos).count();
+        for &(_, id, v) in &sorted_params[next_param..next_param + due_params] {
+            if !unit.set_parameter(id, v) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     format!("parameter {id} is not run-time settable"),
                 ));
             }
         }
+        next_param += due_params;
         let n = slices[k % slices.len()].min(frames - pos);
         k += 1;
         let ins: Vec<&[f32]> = program.iter().map(|c| &c[pos..pos + n]).collect();
-        // Sense shorter than the program reads as silence (dead sense).
-        let sense_slices: Vec<&[f32]> =
-            sense.iter().map(|c| if c.len() >= pos + n { &c[pos..pos + n] } else { &zeros[..n] }).collect();
+        // Sense shorter than the program reads as silence (dead sense) past its end.
+        let sense_slices: Vec<&[f32]> = sense
+            .iter()
+            .zip(sense_pad.iter_mut())
+            .map(|(c, pad)| {
+                if c.len() >= pos + n {
+                    &c[pos..pos + n]
+                } else if pos < c.len() {
+                    let avail = c.len() - pos;
+                    pad[..avail].copy_from_slice(&c[pos..]);
+                    pad[avail..n].fill(0.0);
+                    &pad[..n]
+                } else {
+                    &zeros[..n]
+                }
+            })
+            .collect();
         let health = {
             let mut outs: Vec<&mut [f32]> = outbuf.iter_mut().map(|c| &mut c[..n]).collect();
             unit.process(Io { frames: n, input: &ins, sense: &sense_slices, output: &mut outs })
@@ -697,5 +748,223 @@ mod tests {
         assert_eq!(parse_cpms("{\"cpms_ts_100\": 5453}\n"), Some([50.0, 5.453, 50.0, 50.0]));
         assert_eq!(parse_cpms("{}"), Some([50.0; 4]));
         assert_eq!(parse_cpms("{\"other\": 1}"), None);
+        assert_eq!(parse_cpms("{\"cpms_ts_100\": NaN}"), None);
+        assert_eq!(parse_cpms("{\"cpms_ts_100\": inf}"), None);
+        assert_eq!(parse_cpms("{\"cpms_ts_100\": -100}"), None);
+        assert_eq!(parse_cpms("{\"cpms_ts_100\": 1e308}"), None);
+    }
+
+    #[test]
+    fn param_at_fires_when_frame_falls_inside_slice() {
+        struct RecordingUnit {
+            applied: std::sync::Arc<std::sync::Mutex<Vec<(u32, f32)>>>,
+        }
+        impl ProtectionUnit for RecordingUnit {
+            fn kind(&self) -> UnitKind {
+                UnitKind::Atsp
+            }
+            fn latency_frames(&self) -> u32 {
+                0
+            }
+            fn set_parameter(&mut self, id: u32, value: f32) -> bool {
+                self.applied.lock().unwrap().push((id, value));
+                true
+            }
+            fn process(&mut self, io: Io<'_, '_>) -> Health {
+                for (i, o) in io.input.iter().zip(io.output.iter_mut()) {
+                    o[..io.frames].copy_from_slice(&i[..io.frames]);
+                }
+                Health(0)
+            }
+            fn reset(&mut self) {}
+            fn telemetry(&self, _: &mut Telemetry) {}
+        }
+        let applied = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut unit: Box<dyn ProtectionUnit> = Box::new(RecordingUnit { applied: applied.clone() });
+        let program = vec![vec![0.1f32; 64]];
+        let mut trace = Vec::new();
+        // Slices are [32, 32] (pos = 0, 32), while param is scheduled at frame 10 (not on a boundary).
+        render(
+            &mut unit,
+            "blob",
+            UnitKind::Atsp,
+            "param-at",
+            &program,
+            &[],
+            &[32],
+            &[(10, 0, 0.5)],
+            &[],
+            &[],
+            &|_, _| None,
+            &mut trace,
+            None,
+        )
+        .unwrap();
+        assert_eq!(*applied.lock().unwrap(), vec![(0, 0.5)]);
+    }
+
+    #[test]
+    fn partial_tail_sense_slice_preserves_remaining_samples() {
+        struct SenseCapture {
+            seen: std::sync::Arc<std::sync::Mutex<Vec<f32>>>,
+        }
+        impl ProtectionUnit for SenseCapture {
+            fn kind(&self) -> UnitKind {
+                UnitKind::Lsm2
+            }
+            fn latency_frames(&self) -> u32 {
+                0
+            }
+            fn process(&mut self, io: Io<'_, '_>) -> Health {
+                self.seen.lock().unwrap().extend_from_slice(&io.sense[0][..io.frames]);
+                for (i, o) in io.input.iter().zip(io.output.iter_mut()) {
+                    o[..io.frames].copy_from_slice(&i[..io.frames]);
+                }
+                Health(0)
+            }
+            fn reset(&mut self) {}
+            fn telemetry(&self, _: &mut Telemetry) {}
+        }
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut unit: Box<dyn ProtectionUnit> = Box::new(SenseCapture { seen: seen.clone() });
+        let program = vec![vec![0.1f32; 8]];
+        // Sense has 6 samples (< 8 program frames) while slice size is 8: first 6 must be preserved, last 2 zero-padded.
+        let sense = vec![vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]];
+        let mut trace = Vec::new();
+        render(
+            &mut unit,
+            "blob",
+            UnitKind::Lsm2,
+            "sense-tail",
+            &program,
+            &sense,
+            &[8],
+            &[],
+            &[],
+            &[],
+            &|_, _| None,
+            &mut trace,
+            None,
+        )
+        .unwrap();
+        assert_eq!(*seen.lock().unwrap(), vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn rebuild_updates_cached_latency() {
+        struct DelayUnit {
+            latency: u32,
+        }
+        impl ProtectionUnit for DelayUnit {
+            fn kind(&self) -> UnitKind {
+                UnitKind::Spp3
+            }
+            fn latency_frames(&self) -> u32 {
+                self.latency
+            }
+            fn process(&mut self, io: Io<'_, '_>) -> Health {
+                for (i, o) in io.input.iter().zip(io.output.iter_mut()) {
+                    o[..io.frames].copy_from_slice(&i[..io.frames]);
+                }
+                Health(0)
+            }
+            fn reset(&mut self) {}
+            fn telemetry(&self, _: &mut Telemetry) {}
+        }
+        let mut unit: Box<dyn ProtectionUnit> = Box::new(DelayUnit { latency: 0 });
+        let program = vec![vec![0.1f32; 16]];
+        let events = vec![(8, Event::Rebuild { state: Some(1), in_place: true })];
+        let rebuild = |_: Option<u32>, _: bool| Some(Box::new(DelayUnit { latency: 4 }) as Box<dyn ProtectionUnit>);
+        let mut trace = Vec::new();
+        render(
+            &mut unit,
+            "blob",
+            UnitKind::Spp3,
+            "rebuild-lat",
+            &program,
+            &[],
+            &[8],
+            &[],
+            &[],
+            &events,
+            &rebuild,
+            &mut trace,
+            None,
+        )
+        .unwrap();
+        let text = String::from_utf8(trace).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains(r#""latency":0"#), "first slice: {}", lines[0]);
+        assert!(lines[1].contains(r#""latency":4"#), "rebuilt slice: {}", lines[1]);
+    }
+
+    #[test]
+    fn parse_args_rejects_bad_sense_ch_and_nonfinite_params() {
+        let mk = |xs: &[&str]| xs.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        assert!(parse_args_from(mk(&["--unit", "lsm2", "--in", "p.f32", "--ch", "2"])).is_some());
+        assert!(parse_args_from(mk(&["--unit", "lsm2", "--in", "p.f32", "--ch", "2", "--sense", "s.f32"])).is_none());
+        assert!(parse_args_from(mk(&[
+            "--unit",
+            "lsm2",
+            "--in",
+            "p.f32",
+            "--ch",
+            "2",
+            "--sense",
+            "s.f32",
+            "--sense-ch",
+            "0"
+        ]))
+        .is_none());
+        assert!(parse_args_from(mk(&[
+            "--unit",
+            "lsm2",
+            "--in",
+            "p.f32",
+            "--ch",
+            "2",
+            "--sense",
+            "s.f32",
+            "--sense-ch",
+            "2"
+        ]))
+        .is_some());
+        assert!(parse_args_from(mk(&["--unit", "atsp", "--in", "p.f32", "--ch", "2", "--param", "0=NaN"])).is_none());
+        assert!(
+            parse_args_from(mk(&["--unit", "atsp", "--in", "p.f32", "--ch", "2", "--param-at", "10:0=inf"])).is_none()
+        );
+        assert!(parse_args_from(mk(&["--unit", "lsm2", "--in", "p.f32", "--ch", "2", "--slices", "0"])).is_none());
+    }
+
+    #[test]
+    fn rejects_nonfinite_sleep_nan_audio_gain_and_empty_slices() {
+        assert_eq!(Event::parse("sleep=NaN"), None);
+        assert_eq!(Event::parse("sleep=inf"), None);
+        assert_eq!(Event::parse("sleep=-1"), None);
+        assert_eq!(audio_gain(&[f32::NAN; 4], 0, 0, &[1.0; 4]), None);
+        assert_eq!(audio_gain(&[1.0; 4], 0, 0, &[f32::NAN; 4]), None);
+        assert!(deinterleave(&[0u8; 16], 0).is_empty());
+        assert_eq!(map_channels(Vec::new(), 2), vec![Vec::<f32>::new(), Vec::<f32>::new()]);
+
+        let (mut unit, params) = make_unit(UnitKind::Lsm2, None, None, &[], 0);
+        let program = vec![vec![0.1f32; 16]];
+        let mut trace = Vec::new();
+        assert!(render(
+            &mut unit,
+            &params,
+            UnitKind::Lsm2,
+            "t",
+            &program,
+            &[],
+            &[0],
+            &[],
+            &[],
+            &[],
+            &|_, _| None,
+            &mut trace,
+            None
+        )
+        .is_err());
     }
 }

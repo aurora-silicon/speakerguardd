@@ -1014,6 +1014,39 @@ class CheckKeepsTheInterface(unittest.TestCase):
         self.assertEqual(called, [])
 
 
+class CheckCompilesAgainstTheLiveCards(unittest.TestCase):
+    """--check compiles in a private root, and speakerguardd-provision reads
+    /proc/asound and /dev/snd under --root too. Without the live cards there
+    it found no PCM info and no microphones, and every check was refused at
+    compile."""
+
+    def test_provision_root_sees_the_live_cards(self):
+        import types, tempfile
+        from unittest import mock
+        from aurora_speaker_upgrade import upgrade as up
+        ident = types.SimpleNamespace(board="j704", acoustic=39, matches_dt=lambda: True)
+        seen = {}
+        with tempfile.TemporaryDirectory() as d:
+            a = types.SimpleNamespace(adt=None, json=None, scratch=d)
+            def run(argv, **kw):
+                if argv[1:2] == ["run"]:
+                    root = argv[argv.index("--root") + 1]
+                    for path in ("/proc/asound", "/dev/snd"):
+                        link = os.path.join(root, path.lstrip("/"))
+                        seen[path] = os.readlink(link) if os.path.islink(link) else None
+                return types.SimpleNamespace(returncode=1, stdout="", stderr="stop after compile")
+            with mock.patch.object(up.collect, "Identity", return_value=ident), \
+                    mock.patch.object(up, "interface_mode", return_value=("dual", "AppleJ704")), \
+                    mock.patch.object(up, "acquire", return_value=({}, {"route": 0, "source": "test"})), \
+                    mock.patch.object(up, "digest", return_value="d"), \
+                    mock.patch.object(up.collect, "write_bundle", lambda b, p: os.makedirs(p, exist_ok=True)), \
+                    mock.patch.object(up, "tool", lambda n: "/x/" + n), \
+                    mock.patch.object(up, "run", run), \
+                    mock.patch.object(up, "say", lambda m: None):
+                up.cmd_check(a)
+        self.assertEqual(seen, {"/proc/asound": "/proc/asound", "/dev/snd": "/dev/snd"})
+
+
 class RunRechecksTheLiveState(unittest.TestCase):
     """'run' on a Mac switched on record says "nothing to do" only while v2
     really holds the speakers in this boot (or at boot, where v2's own unit

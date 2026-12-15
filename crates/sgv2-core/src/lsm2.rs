@@ -138,10 +138,10 @@ use alloc::vec::Vec;
 
 mod laws;
 pub use laws::{
-    arbitrate_producer_segment, current_coefficients, mask_lattice_resized, minimum_phase_triplet,
-    modeled_velocity_peak, next_real_fft_len, release_lambda, temperature_candidate, transform_len,
-    velocity_band_gains, velocity_band_gains_limit_window, velocity_band_gains_window, velocity_limit, BandGain, Fft,
-    Masker, RealFft, ThermalBranch,
+    arbitrate_producer_segment, current_coefficients, lr2_current_sections, mask_lattice_resized,
+    minimum_phase_triplet, modeled_velocity_peak, next_real_fft_len, release_lambda, temperature_candidate,
+    transform_len, velocity_band_gains, velocity_band_gains_limit_window, velocity_band_gains_window, velocity_limit,
+    BandGain, CurrentSections, Fft, Masker, RealFft, ThermalBranch,
 };
 
 use crate::blob::{BlobError, Pod};
@@ -370,6 +370,12 @@ pub struct ChannelParams {
     /// above `Re Y` with it at every frequency, from the channel's own
     /// resolved model, so the modeled electrical power (and with it every
     /// thermal and power estimate) stays at or above the full model's.
+    /// Optional passive LR2 inductive branch `[R2 (ohms), Le (H), L2 (H)]` in
+    /// series with `Rdc` and the first mechanical resonator:
+    /// `Z_lr2(s) = s Le + (R2 s L2) / (R2 + s L2)`. All zeros (or `Le == 0`
+    /// with either `R2 == 0` or `L2 == 0`) leaves the branch off and runs the
+    /// single-biquad current model bit-identically.
+    pub lr2: [f32; 3],
     pub admittance_bound: f32,
 }
 
@@ -446,6 +452,7 @@ impl Default for ChannelParams {
             pressure_taps: 0,
             pressure_fir: [0.0; PRESSURE_TAPS],
             compensation: [0.0; 10],
+            lr2: [0.0; 3],
             admittance_bound: 1.0,
         }
     }
@@ -514,7 +521,7 @@ unsafe impl Pod for Params {}
 // SAFETY: as above.
 unsafe impl Pod for ChannelParams {}
 
-const CH_WORDS: usize = 85 + PRESSURE_TAPS;
+const CH_WORDS: usize = 88 + PRESSURE_TAPS;
 const _: () = assert!(core::mem::size_of::<ChannelParams>() == CH_WORDS * 4);
 const _: () = assert!(core::mem::size_of::<Params>() == (41 + laws::MASK_BUCKETS + MAX_CHANNELS * CH_WORDS) * 4);
 
@@ -740,6 +747,11 @@ impl Params {
         if self.ch[..n].iter().any(|c| !(c.admittance_bound.is_finite() && c.admittance_bound >= 1.0)) {
             return Err(InitError::Invalid("admittance bound"));
         }
+        for c in &self.ch[..n] {
+            if !c.lr2.iter().all(|v| v.is_finite() && *v >= 0.0) {
+                return Err(InitError::Invalid("admittance lr2"));
+            }
+        }
         // The bank needs a centre tap and at least one on each side, and its
         // look-ahead region must fit in one controller frame.
         let ctl = controller_frames(self.sample_rate);
@@ -798,6 +810,20 @@ impl Params {
             ];
             if !(pos(c.volts_full_scale) && nonneg(c.parasitic_resistance) && mech.iter().all(|&v| pos(v))) {
                 return Err(InitError::Invalid("loudspeaker model"));
+            }
+            if (c.lr2[1] > 0.0 || (c.lr2[0] > 0.0 && c.lr2[2] > 0.0))
+                && lr2_current_sections(
+                    c.rdc as f64,
+                    c.bl as f64,
+                    c.mms_kg as f64,
+                    c.rms as f64,
+                    c.kms as f64,
+                    [c.lr2[0] as f64, c.lr2[1] as f64, c.lr2[2] as f64],
+                    self.sample_rate as f64,
+                )
+                .is_none()
+            {
+                return Err(InitError::Invalid("admittance lr2"));
             }
             if !(pos(c.rth_vc) && pos(c.tau_vc) && pos(c.rth_mag) && pos(c.tau_mag) && c.ambient.is_finite()) {
                 return Err(InitError::Invalid("thermal model"));
@@ -1460,29 +1486,40 @@ impl ProtectedPeak {
     }
 }
 
-/// The current models' coefficients for a channel: the tuning's current
-/// model, its numerator scaled by the channel's admittance bound. A bound
-/// of exactly 1 leaves every coefficient bit-identical.
-fn bounded_current_coefficients(c: &ChannelParams, rate: f64) -> ([f32; 3], [f32; 2]) {
-    let (b, a) = current_coefficients(c.rdc as f64, c.bl as f64, c.mms_kg as f64, c.rms as f64, c.kms as f64, rate);
+/// The current models' biquad sections for a channel: the tuning's current
+/// model (single biquad without LR2, or two-stage cascade with LR2), its
+/// first-stage numerator scaled by the channel's admittance bound. A bound of
+/// exactly 1 with LR2 off leaves every coefficient bit-identical.
+fn bounded_current_coefficients(c: &ChannelParams, rate: f64) -> CurrentSections {
+    let ((b, a), s2) = lr2_current_sections(
+        c.rdc as f64,
+        c.bl as f64,
+        c.mms_kg as f64,
+        c.rms as f64,
+        c.kms as f64,
+        [c.lr2[0] as f64, c.lr2[1] as f64, c.lr2[2] as f64],
+        rate,
+    )
+    .unwrap_or_else(|| {
+        (current_coefficients(c.rdc as f64, c.bl as f64, c.mms_kg as f64, c.rms as f64, c.kms as f64, rate), None)
+    });
     if c.admittance_bound == 1.0 {
-        return (b, a);
+        return ((b, a), s2);
     }
-    (b.map(|v| v * c.admittance_bound), a)
+    ((b.map(|v| v * c.admittance_bound), a), s2)
 }
 
-/// The input power-path current model: binary32 state and output.
 #[derive(Clone, Copy, Default)]
-struct Current {
+struct CurrentStage {
     b: [f32; 3],
     a: [f32; 2],
     u: [f32; 2],
     i: [f32; 2],
 }
 
-impl Current {
+impl CurrentStage {
     fn new((b, a): ([f32; 3], [f32; 2])) -> Self {
-        Current { b, a, u: [0.0; 2], i: [0.0; 2] }
+        CurrentStage { b, a, u: [0.0; 2], i: [0.0; 2] }
     }
     #[allow(dead_code)]
     #[inline]
@@ -1505,10 +1542,42 @@ impl Current {
     }
 }
 
+/// The input power-path current model: binary32 state and output, with an
+/// optional second biquad stage for the LR2 inductive branch.
+#[derive(Clone, Copy, Default)]
+struct Current {
+    s1: CurrentStage,
+    s2: Option<CurrentStage>,
+}
+
+impl Current {
+    fn new((c1, c2): CurrentSections) -> Self {
+        Current { s1: CurrentStage::new(c1), s2: c2.map(CurrentStage::new) }
+    }
+    #[inline]
+    fn step(&mut self, u: f32) -> f32 {
+        let y = self.s1.step(u);
+        match &mut self.s2 {
+            Some(s2) => s2.step(y),
+            None => y,
+        }
+    }
+    fn clear(&mut self) {
+        self.s1.clear();
+        if let Some(s2) = &mut self.s2 {
+            s2.clear();
+        }
+    }
+    fn is_finite(&self) -> bool {
+        self.s1.is_finite() && self.s2.as_ref().is_none_or(CurrentStage::is_finite)
+    }
+}
+
 /// Largest native power/thermal substep (64 frames at 88.2/96/176.4/192 kHz).
 const MAX_SUBSTEP_FRAMES: usize = 2 * SUBSTEP_FRAMES;
 
-/// The output-monitor current model in the optimized vDSP bulk form.
+/// One biquad stage of the output-monitor current model in the optimized vDSP
+/// bulk form.
 ///
 /// The multichannel API documents a direct-form-II filter but its optimized
 /// single-channel path does not iterate that recurrence one sample at a time.
@@ -1518,22 +1587,22 @@ const MAX_SUBSTEP_FRAMES: usize = 2 * SUBSTEP_FRAMES;
 /// expression preserves that arithmetic order without depending on
 /// Accelerate or an architecture-specific vector ISA.
 #[derive(Clone, Copy)]
-struct MonitorCurrent {
+struct MonitorCurrentStage {
     b: [f32; 3],
     a: [f32; 2],
     table: [f32; 56],
     z: [f32; 2],
 }
 
-impl Default for MonitorCurrent {
+impl Default for MonitorCurrentStage {
     fn default() -> Self {
         Self { b: [0.0; 3], a: [0.0; 2], table: [0.0; 56], z: [0.0; 2] }
     }
 }
 
-impl MonitorCurrent {
+impl MonitorCurrentStage {
     fn new((b, a): ([f32; 3], [f32; 2])) -> Self {
-        MonitorCurrent { b, a, table: Self::bulk_table(b, a), z: [0.0; 2] }
+        MonitorCurrentStage { b, a, table: Self::bulk_table(b, a), z: [0.0; 2] }
     }
 
     fn bulk_table(b: [f32; 3], a: [f32; 2]) -> [f32; 56] {
@@ -1685,6 +1754,46 @@ impl MonitorCurrent {
         }
     }
 
+    fn clear(&mut self) {
+        self.z = [0.0; 2];
+    }
+    fn is_finite(&self) -> bool {
+        self.z[0].is_finite() && self.z[1].is_finite()
+    }
+}
+
+/// Output-monitor current model (one stage, or two stages when LR2 is active).
+#[derive(Clone, Copy, Default)]
+struct MonitorCurrent {
+    s1: MonitorCurrentStage,
+    s2: Option<MonitorCurrentStage>,
+}
+
+impl MonitorCurrent {
+    fn new((c1, c2): CurrentSections) -> Self {
+        MonitorCurrent { s1: MonitorCurrentStage::new(c1), s2: c2.map(MonitorCurrentStage::new) }
+    }
+
+    #[cfg(test)]
+    fn bulk_table(b: [f32; 3], a: [f32; 2]) -> [f32; 56] {
+        MonitorCurrentStage::bulk_table(b, a)
+    }
+
+    fn process(&mut self, input: &[f32], output: &mut [f32]) {
+        debug_assert_eq!(input.len(), output.len());
+        match &mut self.s2 {
+            None => self.s1.process(input, output),
+            Some(s2) => {
+                let mut mid = [0.0f32; MAX_SUBSTEP_FRAMES];
+                for (inp, out) in input.chunks(MAX_SUBSTEP_FRAMES).zip(output.chunks_mut(MAX_SUBSTEP_FRAMES)) {
+                    let n = inp.len();
+                    self.s1.process(inp, &mut mid[..n]);
+                    s2.process(&mid[..n], out);
+                }
+            }
+        }
+    }
+
     /// Replace voltages with their binary32 `u*i` products and return the
     /// corresponding unrounded binary64 sum used by the amplifier monitor.
     fn power_products_in_place(&mut self, voltage: &mut [f32]) -> f64 {
@@ -1701,10 +1810,13 @@ impl MonitorCurrent {
     }
 
     fn clear(&mut self) {
-        self.z = [0.0; 2];
+        self.s1.clear();
+        if let Some(s2) = &mut self.s2 {
+            s2.clear();
+        }
     }
     fn is_finite(&self) -> bool {
-        self.z[0].is_finite() && self.z[1].is_finite()
+        self.s1.is_finite() && self.s2.as_ref().is_none_or(MonitorCurrentStage::is_finite)
     }
 }
 
@@ -4477,6 +4589,79 @@ impl Run {
         // ---- power path on the fast-gained bank stage, from the committed
         // state at the start of the output region through the look-ahead
         let mut phat = [[0.0f64; 4]; MAX_CHANNELS];
+        let idle = self.idle;
+        let ratio = self.ratio;
+        let p_pole = self.p_pole;
+        let run_power_scalar = |c: &mut Chan, phat_row: &mut [f64; 4]| {
+            let mut cur = c.cur_in;
+            let mut pb = c.pbar_in;
+            let mut acc = 0.0f64;
+            let vfs = c.vfs;
+            let xc_slice = &c.xc[..ctl + od];
+            if cur.s2.is_none() {
+                let b0 = cur.s1.b[0] as f64;
+                let b1 = cur.s1.b[1] as f64;
+                let b2 = cur.s1.b[2] as f64;
+                let a0 = cur.s1.a[0] as f64;
+                let a1 = cur.s1.a[1] as f64;
+                let (mut u0, mut u1) = (cur.s1.u[0] as f64, cur.s1.u[1] as f64);
+                let (mut i0, mut i1) = (cur.s1.i[0] as f64, cur.s1.i[1] as f64);
+                for (idx, &xc) in xc_slice.iter().enumerate() {
+                    // input-referred (rig law 4): the power and temperature
+                    // candidates see the bank stage before any gain
+                    let u = vfs * xc;
+                    let u_f64 = u as f64;
+                    let iv = (b0 * u_f64 + b1 * u0 + b2 * u1 - a0 * i0 - a1 * i1) as f32;
+                    u1 = u0;
+                    u0 = u_f64;
+                    i1 = i0;
+                    i0 = iv as f64;
+                    acc += u_f64 * (iv as f64);
+                    if (idx + 1) % sub == 0 {
+                        let p = acc / sub as f64;
+                        acc = 0.0;
+                        let s = idx / sub;
+                        if s < SUBSTEPS {
+                            c.p_sub[s] = p;
+                        }
+                        let pamp = idle + ratio * (p * c.load_scale).max(0.0);
+                        for j in 0..4 {
+                            pb[j] = p_pole[j] * pb[j] + (1.0 - p_pole[j]) * pamp;
+                            phat_row[j] = if idx + 1 == sub { pb[j] } else { phat_row[j].max(pb[j]) };
+                        }
+                        if idx + 1 == ctl {
+                            cur.s1.u = [u0 as f32, u1 as f32];
+                            cur.s1.i = [i0 as f32, i1 as f32];
+                            c.cur_in = cur;
+                            c.pbar_in = pb;
+                        }
+                    }
+                }
+            } else {
+                for (idx, &xc) in xc_slice.iter().enumerate() {
+                    let u = vfs * xc;
+                    let iv = cur.step(u);
+                    acc += (u as f64) * (iv as f64);
+                    if (idx + 1) % sub == 0 {
+                        let p = acc / sub as f64;
+                        acc = 0.0;
+                        let s = idx / sub;
+                        if s < SUBSTEPS {
+                            c.p_sub[s] = p;
+                        }
+                        let pamp = idle + ratio * (p * c.load_scale).max(0.0);
+                        for j in 0..4 {
+                            pb[j] = p_pole[j] * pb[j] + (1.0 - p_pole[j]) * pamp;
+                            phat_row[j] = if idx + 1 == sub { pb[j] } else { phat_row[j].max(pb[j]) };
+                        }
+                        if idx + 1 == ctl {
+                            c.cur_in = cur;
+                            c.pbar_in = pb;
+                        }
+                    }
+                }
+            }
+        };
         #[cfg(target_arch = "aarch64")]
         {
             use core::arch::aarch64::*;
@@ -4485,21 +4670,27 @@ impl Run {
                 let (left, right) = self.ch.split_at_mut(ci + 1);
                 let c0 = &mut left[ci];
                 let c1 = &mut right[0];
+                if c0.cur_in.s2.is_some() || c1.cur_in.s2.is_some() {
+                    run_power_scalar(c0, &mut phat[ci]);
+                    run_power_scalar(c1, &mut phat[ci + 1]);
+                    ci += 2;
+                    continue;
+                }
                 let mut cur0 = c0.cur_in;
                 let mut cur1 = c1.cur_in;
                 let mut pb0 = c0.pbar_in;
                 let mut pb1 = c1.pbar_in;
                 // SAFETY: NEON is mandatory on aarch64; `xc` has length `ctl + od`.
                 unsafe {
-                    let b0 = vld1q_f64([cur0.b[0] as f64, cur1.b[0] as f64].as_ptr());
-                    let b1 = vld1q_f64([cur0.b[1] as f64, cur1.b[1] as f64].as_ptr());
-                    let b2 = vld1q_f64([cur0.b[2] as f64, cur1.b[2] as f64].as_ptr());
-                    let a0 = vld1q_f64([cur0.a[0] as f64, cur1.a[0] as f64].as_ptr());
-                    let a1 = vld1q_f64([cur0.a[1] as f64, cur1.a[1] as f64].as_ptr());
-                    let mut u0 = vld1q_f64([cur0.u[0] as f64, cur1.u[0] as f64].as_ptr());
-                    let mut u1 = vld1q_f64([cur0.u[1] as f64, cur1.u[1] as f64].as_ptr());
-                    let mut i0 = vld1q_f64([cur0.i[0] as f64, cur1.i[0] as f64].as_ptr());
-                    let mut i1 = vld1q_f64([cur0.i[1] as f64, cur1.i[1] as f64].as_ptr());
+                    let b0 = vld1q_f64([cur0.s1.b[0] as f64, cur1.s1.b[0] as f64].as_ptr());
+                    let b1 = vld1q_f64([cur0.s1.b[1] as f64, cur1.s1.b[1] as f64].as_ptr());
+                    let b2 = vld1q_f64([cur0.s1.b[2] as f64, cur1.s1.b[2] as f64].as_ptr());
+                    let a0 = vld1q_f64([cur0.s1.a[0] as f64, cur1.s1.a[0] as f64].as_ptr());
+                    let a1 = vld1q_f64([cur0.s1.a[1] as f64, cur1.s1.a[1] as f64].as_ptr());
+                    let mut u0 = vld1q_f64([cur0.s1.u[0] as f64, cur1.s1.u[0] as f64].as_ptr());
+                    let mut u1 = vld1q_f64([cur0.s1.u[1] as f64, cur1.s1.u[1] as f64].as_ptr());
+                    let mut i0 = vld1q_f64([cur0.s1.i[0] as f64, cur1.s1.i[0] as f64].as_ptr());
+                    let mut i1 = vld1q_f64([cur0.s1.i[1] as f64, cur1.s1.i[1] as f64].as_ptr());
                     let mut acc = vdupq_n_f64(0.0);
                     let vfs0 = c0.vfs;
                     let vfs1 = c1.vfs;
@@ -4537,11 +4728,11 @@ impl Run {
                                 c0.p_sub[s_idx] = p0;
                                 c1.p_sub[s_idx] = p1;
                             }
-                            let pamp0 = self.idle + self.ratio * (p0 * c0.load_scale).max(0.0);
-                            let pamp1 = self.idle + self.ratio * (p1 * c1.load_scale).max(0.0);
+                            let pamp0 = idle + ratio * (p0 * c0.load_scale).max(0.0);
+                            let pamp1 = idle + ratio * (p1 * c1.load_scale).max(0.0);
                             for j in 0..4 {
-                                pb0[j] = self.p_pole[j] * pb0[j] + (1.0 - self.p_pole[j]) * pamp0;
-                                pb1[j] = self.p_pole[j] * pb1[j] + (1.0 - self.p_pole[j]) * pamp1;
+                                pb0[j] = p_pole[j] * pb0[j] + (1.0 - p_pole[j]) * pamp0;
+                                pb1[j] = p_pole[j] * pb1[j] + (1.0 - p_pole[j]) * pamp1;
                                 phat[ci][j] = if s_idx == 0 { pb0[j] } else { phat[ci][j].max(pb0[j]) };
                                 phat[ci + 1][j] = if s_idx == 0 { pb1[j] } else { phat[ci + 1][j].max(pb1[j]) };
                             }
@@ -4555,10 +4746,10 @@ impl Run {
                                 vst1_f32(t_u1.as_mut_ptr(), vcvt_f32_f64(u1));
                                 vst1_f32(t_i0.as_mut_ptr(), vcvt_f32_f64(i0));
                                 vst1_f32(t_i1.as_mut_ptr(), vcvt_f32_f64(i1));
-                                cur0.u = [t_u0[0], t_u1[0]];
-                                cur0.i = [t_i0[0], t_i1[0]];
-                                cur1.u = [t_u0[1], t_u1[1]];
-                                cur1.i = [t_i0[1], t_i1[1]];
+                                cur0.s1.u = [t_u0[0], t_u1[0]];
+                                cur0.s1.i = [t_i0[0], t_i1[0]];
+                                cur1.s1.u = [t_u0[1], t_u1[1]];
+                                cur1.s1.i = [t_i0[1], t_i1[1]];
                                 c0.cur_in = cur0;
                                 c1.cur_in = cur1;
                                 c0.pbar_in = pb0;
@@ -4570,95 +4761,12 @@ impl Run {
                 ci += 2;
             }
             if ci < self.n {
-                let c = &mut self.ch[ci];
-                let mut cur = c.cur_in;
-                let b0 = cur.b[0] as f64;
-                let b1 = cur.b[1] as f64;
-                let b2 = cur.b[2] as f64;
-                let a0 = cur.a[0] as f64;
-                let a1 = cur.a[1] as f64;
-                let (mut u0, mut u1) = (cur.u[0] as f64, cur.u[1] as f64);
-                let (mut i0, mut i1) = (cur.i[0] as f64, cur.i[1] as f64);
-                let mut pb = c.pbar_in;
-                let mut acc = 0.0f64;
-                let vfs = c.vfs;
-                let xc_slice = &c.xc[..ctl + od];
-                for (idx, &xc) in xc_slice.iter().enumerate() {
-                    let u = vfs * xc;
-                    let u_f64 = u as f64;
-                    let iv = (b0 * u_f64 + b1 * u0 + b2 * u1 - a0 * i0 - a1 * i1) as f32;
-                    u1 = u0;
-                    u0 = u_f64;
-                    i1 = i0;
-                    i0 = iv as f64;
-                    acc += u_f64 * (iv as f64);
-                    if (idx + 1) % sub == 0 {
-                        let p = acc / sub as f64;
-                        acc = 0.0;
-                        let s = idx / sub;
-                        if s < SUBSTEPS {
-                            c.p_sub[s] = p;
-                        }
-                        let pamp = self.idle + self.ratio * (p * c.load_scale).max(0.0);
-                        for j in 0..4 {
-                            pb[j] = self.p_pole[j] * pb[j] + (1.0 - self.p_pole[j]) * pamp;
-                            phat[ci][j] = if idx + 1 == sub { pb[j] } else { phat[ci][j].max(pb[j]) };
-                        }
-                        if idx + 1 == ctl {
-                            cur.u = [u0 as f32, u1 as f32];
-                            cur.i = [i0 as f32, i1 as f32];
-                            c.cur_in = cur;
-                            c.pbar_in = pb;
-                        }
-                    }
-                }
+                run_power_scalar(&mut self.ch[ci], &mut phat[ci]);
             }
         }
         #[cfg(not(target_arch = "aarch64"))]
         for (ci, c) in self.ch.iter_mut().enumerate() {
-            let mut cur = c.cur_in;
-            let b0 = cur.b[0] as f64;
-            let b1 = cur.b[1] as f64;
-            let b2 = cur.b[2] as f64;
-            let a0 = cur.a[0] as f64;
-            let a1 = cur.a[1] as f64;
-            let (mut u0, mut u1) = (cur.u[0] as f64, cur.u[1] as f64);
-            let (mut i0, mut i1) = (cur.i[0] as f64, cur.i[1] as f64);
-            let mut pb = c.pbar_in;
-            let mut acc = 0.0f64;
-            let vfs = c.vfs;
-            let xc_slice = &c.xc[..ctl + od];
-            for (idx, &xc) in xc_slice.iter().enumerate() {
-                // input-referred (rig law 4): the power and temperature
-                // candidates see the bank stage before any gain
-                let u = vfs * xc;
-                let u_f64 = u as f64;
-                let iv = (b0 * u_f64 + b1 * u0 + b2 * u1 - a0 * i0 - a1 * i1) as f32;
-                u1 = u0;
-                u0 = u_f64;
-                i1 = i0;
-                i0 = iv as f64;
-                acc += u_f64 * (iv as f64);
-                if (idx + 1) % sub == 0 {
-                    let p = acc / sub as f64;
-                    acc = 0.0;
-                    let s = idx / sub;
-                    if s < SUBSTEPS {
-                        c.p_sub[s] = p;
-                    }
-                    let pamp = self.idle + self.ratio * (p * c.load_scale).max(0.0);
-                    for j in 0..4 {
-                        pb[j] = self.p_pole[j] * pb[j] + (1.0 - self.p_pole[j]) * pamp;
-                        phat[ci][j] = if idx + 1 == sub { pb[j] } else { phat[ci][j].max(pb[j]) };
-                    }
-                    if idx + 1 == ctl {
-                        cur.u = [u0 as f32, u1 as f32];
-                        cur.i = [i0 as f32, i1 as f32];
-                        c.cur_in = cur;
-                        c.pbar_in = pb;
-                    }
-                }
-            }
+            run_power_scalar(c, &mut phat[ci]);
         }
         // power (rig law 7): one gain for all systems
         let g_pow = if self.axis[3] {
@@ -5265,7 +5373,7 @@ mod fault_tests {
         assert_eq!(&table[24..32], &[0.125, 0.0, -0.25, 0.125, 0.25, 0.0, -0.5, 0.25]);
 
         let input: [f32; 16] = core::array::from_fn(|i| (i as f32 - 7.0) / 13.0);
-        let mut whole = MonitorCurrent { b, a, table, z: [0.0; 2] };
+        let mut whole = MonitorCurrent { s1: MonitorCurrentStage { b, a, table, z: [0.0; 2] }, s2: None };
         let mut split = whole;
         let mut whole_output = [0.0; 16];
         let mut split_output = [0.0; 16];
@@ -5273,7 +5381,21 @@ mod fault_tests {
         split.process(&input[..8], &mut split_output[..8]);
         split.process(&input[8..], &mut split_output[8..]);
         assert_eq!(whole_output.map(f32::to_bits), split_output.map(f32::to_bits));
-        assert_eq!(whole.z.map(f32::to_bits), split.z.map(f32::to_bits));
+        assert_eq!(whole.s1.z.map(f32::to_bits), split.s1.z.map(f32::to_bits));
+
+        // Two-stage (LR2) cascade is also chunk-stable and agrees with Current.
+        let secs = lr2_current_sections(4.0, 1.8, 1.0e-3, 1.2, 10_000.0, [0.25, 1.0e-4, 6.0e-5], 48_000.0).unwrap();
+        let mut whole2 = MonitorCurrent::new(secs);
+        let mut split2 = whole2;
+        let mut scalar2 = Current::new(secs);
+        whole2.process(&input, &mut whole_output);
+        split2.process(&input[..8], &mut split_output[..8]);
+        split2.process(&input[8..], &mut split_output[8..]);
+        assert_eq!(whole_output.map(f32::to_bits), split_output.map(f32::to_bits));
+        for (x, y) in input.iter().zip(whole_output.iter()) {
+            let s = scalar2.step(*x);
+            assert!((s - y).abs() < 1e-5, "scalar {s} vs monitor {y}");
+        }
     }
 
     #[test]

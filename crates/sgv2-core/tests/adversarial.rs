@@ -4,10 +4,9 @@
 //! allows, so these tests attack that from every side the host, the sense
 //! bus and the parameter blob can reach:
 //!
-//! 1. **Output bound.** `|out[n]| <= |in[n - latency]|` for every unit (no
-//!    unit has gain above 0 dB; the spp3 pilot is not generated yet, only its
-//!    program headroom, so there is no pilot to allow for), and a non-finite
-//!    input sample leaves as 0.
+//! 1. **Output bound.** Account for the spp3 pilot, the atsp gain
+//!    dezipper and the lsm2 multiband mix. Non-finite input to atsp
+//!    leaves as zero, and its output never exceeds digital full scale.
 //! 2. **Finite output.** Any input, including NaN, +-Inf, subnormals and very
 //!    large finite values, gives finite output and finite model state.
 //! 3. **Slice invariance.** Output and state are bit-identical across random
@@ -45,6 +44,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
+mod atsp_reference;
 mod review_common;
 
 use proptest::prelude::*;
@@ -765,6 +765,82 @@ fn cfg(cases: u32) -> Config {
 // ---------------------------------------------------------------------------
 // Properties 1, 2 and 7 on every unit.
 
+/// A settled gain plus a fixed margin misses call-dependent rounding
+/// during startup. Replay the linked targets through a separate dezipper
+/// and check each sample against its own correctly rounded product.
+fn check_atsp_samples(p: atsp::Params, x: &[Vec<f32>], calls: &[usize], out: &[Vec<f32>]) {
+    let win = atsp::window_frames(p.sample_rate as f64);
+    let mut fragments = Vec::new();
+    for &call in calls {
+        fragments.extend(std::iter::repeat_n(atsp::FRAGMENT, call / atsp::FRAGMENT));
+        if call % atsp::FRAGMENT != 0 {
+            fragments.push(call % atsp::FRAGMENT);
+        }
+    }
+    // A second render split only at the unit's own fragment boundaries
+    // exposes every target when at most one tick can finish per fragment.
+    // 512 is a multiple of eight, so mono grouping is unchanged too.
+    let replay = render(&mut atsp::Unit::new(p), x, None, &fragments, &mut no_sense, true);
+    for (c, (input, output)) in x.iter().zip(out).enumerate() {
+        let mut targets = vec![0.0; input.len()]; // startup mute until the first tick
+        let mut tick = win;
+        for (end, t) in &replay.tele {
+            if *end >= tick {
+                let target = t.channels[c].gain;
+                assert!((0.0..=1.0).contains(&target));
+                targets[tick..(tick + win).min(input.len())].fill(target);
+                tick += win;
+            }
+        }
+        let gains = if x.len() == 1 {
+            atsp_reference::mono(p.sample_rate as f64, &targets, &fragments)
+        } else {
+            atsp_reference::multichannel(p.sample_rate as f64, &targets, &fragments)
+        };
+        assert_eq!(gains.len(), output.len());
+        for (k, (&y, gain)) in output.iter().zip(gains).enumerate() {
+            let i = input[k];
+            let held = if i.is_finite() { i.clamp(-atsp::INPUT_FS, atsp::INPUT_FS) } else { 0.0 };
+            // Two binary32 significands need at most 48 bits. The f64 product
+            // is exact, so casting once allows only the final half-ULP rounding.
+            let product = f64::from(held) * f64::from(gain);
+            assert_eq!(y, (product as f32).clamp(-1.0, 1.0), "atsp ch{c}[{k}] input {i:e} gain {gain}");
+        }
+    }
+}
+
+fn check_atsp_render(p: atsp::Params, seed: u64, len: usize, amp: f32, h: Hostility, calls: &[usize]) {
+    let n = p.channels as usize;
+    let mut u = atsp::Unit::new(p);
+    assert!(!u.is_failsafe());
+    let x = signal(seed ^ 1, n, len, amp, h);
+    let rr = render(&mut u, &x, None, calls, &mut no_sense, false);
+    assert!(rr.out.iter().flatten().all(|y| y.abs() <= 1.0));
+    if calls.iter().all(|&m| m.min(atsp::FRAGMENT) <= u.window_frames()) {
+        check_atsp_samples(p, &x, calls, &rr.out);
+    } else {
+        // Shorter windows can finish several ticks in one fragment.
+        // Telemetry only exposes the last one. Keep the existing bound.
+        check_bound(&x, &rr.out, 0, u.gain_peak(), "atsp");
+    }
+    check_state_finite(&rr.tele[0].1, n, "atsp");
+}
+
+// Minimized atsp_bounded_finite_no_alloc failure from nixos-aurora run 49371038294.
+// The first sample past the old peak estimate was ch0[7507].
+#[test]
+fn atsp_mono_high_rate_startup() {
+    let seed = 29_324_744_125_633_509;
+    let p = atsp_params(seed, 1, 512, 191_220, false);
+    check_atsp_render(p, seed, 7554, 0.01, Hostility::Clean, &slices(5_488_255_642_107_494_696));
+}
+
+#[test]
+fn atsp_multichannel_one_frame_startup() {
+    let p = atsp_params(1, 2, 512, 136_142, false);
+    check_atsp_render(p, 1, 12_000, 0.01, Hostility::Clean, &[1]);
+}
+
 proptest! {
     #![proptest_config(cfg(48))]
 
@@ -790,13 +866,7 @@ proptest! {
         len in 1usize..40_000, amp in 0.01f32..4.0, h in hostility(), sl in any::<u64>(),
     ) {
         let p = atsp_params(seed, n, blk, rate, hot);
-        let mut u = atsp::Unit::new(p);
-        prop_assert!(!u.is_failsafe());
-        let x = signal(seed ^ 1, n, len, amp, h);
-        let rr = render(&mut u, &x, None, &slices(sl), &mut no_sense, false);
-        // the dezipper passes up to its own peak, as the reference's does
-        check_bound(&x, &rr.out, 0, u.gain_peak(), "atsp");
-        check_state_finite(&rr.tele[0].1, n, "atsp");
+        check_atsp_render(p, seed, len, amp, h, &slices(sl));
     }
 
     #[test]

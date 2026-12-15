@@ -808,6 +808,17 @@ def locked():
         os.close(fd)
 
 
+def live_sound_into(root):
+    """speakerguardd-provision's --root moves its reads of /proc/asound and
+    /dev/snd along with its writes (its tests fake the cards there). A dry
+    run compiles against this Mac's live cards, so the test root links them
+    in."""
+    for path in ("/proc/asound", "/dev/snd"):
+        link = os.path.join(root, path.lstrip("/"))
+        os.makedirs(os.path.dirname(link), exist_ok=True)
+        os.symlink(path, link)
+
+
 def cmd_check(a):
     """A dry run: collect, compile and self-check this Mac's tuning in the
     /run scratch only. Nothing is stored and no configuration is written.
@@ -859,6 +870,7 @@ def cmd_check(a):
             step("compile", "cannot-run", "speakerguardd v2 is not installed")
             return finish("cannot-run", EXIT_RETRY, "speakerguardd v2 is not installed: only the bundle was checked")
         root = os.path.join(work, "root")
+        live_sound_into(root)
         r = run([prov_tool, "run", "--force", "--bundle", bdir, "--root", root])
         params = os.path.join(root, PARAMS.lstrip("/"))
         if r.returncode != 0 or not os.path.isfile(params):

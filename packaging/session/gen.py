@@ -21,8 +21,11 @@ The graph, per machine:
                                   sense (ALSA) ┘
 
 - On a Mac with spatial audio (speakerguardd#355) the voicing sink takes
-  the 7.1.4 program, with the spatial renderer in front of the voicing in
-  the same filter graph: still the one speaker sink (spatial_pipewire_conf).
+  the 7.1 (8-channel) program, with the spatial renderer in front of the
+  voicing in the same filter graph: still the one speaker sink
+  (spatial_pipewire_conf). The default endpoint stays at <= 8 channels so
+  stock Wine/Proton and PulseAudio PA_STREAM_FIX_CHANNELS clients negotiate
+  standard 7.1 surround cleanly (speakerguardd#379).
 - The voicing stage is the machine's voicing graph, loaded by WirePlumber's
   software-dsp in front of the protect stage. Its output stream targets the
   node named alsa_output.platform-sound.RawSpeakers, which on v2 is the
@@ -279,17 +282,20 @@ def butterworth_q(order):
     return [1.0 / (2.0 * math.sin((2 * k - 1) * math.pi / (2 * order))) for k in range(1, order // 2 + 1)]
 
 
+# Keep both internal playback stages out of WirePlumber mixer restore.
+# A stale stream mute would otherwise silence the chain even when the
+# user-facing speaker sink is unmuted and protection has been granted.
 def voicing_conf(m, c, w, spatial=False):
     """One stereo chain, in unit-lane order, mapped to physical AUX ports
     with the same map as the protection input. Volume is handled by the
     chain control, so PipeWire must not attenuate the audio a second time.
 
-    With `spatial`, the same sink takes the 7.1.4 program instead: the
-    spatial renderer (12 channels to stereo, docs/SPATIAL-AUDIO.md) runs in
+    With `spatial`, the same sink takes the 7.1 (8-channel) program instead:
+    the spatial renderer (8 channels to stereo, docs/SPATIAL-AUDIO.md) runs in
     the same filter graph in front of the voicing, so the Mac still has one
     speaker sink, under the same name and with the same volume control, and
     the voicing, its output stream and everything after it are unchanged.
-    Stereo programs leave FC..TRR silent, and the renderer passes FL and FR
+    Stereo programs leave FC..SR silent, and the renderer passes FL and FR
     through bit-exact. The module carries a load condition on the context
     property spatial_property(m), which only the spatial fragment
     provisioning links (spatial_pipewire_conf) sets: the stereo module
@@ -328,7 +334,7 @@ def voicing_conf(m, c, w, spatial=False):
     channels, positions, condition, spatial_node, spatial_prop = 2, "[ FL FR ]", "", "", ""
     if spatial:
         # the renderer's stereo output takes the place of the sink's two
-        # inputs; the sink's inputs are the renderer's twelve
+        # inputs; the sink's inputs are the renderer's eight (7.1)
         stereo = inputs.split()
         links = "".join(f' {{ output = "spatial:out_{ch}" input = {stereo[ch]} }}' for ch in (0, 1)) + links
         inputs = " ".join(f'"spatial:in_{i}"' for i in range(SPATIAL_CHANNELS))
@@ -398,6 +404,7 @@ def voicing_conf(m, c, w, spatial=False):
            }}
            playback.props = {{
                node.name = "sgv2.voicing.{m}.out"
+               state.restore-props = false
                target.object = "{PROTECT_INPUT}"
                audio.rate = {c['rate']}
                audio.channels = {amps}
@@ -691,6 +698,7 @@ context.modules = [
             }}
             playback.props = {{
                 node.name          = "{n['protect_out']}"
+                state.restore-props = false
                 node.description   = "{c['name']} speaker protection output"
                 audio.rate         = {c['rate']}
                 audio.channels     = {amps}
@@ -869,9 +877,9 @@ MIC_PARAMS = "/run/speakerguardd/mic.bin"
 
 SPATIAL_PIPEWIRE = "sgv2-spatial-{}.conf"
 SPATIAL_PARAMS = "/run/speakerguardd/spatial.bin"
-SPATIAL_PLUGIN = "https://aurora-silicon.org/lv2/sgv2#spatial-12ch"
-SPATIAL_CHANNELS = 12
-SPATIAL_POSITIONS = "[ FL FR FC LFE RL RR SL SR TFL TFR TRL TRR ]"
+SPATIAL_PLUGIN = "https://aurora-silicon.org/lv2/sgv2#spatial-8ch"
+SPATIAL_CHANNELS = 8
+SPATIAL_POSITIONS = "[ FL FR FC LFE RL RR SL SR ]"
 # The rate every spatial blob is compiled for (provisioning's spatial_step);
 # the renderer is silent at any other.
 SPATIAL_RATE = 48000
@@ -893,7 +901,7 @@ def spatial_variant(c):
 
 
 def spatial_pipewire_conf(m, name, rate=SPATIAL_RATE, source=None, family=None):
-    """The spatial fragment: selects the 7.1.4 variant of `sgv2.voicing.<m>`.
+    """The spatial fragment: selects the 7.1 variant of `sgv2.voicing.<m>`.
 
     Written into /run/speakerguardd-graph/spatial/pipewire only when
     provisioning compiles a valid bound spatial blob for this Mac, and
@@ -906,9 +914,9 @@ def spatial_pipewire_conf(m, name, rate=SPATIAL_RATE, source=None, family=None):
     """
     spk = speakers_name({"family": family or wiring.family_name(None, name), "name": name})
     return f"""# Generated by packaging/session/gen.py from {source or f'fixtures/{m}.json'}; do not edit.
-# speakerguardd v2: 7.1.4 spatial audio for the {spk}.
+# speakerguardd v2: 7.1 spatial audio for the {spk}.
 # The speaker graph (sgv2-{m}.conf) then loads "{spk}" with the spatial
-# renderer in front of the voicing: one speaker sink, 12 channels in
+# renderer in front of the voicing: one speaker sink, 8 channels in
 # (stereo passes through bit-exact), the same name and volume.
 
 context.properties = {{
@@ -1109,6 +1117,95 @@ monitor.alsa.rules = [
     }}
 ]
 """
+
+
+
+SELFCHECK_BOUND = ("board", "kernel", "params_sha256", "wiring", "audio")
+
+
+def _read_bind(path):
+    try:
+        with open(path) as f:
+            return dict(l.split("=", 1) for l in f.read().splitlines() if "=" in l)
+    except OSError:
+        return {}
+
+
+def _write_atomic(path, text, mode=0o644):
+    tmp = path + ".new"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC | os.O_NOFOLLOW, mode)
+    try:
+        os.fchmod(fd, mode)
+        os.write(fd, text.encode())
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.rename(tmp, path)
+
+
+def selfcheck_record_matches(report, bind):
+    """Require agreement between the flat proof and its graph description."""
+    r = report["record"]
+    c = report.get("machine")
+    if bind.get("result") != "pass" or r.get("result") != "pass" or not c:
+        return False
+    for key in SELFCHECK_BOUND:
+        default = "-" if key == "audio" else None
+        if str(r.get(key, default)) != bind.get(key, default):
+            return False
+    return all(k in r and k in c and r[k] == c[k] and str(r[k]) == bind.get(k)
+               for k in wiring.SPEAKER_ENDPOINT_FIELDS)
+
+
+def generate_graph(state, pipewire_dir, wireplumber_dir, log=None):
+    """Generate the PipeWire and WirePlumber speaker graph files from a
+    passing, bound self-check record."""
+    with open(os.path.join(state, "selfcheck.json")) as f:
+        report = json.load(f)
+    rec, w, c = report["record"], report["wiring"], report.get("machine")
+    if rec["result"] != "pass":
+        raise SystemExit("the self-check has not passed: nothing to generate")
+    if not c:
+        raise SystemExit("the self-check record has no machine description: run it again")
+    units = wiring.qualification(state, rec["board"], os.uname().release)
+    qualification_policy(rec["board"], units)
+    m = rec["key"]
+    c = dict(c, board=rec["board"], aid=w.get("aid"))
+    enabled = runtime_voicing_enabled(rec["board"])
+    bind_path = os.path.join(state, "provision.bind")
+    bound_mode = False
+    if os.path.exists(bind_path):
+        with open(bind_path) as f:
+            bound_mode = any(line.strip() == "voicing_pre=true" for line in f)
+    if enabled != bound_mode:
+        raise SystemExit("voicing gate changed since compilation: run speakerguardd-provision again")
+    try:
+        with open(os.path.join(state, "provision.json")) as f:
+            provisioned = json.load(f)
+    except (OSError, ValueError) as e:
+        raise SystemExit(f"the provisioning record cannot be read ({e}): run speakerguardd-provision again")
+    # The graph and raw-PCM exclusions must describe the same ALSA
+    # endpoints. Older records without device numbers are regenerated.
+    for field in wiring.SPEAKER_ENDPOINT_FIELDS:
+        if field not in c or field not in provisioned or c[field] != provisioned[field]:
+            raise SystemExit(f"{field} changed between provisioning and self-check: run both again")
+    if not selfcheck_record_matches(report, _read_bind(os.path.join(state, "selfcheck.bind"))):
+        raise SystemExit("the self-check report and binding disagree: run it again")
+    if type(c["speaker_dev"]) is not int or (c["sense"] and type(c["sense_dev"]) is not int):
+        raise SystemExit("the self-check record does not identify the required speaker PCMs: run it again")
+    if enabled and provisioned.get("aid") != c["aid"]:
+        raise SystemExit(f"the self-check record names speaker identity {c['aid']!r}, the provisioned bundle "
+                         f"{provisioned.get('aid')!r}: run speakerguardd-provision and the self-check again")
+    src = f"the self-check of {rec['board']} ({rec['kernel']})"
+    for d, name, text in (
+        (pipewire_dir, f"sgv2-{m}.conf", pipewire_conf(m, c, (w["unit_channels"], w["sense_ports"], w["hash"]), src, voicing_pre=enabled)),
+        (wireplumber_dir, f"60-sgv2-{m}.conf", wireplumber_conf(m, c, src, voicing_pre=enabled)),
+    ):
+        os.makedirs(d, mode=0o755, exist_ok=True)
+        os.chmod(d, 0o755)  # the seat user's PipeWire and WirePlumber read it, whatever the caller's umask
+        _write_atomic(os.path.join(d, name), text)
+        if log is not None:
+            log(f"wrote {os.path.join(d, name)}")
 
 
 def outputs():
