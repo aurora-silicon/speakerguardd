@@ -54,6 +54,344 @@ pub fn current_coefficients(r: f64, bl: f64, m: f64, d: f64, k: f64, rate: f64) 
     (b, [d1 / d0, d2 / d0])
 }
 
+/// Pair of biquad sections `(b, [a1, a2])` for the current model.
+///
+/// When the LR2 inductive branch is inactive (`le == 0` and either `r2 == 0`
+/// or `l2 == 0`), the second section is `None` and the first section is
+/// bit-identical to [`current_coefficients`].
+pub type CurrentSections = (([f32; 3], [f32; 2]), Option<([f32; 3], [f32; 2])>);
+
+#[derive(Clone, Copy)]
+struct C64(f64, f64);
+
+impl C64 {
+    #[inline]
+    fn add(self, o: Self) -> Self {
+        Self(self.0 + o.0, self.1 + o.1)
+    }
+    #[inline]
+    fn sub(self, o: Self) -> Self {
+        Self(self.0 - o.0, self.1 - o.1)
+    }
+    #[inline]
+    fn mul(self, o: Self) -> Self {
+        Self(self.0 * o.0 - self.1 * o.1, self.0 * o.1 + self.1 * o.0)
+    }
+    #[inline]
+    fn div(self, o: Self) -> Self {
+        let n = o.0 * o.0 + o.1 * o.1;
+        Self((self.0 * o.0 + self.1 * o.1) / n, (self.1 * o.0 - self.0 * o.1) / n)
+    }
+    #[inline]
+    fn norm2(self) -> f64 {
+        self.0 * self.0 + self.1 * self.1
+    }
+    #[inline]
+    fn abs(self) -> f64 {
+        libm::hypot(self.0, self.1)
+    }
+    #[inline]
+    fn exp(self) -> Self {
+        let r = libm::exp(self.0);
+        Self(r * libm::cos(self.1), r * libm::sin(self.1))
+    }
+}
+
+/// Find all roots of a monic real polynomial `sum_{k=0}^{deg} c[k] x^k`
+/// (`deg` in `3..=4`, `c[deg] == 1.0`) via Aberth-Ehrlich iteration.
+fn monic_roots(c: &[f64], deg: usize) -> Option<[C64; 4]> {
+    let mut z = [C64(0.0, 0.0); 4];
+    for k in 0..deg {
+        let th = 2.0 * PI * (k as f64) / (deg as f64) + 0.1234567;
+        z[k] = C64(libm::cos(th), libm::sin(th));
+    }
+    for _ in 0..128 {
+        let mut max_step = 0.0f64;
+        for i in 0..deg {
+            let zi = z[i];
+            // Horner for P(zi) and P'(zi)
+            let mut p = C64(c[deg], 0.0);
+            let mut dp = C64(0.0, 0.0);
+            for k in (0..deg).rev() {
+                dp = dp.mul(zi).add(p);
+                p = p.mul(zi).add(C64(c[k], 0.0));
+            }
+            if p.abs() < 1e-14 {
+                continue;
+            }
+            if dp.norm2() == 0.0 {
+                return None;
+            }
+            let ratio = p.div(dp);
+            let mut sum = C64(0.0, 0.0);
+            for j in 0..deg {
+                if j == i {
+                    continue;
+                }
+                let diff = zi.sub(z[j]);
+                if diff.norm2() == 0.0 {
+                    return None;
+                }
+                sum = sum.add(C64(1.0, 0.0).div(diff));
+            }
+            let denom = C64(1.0, 0.0).sub(ratio.mul(sum));
+            if denom.norm2() == 0.0 {
+                return None;
+            }
+            let step = ratio.div(denom);
+            z[i] = zi.sub(step);
+            max_step = max_step.max(step.abs());
+        }
+        if max_step < 1e-13 {
+            break;
+        }
+    }
+    for zi in z.iter().take(deg) {
+        if !(zi.0.is_finite() && zi.1.is_finite()) {
+            return None;
+        }
+        let mut p = C64(c[deg], 0.0);
+        for k in (0..deg).rev() {
+            p = p.mul(*zi).add(C64(c[k], 0.0));
+        }
+        let scale = 1.0 + libm::pow(zi.abs(), deg as f64);
+        if p.abs() > 1e-7 * scale {
+            return None;
+        }
+    }
+    Some(z)
+}
+
+#[inline]
+fn eval_biquad(b: [f32; 3], a: [f32; 2], w: f64) -> C64 {
+    let z1 = C64(libm::cos(w), -libm::sin(w));
+    let z2 = C64(libm::cos(2.0 * w), -libm::sin(2.0 * w));
+    let num = C64(b[0] as f64, 0.0).add(C64(b[1] as f64, 0.0).mul(z1)).add(C64(b[2] as f64, 0.0).mul(z2));
+    let den = C64(1.0, 0.0).add(C64(a[0] as f64, 0.0).mul(z1)).add(C64(a[1] as f64, 0.0).mul(z2));
+    num.div(den)
+}
+
+#[inline]
+fn biquad_stable(a: [f32; 2]) -> bool {
+    let (a1, a2) = (a[0] as f64, a[1] as f64);
+    a1.is_finite() && a2.is_finite() && a2.abs() < 1.0 && a1.abs() < 1.0 + a2
+}
+
+/// Current-model biquad cascade with an optional passive LR2 inductive branch
+/// `Z_lr2(s) = s Le + (R2 s L2) / (R2 + s L2)` in series with `Rdc` and the
+/// first mechanical resonator.
+///
+/// With `[r2, le, l2]` inactive (`le == 0` and either `r2 == 0` or `l2 == 0`),
+/// returns [`current_coefficients`] as a single section so non-LR2 models stay
+/// bit-identical. With LR2 active, discretizes the continuous-time passive
+/// admittance `Y(s) = 1 / Z(s)` by matched-z (`z = exp(s / rate)`) into two
+/// real biquad sections with exact DC gain `1 / Rdc`, and checks strict pole
+/// stability and passivity (`Re Y(e^{iw}) >= 0` across `[0, pi]`). Returns
+/// `None` if the branch is non-passive or the discrete realization is not
+/// strictly stable and passive.
+#[allow(clippy::too_many_arguments)]
+pub fn lr2_current_sections(
+    r: f64,
+    bl: f64,
+    m: f64,
+    d: f64,
+    k: f64,
+    lr2: [f64; 3],
+    rate: f64,
+) -> Option<CurrentSections> {
+    let [r2, le, l2] = lr2;
+    if ![r, bl, m, d, k, rate, r2, le, l2].iter().all(|v| v.is_finite())
+        || r <= 0.0
+        || m <= 0.0
+        || d <= 0.0
+        || k <= 0.0
+        || rate <= 0.0
+        || r2 < 0.0
+        || le < 0.0
+        || l2 < 0.0
+    {
+        return None;
+    }
+    let has_par = r2 > 0.0 && l2 > 0.0;
+    let has_le = le > 0.0;
+    if !has_le && !has_par {
+        return Some((current_coefficients(r, bl, m, d, k, rate), None));
+    }
+
+    // Mechanical numerator zeros mapped via z = exp(s / rate)
+    let sigma = d / (2.0 * m);
+    let disc = k / m - sigma * sigma;
+    let z1: [f64; 3] = if disc >= 0.0 {
+        let radius = libm::exp(-sigma / rate);
+        [1.0, -2.0 * radius * libm::cos(libm::sqrt(disc) / rate), radius * radius]
+    } else {
+        let root = libm::sqrt(-disc);
+        let (p0, p1) = (libm::exp((-sigma + root) / rate), libm::exp((-sigma - root) / rate));
+        [1.0, -(p0 + p1), p0 * p1]
+    };
+    let z2: [f64; 3] = if has_par { [1.0, -libm::exp(-r2 / (l2 * rate)), 0.0] } else { [1.0, 0.0, 0.0] };
+
+    // Continuous-time denominator D(s) = r N(s) + bl^2 s p_den(s) + p_num(s) p_mech(s)
+    // in ascending powers of s.
+    let (deg, dc) = if has_par {
+        // p_den = r2 + l2 s, p_num = r2 (le + l2) s + le l2 s^2
+        let p_l1 = r2 * (le + l2);
+        let p_l2 = le * l2;
+        let c0 = r * k * r2;
+        let c1 = r * (d * r2 + k * l2) + bl * bl * r2 + p_l1 * k;
+        let c2 = r * (m * r2 + d * l2) + bl * bl * l2 + p_l1 * d + p_l2 * k;
+        let c3 = r * m * l2 + p_l1 * m + p_l2 * d;
+        let c4 = p_l2 * m;
+        if has_le {
+            (4usize, [c0, c1, c2, c3, c4])
+        } else {
+            (3usize, [c0, c1, c2, c3, 0.0])
+        }
+    } else {
+        // has_le only: p_den = 1, p_num = le s
+        let c0 = r * k;
+        let c1 = r * d + bl * bl + le * k;
+        let c2 = r * m + le * d;
+        let c3 = le * m;
+        (3usize, [c0, c1, c2, c3, 0.0])
+    };
+    if !(dc[0] > 0.0 && dc[deg] > 0.0) {
+        return None;
+    }
+
+    // Frequency-scale u = s / s0 so the monic polynomial has |c0| = 1.
+    let s0 = libm::pow(dc[0] / dc[deg], 1.0 / deg as f64);
+    if !(s0.is_finite() && s0 > 0.0) {
+        return None;
+    }
+    let mut monic = [0.0f64; 5];
+    let lead = dc[deg] * libm::pow(s0, deg as f64);
+    for j in 0..deg {
+        monic[j] = dc[j] * libm::pow(s0, j as f64) / lead;
+    }
+    monic[deg] = 1.0;
+
+    let u_roots = monic_roots(&monic, deg)?;
+    let mut s_poles = [C64(0.0, 0.0); 4];
+    for j in 0..deg {
+        let sp = C64(u_roots[j].0 * s0, u_roots[j].1 * s0);
+        if !(sp.0 < 0.0 && sp.0.is_finite() && sp.1.is_finite()) {
+            return None;
+        }
+        s_poles[j] = sp;
+    }
+
+    // Map poles via z = exp(s / rate) and factor into two real quadratics,
+    // pairing a complex-conjugate pair (when present) into stage 1 alongside
+    // the resonant mechanical zeros for numerical conditioning.
+    let mut used = [false; 4];
+    let mut quads: [[f64; 2]; 2] = [[0.0; 2]; 2];
+    let mut nq = 0usize;
+    // Complex conjugate pairs first -> stage 1
+    for i in 0..deg {
+        if used[i] || s_poles[i].1.abs() <= 1e-9 * s_poles[i].abs().max(1.0) {
+            continue;
+        }
+        // Find its conjugate partner
+        let mut best = None;
+        let mut best_err = f64::INFINITY;
+        for j in (i + 1)..deg {
+            if used[j] {
+                continue;
+            }
+            let err = libm::hypot(s_poles[i].0 - s_poles[j].0, s_poles[i].1 + s_poles[j].1);
+            if err < best_err {
+                best_err = err;
+                best = Some(j);
+            }
+        }
+        let j = best?;
+        if best_err > 1e-5 * s_poles[i].abs().max(1.0) {
+            return None;
+        }
+        used[i] = true;
+        used[j] = true;
+        if nq >= 2 {
+            return None;
+        }
+        let zp = C64(0.5 * (s_poles[i].0 + s_poles[j].0) / rate, 0.5 * (s_poles[i].1 - s_poles[j].1) / rate).exp();
+        quads[nq] = [-2.0 * zp.0, zp.norm2()];
+        nq += 1;
+    }
+    // Remaining real poles
+    let mut reals = [0.0f64; 4];
+    let mut nr = 0usize;
+    for i in 0..deg {
+        if !used[i] {
+            reals[nr] = libm::exp(s_poles[i].0 / rate);
+            nr += 1;
+        }
+    }
+    let mut ri = 0usize;
+    while ri < nr {
+        if nq >= 2 {
+            return None;
+        }
+        if ri + 1 < nr {
+            quads[nq] = [-(reals[ri] + reals[ri + 1]), reals[ri] * reals[ri + 1]];
+            ri += 2;
+        } else {
+            quads[nq] = [-reals[ri], 0.0];
+            ri += 1;
+        }
+        nq += 1;
+    }
+    if nq != 2 {
+        return None;
+    }
+
+    // Quantize poles to binary32 first, then match DC gain against the
+    // quantized denominators so 192 kHz pole rounding cannot skew DC gain.
+    let a1 = [r32(quads[0][0]), r32(quads[0][1])];
+    let a2 = [r32(quads[1][0]), r32(quads[1][1])];
+    if !(biquad_stable(a1) && biquad_stable(a2)) {
+        return None;
+    }
+    let dc1_num = z1[0] + z1[1] + z1[2];
+    let dc1_den = 1.0 + a1[0] as f64 + a1[1] as f64;
+    let dc2_num = z2[0] + z2[1] + z2[2];
+    let dc2_den = 1.0 + a2[0] as f64 + a2[1] as f64;
+    if !(dc1_num > 0.0 && dc1_den > 0.0 && dc2_num > 0.0 && dc2_den > 0.0) {
+        return None;
+    }
+    let g1 = (1.0 / r) * (dc1_den / dc1_num);
+    let g2 = dc2_den / dc2_num;
+    let b1 = [r32(z1[0] * g1), r32(z1[1] * g1), r32(z1[2] * g1)];
+    let b2 = [r32(z2[0] * g2), r32(z2[1] * g2), r32(z2[2] * g2)];
+
+    if !b1.iter().chain(&b2).all(|v| v.is_finite()) {
+        return None;
+    }
+
+    // Verify discrete passivity Re(H(e^{iw})) >= 0 on a dense log + linear grid.
+    const LOG_PTS: usize = 128;
+    const LIN_PTS: usize = 128;
+    if rate > 2.0 {
+        for j in 0..LOG_PTS {
+            let f = libm::pow(10.0, (j as f64 / (LOG_PTS - 1) as f64) * libm::log10(rate / 2.0));
+            let w = 2.0 * PI * f / rate;
+            let h = eval_biquad(b1, a1, w).mul(eval_biquad(b2, a2, w));
+            if !(h.0.is_finite() && h.0 >= 0.0) {
+                return None;
+            }
+        }
+    }
+    for j in 0..=LIN_PTS {
+        let w = PI * (j as f64) / (LIN_PTS as f64);
+        let h = eval_biquad(b1, a1, w).mul(eval_biquad(b2, a2, w));
+        if !(h.0.is_finite() && h.0 >= 0.0) {
+            return None;
+        }
+    }
+
+    Some(((b1, a1), Some((b2, a2))))
+}
+
 /// The stable real quadratic `d0 + d1 z^-1 + d2 z^-2` with magnitudes `q`
 /// at `0, pi/3, 2pi/3`, by spectral factorization, every step in binary32.
 /// The four contractions are explicit: native's ARM64 builder uses FMA,
@@ -1160,5 +1498,60 @@ mod tests {
             assert!((got - want).abs() < 1e-5, "om {om} factor {factor}: {got} vs {want}");
         }
         assert!(g < 1.0 && g > 0.0);
+    }
+
+    #[test]
+    fn lr2_inactive_matches_current_coefficients_bit_for_bit() {
+        let base = current_coefficients(4.0, 1.8, 1.0e-3, 1.2, 10_000.0, 48_000.0);
+        for lr2 in [[0.0, 0.0, 0.0], [0.2, 0.0, 0.0], [0.0, 0.0, 1e-4]] {
+            let (s1, s2) = lr2_current_sections(4.0, 1.8, 1.0e-3, 1.2, 10_000.0, lr2, 48_000.0).unwrap();
+            assert!(s2.is_none());
+            assert_eq!(s1.0.map(f32::to_bits), base.0.map(f32::to_bits));
+            assert_eq!(s1.1.map(f32::to_bits), base.1.map(f32::to_bits));
+        }
+    }
+
+    #[test]
+    fn lr2_active_is_stable_passive_and_tracks_continuous_admittance() {
+        // Synthetic woofer and tweeter parameter sets (not taken from any tuning).
+        let cases = [
+            (4.0, 1.8, 1.0e-3, 1.2, 10_000.0, [0.25, 1.0e-4, 6.0e-5]),
+            (4.0, 0.5, 5.0e-5, 0.12, 5_000.0, [0.15, 1.0e-5, 8.0e-6]),
+            (4.0, 1.8, 1.0e-3, 1.2, 10_000.0, [0.0, 1.5e-4, 0.0]),
+            (4.0, 1.8, 1.0e-3, 1.2, 10_000.0, [0.25, 0.0, 8.0e-5]),
+        ];
+        for (r, bl, m, d, k, lr2) in cases {
+            for rate in [44_100.0, 48_000.0, 96_000.0, 192_000.0] {
+                let ((b1, a1), s2) = lr2_current_sections(r, bl, m, d, k, lr2, rate).unwrap();
+                let (b2, a2) = s2.expect("active LR2 produces a second stage");
+                assert!(biquad_stable(a1) && biquad_stable(a2));
+                // DC gain matches 1 / Rdc within f32 quantization tolerance
+                // (at 192 kHz, (2 pi f0 / rate)^2 ~ 1e-4 so 1 ULP on b1 shifts DC by ~2e-4).
+                let h0 = eval_biquad(b1, a1, 0.0).mul(eval_biquad(b2, a2, 0.0));
+                let dc_tol = if rate <= 48_000.0 { 1e-4 } else { 1e-3 };
+                assert!((h0.0 * r - 1.0).abs() < dc_tol, "rate {rate}: dc gain {} vs {}", h0.0, 1.0 / r);
+                // Audio-band real admittance matches continuous Z(iw)^-1 within 1.5%.
+                for f in [50.0, 150.0, 400.0, 1_000.0] {
+                    let w = 2.0 * PI * f;
+                    let z_mot = C64(bl * bl, 0.0).div(C64(d, w * m - k / w));
+                    let z_par = if lr2[0] > 0.0 && lr2[2] > 0.0 {
+                        C64(0.0, lr2[0] * w * lr2[2]).div(C64(lr2[0], w * lr2[2]))
+                    } else {
+                        C64(0.0, 0.0)
+                    };
+                    let z_tot = C64(r, 0.0).add(z_mot).add(C64(0.0, w * lr2[1])).add(z_par);
+                    let y_cont = C64(1.0, 0.0).div(z_tot).0;
+                    let y_disc = eval_biquad(b1, a1, w / rate).mul(eval_biquad(b2, a2, w / rate)).0;
+                    assert!(
+                        (y_disc - y_cont).abs() <= 0.015 * y_cont,
+                        "rate {rate} f {f}: disc {y_disc} vs cont {y_cont}"
+                    );
+                }
+            }
+        }
+        // Non-passive inputs are rejected.
+        assert!(lr2_current_sections(4.0, 1.8, 1.0e-3, 1.2, 10_000.0, [-0.1, 1e-4, 6e-5], 48_000.0).is_none());
+        assert!(lr2_current_sections(4.0, 1.8, 1.0e-3, 1.2, 10_000.0, [0.2, -1e-4, 6e-5], 48_000.0).is_none());
+        assert!(lr2_current_sections(4.0, 1.8, 1.0e-3, 1.2, 10_000.0, [0.2, f64::NAN, 6e-5], 48_000.0).is_none());
     }
 }

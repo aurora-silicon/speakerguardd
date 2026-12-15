@@ -80,8 +80,11 @@ and closed-loop temperature. Three differences follow from what is run:
   velocity, acceleration, and LR2 admittance bound), and the pilot block whose
   amplitude the peak axis reserves, whereas `ChSpeakerType` is the speaker
   family selector.
-- The current model has no inductive branch. Where leaving it out could lower
-  the modeled power, the current model is scaled until it cannot; see below.
+- The current model includes the passive inductive (LR2) branch directly when
+  enabled (`ChannelParams::lr2`); where a tuning's admittance and impedance
+  blocks disagree or a branch cannot be realized passively at every stream
+  rate, the compiler falls back to the conservative scalar bound
+  (`ChannelParams::admittance_bound`); see below.
 
 ### The six-lane appended fields
 
@@ -112,19 +115,23 @@ power limits with the power axis controlled.
 
 The admittance model of these tunings enables an inductive (LR2) branch,
 `Z = jwLe + (R2 jwL2)/(R2 + jwL2)` in series with `Rdc` and the first
-resonator, and the native unit's thermal power uses it. The current model has
-no such branch. The power path integrates `u * i`, so for any signal the
-modeled power stays at or above the full model's if `k Re Y` without the
-branch is never below `Re Y` with it. The compiler finds the smallest such
-`k >= 1` from DC to Nyquist on the channel's own resolved model (refined
-around the grid's maximum, rounded up to binary32) and the unit multiplies
-the current model by it (`ChannelParams::admittance_bound`), so every thermal
-and power estimate errs high. Where leaving the branch out only lowers `Re Y`,
-`k` is exactly 1 and the current model runs as it stands, bit for bit (the
-J713 and J813 tunings). A branch that is not passive (a negative or non-finite
-field) is refused. On the K114 and K116 tunings `k` is a few percent above 1,
-from a band just above the woofers' and tweeters' resonance where the branch's
-inductance cancels part of the motional reactance.
+resonator, and the native unit's thermal power uses it. When the admittance
+model enables a passive LR2 branch and every selected block agrees (both the
+admittance and impedance blocks when the generic LR2 flag is set), the compiler
+stores `[R2, Le, L2]` in `ChannelParams::lr2` (`lsm2-lr2-modeled`) and the unit
+runs a two-stage matched-z biquad cascade for `Y(s) = 1 / Z(s)` with exact DC
+gain `1 / Rdc`, verified strictly stable and passive (`Re Y(e^{iw}) >= 0`)
+across all supported stream rates. When `lr2` is inactive (`Le == 0` and either
+`R2 == 0` or `L2 == 0`), the unit runs the single-biquad current model bit for
+bit.
+
+Where the two generic blocks carry different LR2 branches or an extreme branch
+fails discrete passivity at some stream rate, the compiler falls back to the
+single-biquad current model scaled by `ChannelParams::admittance_bound`
+(`lsm2-lr2-bounded`): the smallest binary32 `k >= 1` with `k Re Y` without the
+branch never below `Re Y` with it from DC to Nyquist on the channel's own
+resolved model, so every thermal and power estimate errs high. A branch that is
+not passive (a negative or non-finite field) is refused.
 
 The specification does not name the branch's three fields. We read them as R2,
 Le and L2 because that order fits our own V/I sense measurements of a J713's
