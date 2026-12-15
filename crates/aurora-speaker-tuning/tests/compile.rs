@@ -1140,8 +1140,12 @@ fn static_lsid_lanes_resolve_thermal_and_models_from_tuning_bank() {
         assert_eq!(cp.rms, rms, "ch{c} rms");
         assert_eq!(cp.kms, kms, "ch{c} kms");
         if b == 2 {
+            // Bank 2's extreme L2/R2 pole rounds to the unit circle in f32 at
+            // 192 kHz, so it falls back to the conservative scalar bound.
+            assert_eq!(cp.lr2, [0.0; 3], "bank 2 LR2 fallback");
             assert!(cp.admittance_bound > 1.0, "bank 2 LR2 bound should exceed 1.0");
         } else {
+            assert_eq!(cp.lr2, [0.0; 3], "bank {b} LR2 off");
             assert_eq!(cp.admittance_bound, 1.0, "bank {b} LR2 bound");
         }
     }
@@ -1179,21 +1183,43 @@ fn static_lsid_admittance_inductance_never_lowers_the_modeled_power() {
             }
         }
     };
-    // A resistive-inductive branch only adds impedance at every frequency:
-    // the current model runs as it stands.
+    // A passive resistive-inductive branch is modeled directly by the two-stage
+    // current filter, with admittance_bound = 1.0.
     let (plain, guarded) = static_case("c-lsid-lr2", branch(0.2, 60e-6, 35e-6));
     let (unit, d) = released(&guarded);
-    assert!(d.items.iter().any(|i| i.code == "lsm2-lr2-bounded"));
-    assert!(unit.params().ch[..4].iter().all(|c| c.admittance_bound == 1.0));
+    assert!(d.items.iter().any(|i| i.code == "lsm2-lr2-modeled"));
+    assert!(unit.params().ch[..4].iter().all(|c| c.lr2 == [0.2, 60e-6, 35e-6] && c.admittance_bound == 1.0));
     assert!(refusal(&plain).contains("LR2 inductance"));
-    // A large L2 behind a tiny R2 lowers |Z| just above the resonance, where
-    // the motional part is capacitive: the model without it would under-read,
-    // so the current model is scaled until it no longer does.
+    // A large L2 behind a tiny R2 has a 20,000 s pole that rounds onto the
+    // unit circle in binary32 at 192 kHz, so it cleanly falls back to the
+    // conservative scalar bound (admittance_bound > 1.0).
     let (_, guarded) = static_case("c-lsid-lr2-up", branch(1e-5, 1e-6, 0.2));
-    let (unit, _) = released(&guarded);
+    let (unit, d) = released(&guarded);
+    assert!(d.items.iter().any(|i| i.code == "lsm2-lr2-bounded"));
     let c = unit.params().ch[0];
+    assert_eq!(c.lr2, [0.0; 3]);
     assert!(c.admittance_bound > 1.0, "{}", c.admittance_bound);
-    // the bound holds against the full model on a dense grid
+    // Differing generic blocks also fall back to the conservative scalar bound.
+    let (_, guarded_diff) = static_case("c-lsid-lr2-diff", |m| {
+        for ty in 0..3 {
+            m.insert(id::model(id::MANAGER_ADMITTANCE, ty, id::M_RMS), 1.0);
+            m.insert(id::model(id::MANAGER_ADMITTANCE, ty, id::M_BL), 0.5);
+            m.insert(id::model(id::MANAGER_ADMITTANCE, ty, id::M_ENABLE_LR2), 1.0);
+            m.insert(id::model(id::MANAGER_ADMITTANCE, ty, id::M_USE_GENERIC_LR2), 1.0);
+            m.insert(id::model(id::MANAGER_ADMITTANCE, ty, id::M_LR2_R2), 0.2);
+            m.insert(id::model(id::MANAGER_ADMITTANCE, ty, id::M_LR2_LE), 60e-6);
+            m.insert(id::model(id::MANAGER_ADMITTANCE, ty, id::M_LR2_L2), 35e-6);
+            m.insert(id::model(id::MANAGER_IMPEDANCE, ty, id::M_LR2_R2), 1e-5);
+            m.insert(id::model(id::MANAGER_IMPEDANCE, ty, id::M_LR2_LE), 1e-6);
+            m.insert(id::model(id::MANAGER_IMPEDANCE, ty, id::M_LR2_L2), 0.2);
+        }
+    });
+    let (unit_diff, d_diff) = released(&guarded_diff);
+    assert!(d_diff.items.iter().any(|i| i.code == "lsm2-lr2-bounded"));
+    let c = unit_diff.params().ch[0];
+    assert_eq!(c.lr2, [0.0; 3]);
+    assert!(c.admittance_bound > 1.0, "{}", c.admittance_bound);
+    // the fallback bound holds against the full model on a dense grid
     let (rdc, bl, m, rms, k) = (c.rdc as f64, c.bl as f64, c.mms_kg as f64, c.rms as f64, c.kms as f64);
     let (r2, le, l2) = (1e-5f32 as f64, 1e-6f32 as f64, 0.2f32 as f64);
     for j in 0..20_000 {

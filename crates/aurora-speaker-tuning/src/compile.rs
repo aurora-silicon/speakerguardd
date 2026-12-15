@@ -1017,16 +1017,18 @@ fn compile_lsm2(t: &Tuning, b: &Bound, diags: &mut Diagnostics) -> Result<Compil
         x.pilot_reserve = libm_pow10(f64::from(pilot_db) / 20.0) as f32;
         x.resolve_models();
         if static_release && get(id::model(id::MANAGER_ADMITTANCE, bank, id::M_ENABLE_LR2))? != 0.0 {
-            // The current model has no inductive branch: it is scaled so
-            // that leaving the branch out cannot lower the modeled power
-            // (lr2_admittance_bound). A generic flag selects the bank's
-            // impedance block's branch, as for the other model parts; the
-            // bound then covers both blocks' branches, so it holds whichever
-            // the native unit reads.
+            // A generic flag selects the bank's impedance block's branch as
+            // well as the admittance block's. When all selected blocks agree
+            // and the passive LR2 branch yields a strictly stable, passive
+            // discrete admittance cascade across all supported stream rates,
+            // model the LR2 branch directly in the current filter. Otherwise
+            // fall back to scaling the single-biquad current model by the
+            // conservative worst-case bound (lr2_admittance_bound).
             let generic = get(id::model(id::MANAGER_ADMITTANCE, bank, id::M_USE_GENERIC_LR2))? != 0.0;
             let blocks: &[u32] =
                 if generic { &[id::MANAGER_ADMITTANCE, id::MANAGER_IMPEDANCE] } else { &[id::MANAGER_ADMITTANCE] };
             let mut bound = 1.0f32;
+            let mut branches = Vec::with_capacity(blocks.len());
             for &src in blocks {
                 let branch = [
                     get(id::model(src, bank, id::M_LR2_R2))?,
@@ -1040,23 +1042,55 @@ fn compile_lsm2(t: &Tuning, b: &Bound, diags: &mut Diagnostics) -> Result<Compil
                     )));
                 };
                 bound = bound.max(k);
+                branches.push(branch);
             }
-            x.admittance_bound = bound;
-            if bound == 1.0 {
+            const RATES: [f64; 6] = [44_100.0, 48_000.0, 88_200.0, 96_000.0, 176_400.0, 192_000.0];
+            let first = branches[0];
+            let active = first[1] > 0.0 || (first[0] > 0.0 && first[2] > 0.0);
+            let same = branches.iter().all(|&b| b == first);
+            let modeled = active
+                && same
+                && RATES.iter().all(|&rate| {
+                    lsm2::lr2_current_sections(
+                        f64::from(x.rdc),
+                        f64::from(x.bl),
+                        f64::from(x.mms_kg),
+                        f64::from(x.rms),
+                        f64::from(x.kms),
+                        [f64::from(first[0]), f64::from(first[1]), f64::from(first[2])],
+                        rate,
+                    )
+                    .is_some()
+                });
+            if modeled {
+                x.lr2 = first;
+                x.admittance_bound = 1.0;
                 diags.info(
-                    "lsm2-lr2-bounded",
+                    "lsm2-lr2-modeled",
                     "compile",
-                    format!("channel {c}: the current model leaves out the admittance inductance, which only lowers the power it models"),
+                    format!("channel {c}: modeling the passive LR2 admittance inductance branch directly"),
                 );
             } else {
-                diags.info(
-                    "lsm2-lr2-bounded",
-                    "compile",
-                    format!(
-                        "channel {c}: the current model leaves out the admittance inductance, which would raise the power \
-                         by up to a factor {bound}: the current model is scaled by it, so the modeled power stays at or above"
-                    ),
-                );
+                x.lr2 = [0.0; 3];
+                x.admittance_bound = bound;
+                if bound == 1.0 {
+                    diags.info(
+                        "lsm2-lr2-bounded",
+                        "compile",
+                        format!(
+                            "channel {c}: the current model leaves out the admittance inductance, which only lowers the power it models"
+                        ),
+                    );
+                } else {
+                    diags.info(
+                        "lsm2-lr2-bounded",
+                        "compile",
+                        format!(
+                            "channel {c}: the current model leaves out the admittance inductance, which would raise the power \
+                             by up to a factor {bound}: the current model is scaled by it, so the modeled power stays at or above"
+                        ),
+                    );
+                }
             }
         }
         arr(id::CH_VELOCITY_LIMIT0, &mut x.velocity_limit)?;
