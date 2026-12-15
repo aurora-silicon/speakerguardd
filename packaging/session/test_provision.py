@@ -829,10 +829,9 @@ class Handover(Base):
         # seat0 changed while the graph was being generated
         prov.unlink(self.p.graph_state)
 
-        def generate(c, **k):
+        def generate(p):
             prov.write_atomic(self.p.conf, prov.rehost_conf(open(self.p.conf).read(), "bob", 1001))
-            return prov.subprocess.CompletedProcess(c, 0, "", "")
-        self.patch(prov.subprocess, "run", generate)
+        self.patch(prov, "generate_graph", generate)
         self.patch(prov, "publish_voicing_parameters", lambda p, **k: None)
         self.assertEqual(prov.cmd_activate(self.args("activate"), self.p), 0)
         self.assertEqual(prov.read_kv(self.p.graph_state)["user"], "bob")
@@ -1643,10 +1642,10 @@ class Graph(Base):
         self.pending(t)  # the run after login rewrote it with what it binds
         self.bound(t)
         from unittest import mock
-        done = types.SimpleNamespace(returncode=0, stderr="", stdout="")
-        with mock.patch.object(prov.subprocess, "run", return_value=done) as run:
+        with mock.patch.object(prov, "generate_graph") as gen_fn,                 mock.patch.object(prov.subprocess, "run") as sub_run:
             self.assertEqual(prov.cmd_activate(self.args("activate"), self.p), 0)
-        self.assertIn("generate", run.call_args_list[0][0][0])
+        gen_fn.assert_called_once_with(self.p)
+        sub_run.assert_not_called()
         self.assertEqual(prov.read_kv(self.p.graph_state)["result"], "pass")
         # The passing activate ends the pending state itself.
         self.assertFalse(os.path.exists(self.p.deferred))
@@ -1682,18 +1681,18 @@ class Graph(Base):
             with self.subTest(stale=name):
                 self.pending(t)
                 self.bound(t, **kw)
-                with mock.patch.object(prov.subprocess, "run") as run:
+                with mock.patch.object(prov, "generate_graph") as gen_fn:
                     self.assertEqual(prov.cmd_activate(self.args("activate"), self.p), 0)
-                run.assert_not_called()
+                gen_fn.assert_not_called()
                 self.assertEqual(prov.read_kv(self.p.graph_state)["result"], "pending")
                 self.assertTrue(os.path.exists(self.p.deferred))
         with self.subTest(stale="old pending file"):
             old = "".join(line + "\n" for line in t.splitlines() if not line.startswith(("version=", "audio=")))
             self.pending(old)
             self.bound(t)
-            with mock.patch.object(prov.subprocess, "run") as run:
+            with mock.patch.object(prov, "generate_graph") as gen_fn:
                 self.assertEqual(prov.cmd_activate(self.args("activate"), self.p), 0)
-            run.assert_not_called()
+            gen_fn.assert_not_called()
             self.assertTrue(os.path.exists(self.p.deferred))
 
     def test_switch_test_activate_does_not_wait_on_the_session(self):
@@ -1716,8 +1715,7 @@ class Graph(Base):
         self.patch(prov, "refresh_session", refresh)
         self.p.root = ""  # the paths stay under the test root; take the live-session branch
         from unittest import mock
-        done = types.SimpleNamespace(returncode=0, stderr="", stdout="")
-        with mock.patch.object(prov.subprocess, "run", return_value=done):
+        with mock.patch.object(prov, "generate_graph"):
             self.assertEqual(prov.cmd_activate(self.args("activate"), self.p), 0)
         self.assertEqual(len(started), 1)
         self.assertLess(started[0], 1.0)
@@ -4118,6 +4116,7 @@ class Units(unittest.TestCase):
         self.assertIn("speakerguardd-selfcheck.service", req(swt))
         self.assertIn("speakerguardd.service", bef(swt))
         self.assertNotIn("systemd-user-sessions.service", bef(swt))
+        self.assertIn("ConditionPathExists=/run/speakerguardd-graph/selfcheck.deferred", swt)
         self.assertIn("ExecCondition=/usr/libexec/speakerguardd/speakerguardd-selfcheck pending", swt)
         self.assertIn("ExecStart=/usr/libexec/speakerguardd/speakerguardd-selfcheck run --params ${SGV2_PARAMS} -- $SGV2_TUNING", swt)
         self.assertIn("ExecStartPost=/usr/libexec/speakerguardd/speakerguardd-provision activate --graph-unit speakerguardd-graph.service", swt)

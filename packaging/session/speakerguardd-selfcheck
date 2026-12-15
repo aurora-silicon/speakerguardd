@@ -1805,51 +1805,7 @@ def cmd_verify(args):
 def cmd_generate(args):
     import gen
 
-    with open(os.path.join(args.state, "selfcheck.json")) as f:
-        report = json.load(f)
-    rec, w, c = report["record"], report["wiring"], report.get("machine")
-    if rec["result"] != "pass":
-        raise SystemExit("the self-check has not passed: nothing to generate")
-    if not c:
-        raise SystemExit("the self-check record has no machine description: run it again")
-    units = wiring.qualification(args.state, rec["board"], os.uname().release)
-    gen.qualification_policy(rec["board"], units)
-    m = rec["key"]
-    c = dict(c, board=rec["board"], aid=w.get("aid"))
-    enabled = gen.runtime_voicing_enabled(rec["board"])
-    bind_path = os.path.join(args.state, "provision.bind")
-    bound_mode = False
-    if os.path.exists(bind_path):
-        with open(bind_path) as f:
-            bound_mode = any(line.strip() == "voicing_pre=true" for line in f)
-    if enabled != bound_mode:
-        raise SystemExit("voicing gate changed since compilation: run speakerguardd-provision again")
-    try:
-        with open(os.path.join(args.state, "provision.json")) as f:
-            provisioned = json.load(f)
-    except (OSError, ValueError) as e:
-        raise SystemExit(f"the provisioning record cannot be read ({e}): run speakerguardd-provision again")
-    # The graph and raw-PCM exclusions must describe the same ALSA
-    # endpoints. Older records without device numbers are regenerated.
-    for field in wiring.SPEAKER_ENDPOINT_FIELDS:
-        if field not in c or field not in provisioned or c[field] != provisioned[field]:
-            raise SystemExit(f"{field} changed between provisioning and self-check: run both again")
-    if not record_matches(report, read_bind(os.path.join(args.state, "selfcheck.bind"))):
-        raise SystemExit("the self-check report and binding disagree: run it again")
-    if type(c["speaker_dev"]) is not int or (c["sense"] and type(c["sense_dev"]) is not int):
-        raise SystemExit("the self-check record does not identify the required speaker PCMs: run it again")
-    if enabled and provisioned.get("aid") != c["aid"]:
-        raise SystemExit(f"the self-check record names speaker identity {c['aid']!r}, the provisioned bundle "
-                         f"{provisioned.get('aid')!r}: run speakerguardd-provision and the self-check again")
-    src = f"the self-check of {rec['board']} ({rec['kernel']})"
-    for d, name, text in (
-        (args.pipewire_dir, f"sgv2-{m}.conf", gen.pipewire_conf(m, c, (w["unit_channels"], w["sense_ports"], w["hash"]), src, voicing_pre=enabled)),
-        (args.wireplumber_dir, f"60-sgv2-{m}.conf", gen.wireplumber_conf(m, c, src, voicing_pre=enabled)),
-    ):
-        os.makedirs(d, mode=0o755, exist_ok=True)
-        os.chmod(d, 0o755)  # the seat user's PipeWire and WirePlumber read it, whatever the caller's umask
-        write_atomic(os.path.join(d, name), text)
-        log(f"wrote {os.path.join(d, name)}")
+    gen.generate_graph(args.state, args.pipewire_dir, args.wireplumber_dir, log=log)
     return 0
 
 
