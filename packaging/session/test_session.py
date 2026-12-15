@@ -408,17 +408,20 @@ class VoicingVolume(unittest.TestCase):
         return self.ran[-1][4]
 
     def test_a_stereo_record_carries_to_the_spatial_sink_and_back(self):
-        twelve = ", ".join(["0.001"] * 12)
+        eight = ", ".join(["0.001"] * 8)
         # muted and below the first-start volume: stays muted and low
-        self.assertEqual(self.restore_across_widths([0.001, 0.001], True, 12),
-                         f"{{ mute: true, channelVolumes: [ {twelve} ] }}")
+        self.assertEqual(self.restore_across_widths([0.001, 0.001], True, 8),
+                         f"{{ mute: true, channelVolumes: [ {eight} ] }}")
         # above the first-start volume: stays where it was
-        self.assertEqual(self.restore_across_widths([0.6, 0.6], False, 12),
-                         "{ mute: false, channelVolumes: [ " + ", ".join(["0.6"] * 12) + " ] }")
-        # 12 -> 2 (blob refused, downgrade): the highest channel, mute kept
-        self.assertEqual(self.restore_across_widths([0.2] * 11 + [0.3], True, 2),
+        self.assertEqual(self.restore_across_widths([0.6, 0.6], False, 8),
+                         "{ mute: false, channelVolumes: [ " + ", ".join(["0.6"] * 8) + " ] }")
+        # 12 -> 8 (upgrade from legacy 7.1.4 record): highest channel, mute kept
+        self.assertEqual(self.restore_across_widths([0.2] * 11 + [0.4], True, 8),
+                         "{ mute: true, channelVolumes: [ " + ", ".join(["0.4"] * 8) + " ] }")
+        # 8 -> 2 (blob refused, downgrade): the highest channel, mute kept
+        self.assertEqual(self.restore_across_widths([0.2] * 7 + [0.3], True, 2),
                          "{ mute: true, channelVolumes: [ 0.3, 0.3 ] }")
-        self.assertEqual(self.restore_across_widths([0.001] * 12, False, 2),
+        self.assertEqual(self.restore_across_widths([0.001] * 8, False, 2),
                          "{ mute: false, channelVolumes: [ 0.001, 0.001 ] }")
         for rec in self.ran:
             self.assertNotIn(str(sgs.FIRST_START_VOLUME), rec[4])
@@ -1168,11 +1171,11 @@ class Generated(unittest.TestCase):
             self.assertNotIn("name = spatial", stereo)
             self.assertIn("sgv2.spatial = true", spatial)
             # the renderer feeds the voicing's two inputs (or the band limit
-            # in front of them); the sink's inputs are the renderer's 12
+            # in front of them); the sink's inputs are the renderer's 8 (7.1)
             ins = re.search(r"inputs = \[ (.*?) \]", stereo).group(1).split()
             for ch in (0, 1):
                 self.assertIn(f'{{ output = "spatial:out_{ch}" input = {ins[ch]} }}', spatial)
-            self.assertIn("inputs = [ " + " ".join(f'"spatial:in_{i}"' for i in range(12)) + " ]", spatial)
+            self.assertIn("inputs = [ " + " ".join(f'"spatial:in_{i}"' for i in range(gen.SPATIAL_CHANNELS)) + " ]", spatial)
             # everything after the renderer is the stereo sink's: the voicing
             # plugin, its trims, its outputs, the volume control, and the
             # output stream into the protect stage

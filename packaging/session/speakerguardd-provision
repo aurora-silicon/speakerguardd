@@ -1156,7 +1156,7 @@ def validate_spatial_blob(path, board, rate=48000):
 
 
 def spatial_step(args, p):
-    """Optional 7.1.4 spatial audio sink for multi-speaker Macs, completely
+    """Optional 7.1 spatial audio sink for multi-speaker Macs, completely
     isolated from speaker protection. Skips mono Macs (amps < 2) and Macs
     whose bundle does not advertise spatial playback (spatial-compile rc=4)."""
     import gen
@@ -1209,8 +1209,8 @@ def spatial_step(args, p):
             write_atomic(pw_file, gen.spatial_pipewire_conf(key, model, 48000, f"the device tree of {board}", family=family))
             uid = conf.get("SGV2_UID") or str(pwd.getpwnam(conf["SGV2_USER"]).pw_uid)
             write_atomic(p.spatial_state, f"result=pass\nuser={conf['SGV2_USER']}\nuid={uid}\nsha256={sha}\npipewire={os.path.basename(pw_file)}\n")
-            rec.update(result="pass", sha256=sha, detail="provisioned 7.1.4 spatial sink")
-            log(f"spatial: provisioned {board}: blob {sha[:12]}, sink sgv2.voicing.{key} takes 7.1.4")
+            rec.update(result="pass", sha256=sha, detail="provisioned 7.1 spatial sink")
+            log(f"spatial: provisioned {board}: blob {sha[:12]}, sink sgv2.voicing.{key} takes 7.1")
     except Exception as e:  # noqa: BLE001
         rec.update(result="refused", detail=str(e))
         spatial_clear(p)

@@ -6,8 +6,8 @@ Apple Silicon Macs with multi-speaker arrays separate Spatial Audio / surround
 rendering from physical speaker voicing and protection into two stages:
 
 ```text
-multichannel apps (5.1 / 7.1 / 7.1.4)
-  ──► spatial renderer (12ch 7.1.4 -> 2ch stereo; per-Mac virtual speaker geometry)
+multichannel apps (5.1 / 7.1; 7.1.4 downmixed to 7.1 bed by PipeWire)
+  ──► spatial renderer (8ch 7.1 -> 2ch stereo; per-Mac virtual speaker geometry)
   ──► voicing-pre (2ch stereo -> N physical lanes: XTC, EQ, dynamics, active crossover)
   ──► protect (N lanes + sense -> N protected speaker PCM lanes)
   ──► speaker amplifiers (1 / 2 / 4 / 6 physical drivers)
@@ -30,9 +30,16 @@ multichannel apps (5.1 / 7.1 / 7.1.4)
 2. **Spatial Audio / multichannel virtualization (`sgv2_core::spatial`).**
    When a Mac's tuning bundle advertises built-in speaker spatial playback (present on
    multi-speaker Macs; absent on mono desktops), the Mac's one speaker sink,
-   `sgv2.voicing.<m>` ("<Mac> Speakers"), takes a 12-channel 7.1.4 program
-   (`FL FR FC LFE RL RR SL SR TFL TFR TRL TRR`) with the spatial renderer in front
-   of the voicing (see "One speaker sink" below).
+   `sgv2.voicing.<m>` ("<Mac> Speakers"), takes an 8-channel 7.1 program
+   (`FL FR FC LFE RL RR SL SR`) with the spatial renderer (`sgv2#spatial-8ch`) in
+   front of the voicing (see "One speaker sink" below).
+   Keeping the default consumer speaker sink at 8 channels (`7.1`) ensures
+   PulseAudio/Wine/Proton clients that negotiate via `PA_STREAM_FIX_CHANNELS`
+   receive a standard `<= 8` channel layout (`KSAUDIO_SPEAKER_7POINT1_SURROUND`,
+   fixing `speakerguardd#379`). PipeWire cleanly downmixes explicit 7.1.4
+   (12-channel) client streams into the 7.1 bed, and the 12-channel LV2 plugin
+   (`sgv2#spatial-12ch`) remains registered in `sgv2.lv2` for custom 7.1.4 graphs
+   using the same bound `SGV2SPT\0` artifact.
    Applications playing 5.1, 7.1, or 7.1.4 multichannel content (movies, games,
    surround music, decoded Atmos beds) deliver all bed channels into
    `sgv2_core::spatial::Engine`, which renders them to stereo using the Mac's own
@@ -51,7 +58,7 @@ SGV2 (speakerguardd#355). There is no second "(Spatial Audio)" sink:
   variants of the voicing filter-chain, both named `sgv2.voicing.<m>` with the
   description "<Mac> Speakers", `media.class = Audio/Sink` and
   `priority.session = 1000`. The stereo variant is the voicing as before; the
-  spatial variant runs `spatial-12ch` in front of the same voicing in the same
+  spatial variant runs `spatial-8ch` in front of the same voicing in the same
   filter graph, so the volume control (`voicing:volume`, which drives the
   voicing's volume-dependent stages), the trims, the output stream to
   `alsa_output.platform-sound.RawSpeakers` and everything after it are
@@ -68,8 +75,8 @@ SGV2 (speakerguardd#355). There is no second "(Spatial Audio)" sink:
   on the old separate sink (`sgv2.spatial.<m>`) is moved to
   `sgv2.voicing.<m>` in WirePlumber's state file by
   `speakerguardd-provision graph-user`, which runs before WirePlumber.
-- Stereo clients stay stereo into the 12-channel sink with PipeWire's
-  default client configuration (no upmix), so FC..TRR are silent and the
+- Stereo clients stay stereo into the 8-channel sink with PipeWire's
+  default client configuration (no upmix), so FC..SR are silent and the
   renderer passes FL and FR through bit-exact. The remix happens in the
   client stream's own converter, so a user who turns upmixing on for
   clients (`channelmix.upmix-method = simple` or `psd`, `channelmix.lfe-cutoff`,
@@ -81,7 +88,7 @@ SGV2 (speakerguardd#355). There is no second "(Spatial Audio)" sink:
   on PipeWire 1.6.7).
 - The sink's volume is one control (`voicing:volume`). PipeWire's
   filter-chain sets it from the channel volumes in order, so the last
-  channel (TRR on the spatial sink, FR on the stereo one) wins. Desktop
+  channel (SR on the 8-channel spatial sink, FR on the stereo one) wins. Desktop
   sliders set every channel alike; a balance or fade that makes the
   channels differ is not a balance here.
 - When the spatial blob goes bad during a session (removed by a later
@@ -90,8 +97,8 @@ SGV2 (speakerguardd#355). There is no second "(Spatial Audio)" sink:
   login). The renderer is fail-closed silent; a check of its health port
   that falls back at once is not there yet.
 - The session helper's stored volume (`voicing-<m>.json`) carries over
-  between the stereo and the 12-channel variant: mute kept, every channel at
-  the stored record's highest.
+  between the stereo, 8-channel, and legacy 12-channel variants: mute kept,
+  every channel at the stored record's highest.
 
 ## Clean-room DSP and stereo parity
 

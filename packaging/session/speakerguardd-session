@@ -81,7 +81,7 @@ It runs in the user's session, beside PipeWire, and does three things:
    WirePlumber restored keeps that volume; one still at the default after
    RESTORE_GRACE_S gets the stored volume, or FIRST_START_VOLUME with
    nothing stored. A record stored by the sink's other variant (stereo, or
-   12 channels with spatial audio in front) is carried over: mute kept,
+   8/12 channels with spatial audio in front) is carried over: mute kept,
    every channel at its highest.
 
 It reads the graph from `pw-dump --monitor` and makes or removes links with
@@ -726,8 +726,8 @@ def valid_volume_record(rec, n):
     """A stored {channelVolumes, mute} for n channels, or None.
 
     A record stored for another channel count is the same user's volume on
-    the other variant of the one speaker sink (stereo, or 12 channels with
-    spatial audio in front, speakerguardd#355; it changes on upgrade,
+    the other variant of the one speaker sink (stereo, or 8/12 channels with
+    spatial audio in front, speakerguardd#355 / #379; it changes on upgrade,
     downgrade, and whenever the spatial blob turns valid or refused). It is
     carried over, mute kept and every channel at the record's highest, so
     the sink comes back where the user left it, never at the first-start
