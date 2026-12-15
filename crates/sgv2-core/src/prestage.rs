@@ -1917,9 +1917,7 @@ impl PreStage {
                 work[i] = lane;
             }
             let mut z_before = [[[0.0f64; 2]; MAX_SECTIONS]; 4];
-            for c in 0..n {
-                z_before[c] = self.state[c];
-            }
+            z_before[..n].copy_from_slice(&self.state[..n]);
             // SAFETY: NEON is mandatory on aarch64; `s_idx < max_sec <= MAX_SECTIONS`
             // and `i < len <= CHUNK`.
             unsafe {
@@ -2019,8 +2017,7 @@ impl PreStage {
                 }
             }
             let mut non_finite = [false; 4];
-            for i in 0..len {
-                let w = work[i];
+            for &w in work.iter().take(len) {
                 for c in 0..n {
                     let v = w[c] * gains[c];
                     if !v.is_finite() {
@@ -2118,11 +2115,9 @@ impl PreStage {
                 if (2..=4).contains(&n) {
                     let mut f4 = [0usize; 4];
                     let mut t4 = [0usize; 4];
-                    for c in 0..n {
-                        f4[c] = from[c];
-                        t4[c] = at.split[c];
-                        from[c] = at.split[c];
-                    }
+                    f4[..n].copy_from_slice(&from[..n]);
+                    t4[..n].copy_from_slice(&at.split[..n]);
+                    from[..n].copy_from_slice(&at.split[..n]);
                     self.run_sections_float_4ch(n, f4, t4, [1.0; 4], &mut bufs[..n], frames);
                 } else {
                     for c in 0..n {
