@@ -392,17 +392,22 @@ impl WindowsEngine {
                 false
             }
         } else if let Some(pre) = &mut self.prestage {
-            // On 4-channel quad speaker arrays (e.g. J813 LW/RW/LT/RT), Windows
-            // audiodg.exe delivers stereo app mixes on FL/FR with BL/BR zeroed.
-            // Mirror L/R into lanes 2/3 before per-lane crossover filtering so
-            // tweeters receive their high-passed band rather than silence.
-            if ch == 4 && self.prestage_from_tuning {
-                let rear_silent = self.scratch.in_buf[2][..n].iter().all(|&v| v == 0.0)
-                    && self.scratch.in_buf[3][..n].iter().all(|&v| v == 0.0);
-                if rear_silent {
-                    let [b0, b1, b2, b3, ..] = &mut self.scratch.in_buf;
+            // On 4-channel quad (J813 LW/RW/LT/RT) and 6-channel (J815
+            // LW1/RW1/LT/RT/LW2/RW2) speaker arrays, Windows audiodg.exe
+            // delivers stereo app mixes on FL/FR with the extra lanes zeroed.
+            // Mirror L/R into the extra pairs before per-lane crossover
+            // filtering so tweeters and secondary woofers receive their
+            // filtered band rather than silence.
+            if (ch == 4 || ch == 6) && self.prestage_from_tuning {
+                let extra_silent = (2..ch).all(|c| self.scratch.in_buf[c][..n].iter().all(|&v| v == 0.0));
+                if extra_silent {
+                    let [b0, b1, b2, b3, b4, b5, ..] = &mut self.scratch.in_buf;
                     b2[..n].copy_from_slice(&b0[..n]);
                     b3[..n].copy_from_slice(&b1[..n]);
+                    if ch == 6 {
+                        b4[..n].copy_from_slice(&b0[..n]);
+                        b5[..n].copy_from_slice(&b1[..n]);
+                    }
                 }
             }
             let mut in_slices: [&mut [f32]; MAX_CHANNELS] = {
