@@ -481,9 +481,9 @@ fn run_chunk(instance: &mut Instance, page: Option<&page::EnginePage>, off: usiz
                 continue;
             }
             let has_in = !instance.ports[c].is_null();
-            for k in 0..frames {
+            for (k, &sample) in instance.scratch[c][..frames].iter().enumerate() {
                 let y = if has_in {
-                    sgv2_core::dsp::bound1(instance.scratch[c][k]) * sgv2_core::FAILSAFE_GAIN
+                    sgv2_core::dsp::bound1(sample) * sgv2_core::FAILSAFE_GAIN
                 } else {
                     0.0
                 };
