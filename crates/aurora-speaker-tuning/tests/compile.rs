@@ -242,14 +242,6 @@ fn compile_binds_to_the_machine() {
     assert!(comp::compile(&t, &m, &mut Diagnostics::default()).is_ok());
 }
 
-/// A synthetic lsm2 saved state: one active type-A model, two channels.
-fn lsm2_state(tweak: impl Fn(&mut BTreeMap<u32, f32>)) -> ParamState {
-    let mut m: BTreeMap<u32, f32> = BTreeMap::new();
-    lsm2_model(&mut m);
-    tweak(&mut m);
-    ParamState { sections: vec![ParamSection { scope: 0, element: 0, params: m.into_iter().collect() }] }
-}
-
 fn lsm2_files(tweak: impl Fn(&mut BTreeMap<u32, f32>)) -> BTreeMap<String, Vec<u8>> {
     let mut f = spp3_files(4);
     f.insert(format!("{AID}/DSP/Graphs/builtin_speaker_out.dspg"), graph_text("lsm2").into_bytes());
