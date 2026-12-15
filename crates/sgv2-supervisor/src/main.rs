@@ -38,9 +38,11 @@
 //!   for the sink's recovery, up to the heartbeat bound (see `observe`).
 //! - With nothing playing (no grant, no demand) for half a second it goes
 //!   idle (see `pace`): the pollers read every second and the loop ticks
-//!   every 250 ms or when the helper renames a new report into place, and
-//!   the loop drops its frequency floor. A demand wakes everything to full
-//!   rate before it can lead to a grant.
+//!   every 250 ms or when the helper renames a new report into place. A demand
+//!   wakes everything to full rate before it can lead to a grant. The RT loop
+//!   and pollers keep `uclamp_min = 0` and prefer efficiency cores on
+//!   heterogeneous SoCs so active playback does not wake or boost performance
+//!   clusters.
 //! - Exits on losing ownership or any kernel error: closing the control file
 //!   withdraws protection at once.
 //!
@@ -90,6 +92,11 @@ mod linux {
     const EX_UNAVAILABLE: i32 = 69;
     /// The PCM reader's period.
     const PCM_POLL_NS: u64 = 1_000_000;
+    /// The helper checker's active period: matches the supervisor's 10 ms tick,
+    /// since the loop only reads the verdict once per tick and a dead helper is
+    /// still observed within one to two ticks (~20 ms, far below
+    /// `HELPER_CHECK_MAX_NS`).
+    const HELPER_POLL_NS: u64 = TICK_NS;
     /// A PCM snapshot whose read started longer ago than this is Unknown.
     const PCM_SNAPSHOT_MAX_NS: u64 = 12_000_000;
     /// How long a status read blocked behind an open in progress reads as
@@ -99,18 +106,19 @@ mod linux {
     const PCM_OPENING_MAX_NS: u64 = sgv2_supervisor::observe::OPENING_GRACE_NS;
     /// A helper liveness check older than this vouches for nothing.
     ///
-    /// The checker thread runs every millisecond, so a helper that died is
-    /// seen dead within one poll, and a "dead" verdict counts at once
-    /// however fresh it is. This bound only decides how long an "alive"
-    /// verdict stands while the checker itself is late: under host load
-    /// (j414s, load 16-38) the checker can miss its slot, and at 12 ms the
-    /// report counted as absent, released a live grant and refused the
-    /// next starts. The report carries only the graph's links, the
+    /// The checker thread runs every `HELPER_POLL_NS` (10 ms) while active, so
+    /// a helper that died is seen dead within 1-2 supervisor ticks (~20 ms),
+    /// and a "dead" verdict counts at once however fresh it is. This bound only
+    /// decides how long an "alive" verdict stands while the checker itself is
+    /// late: under host load (j414s, load 16-38) the checker can miss its slot,
+    /// and at 12 ms the report counted as absent, released a live grant and
+    /// refused the next starts. The report carries only the graph's links, the
     /// carrier and the demand, and is itself accepted for up to
     /// `SESSION_STALE_NS` (500 ms) from a live but slow helper; the engine
-    /// heartbeat, the PCM's state and owner and the kernel-side checks,
-    /// which protect the speakers, are unchanged. Half that report bound.
+    /// heartbeat, the PCM's state and owner and the kernel-side checks, which
+    /// protect the speakers, are unchanged. Half that report bound.
     const HELPER_CHECK_MAX_NS: u64 = sgv2_supervisor::observe::SESSION_STALE_NS / 2;
+    const _: () = assert!(HELPER_POLL_NS * 4 <= HELPER_CHECK_MAX_NS);
     /// Waiting for the card: 50 ms doubling to 2 s.
     const BACKOFF_MIN_MS: u64 = 50;
     const BACKOFF_MAX_MS: u64 = 2_000;
@@ -230,10 +238,10 @@ mod linux {
         }
     }
 
-    /// The pollers' pace, set by the loop: every millisecond, or every
-    /// `pace::IDLE_POLL_NS` while idle. Leaving idle stores `idle` false and
-    /// kicks both pollers' eventfds, so a poller asleep at the idle pace
-    /// reads at once.
+    /// The pollers' pace, set by the loop: active (`PCM_POLL_NS` for PCM,
+    /// `HELPER_POLL_NS` for the helper checker), or every `pace::IDLE_POLL_NS`
+    /// while idle. Leaving idle stores `idle` false and kicks both pollers'
+    /// eventfds, so a poller asleep at the idle pace reads at once.
     struct PollPace {
         idle: AtomicBool,
         kick_pcm: i32,
@@ -268,11 +276,11 @@ mod linux {
         }
 
         /// A poller's sleep after a read that began at `started`.
-        fn sleep(&self, started: u64, kick: i32) {
+        fn sleep(&self, started: u64, active_ns: u64, kick: i32) {
             if self.idle.load(Ordering::Acquire) {
                 wait_until(started + pace::IDLE_POLL_NS, &[kick]);
             } else {
-                sleep_until(started + PCM_POLL_NS);
+                sleep_until(started + active_ns);
             }
         }
     }
@@ -304,6 +312,7 @@ mod linux {
                 eprintln!("PCM reader: SCHED_FIFO unavailable; normal priority");
             }
             no_frequency_floor();
+            prefer_efficiency_cores();
             let paths: Vec<String> = (0..subs).map(|s| format!("{dir}/sub{s}/status")).collect();
             let mut buf = String::with_capacity(1024);
             let mut tbuf = String::with_capacity(2048);
@@ -330,7 +339,7 @@ mod linux {
                     unsafe { libc::write(pace.wake_loop, (&one as *const u64).cast(), 8) };
                 }
                 last = now;
-                pace.sleep(started, pace.kick_pcm);
+                pace.sleep(started, PCM_POLL_NS, pace.kick_pcm);
             }
         })?;
         // The helper's liveness on its own thread: a PCM status read blocked
@@ -343,11 +352,12 @@ mod linux {
                 eprintln!("helper checker: SCHED_FIFO unavailable; normal priority");
             }
             no_frequency_floor();
+            prefer_efficiency_cores();
             let mut hbuf = String::with_capacity(1024);
             loop {
                 let started = now_ns();
                 check_helper(&report, uid, &live, &mut hbuf);
-                pace2.sleep(started, pace2.kick_helper);
+                pace2.sleep(started, HELPER_POLL_NS, pace2.kick_helper);
             }
         })?;
         Ok(())
@@ -896,25 +906,16 @@ mod linux {
     const SCHED_FLAG_KEEP_POLICY: u64 = 0x08;
     const SCHED_FLAG_KEEP_PARAMS: u64 = 0x10;
     const SCHED_FLAG_UTIL_CLAMP_MIN: u64 = 0x20;
-    /// `sched_util_min` = -1: reset the clamp to the default.
-    const UTIL_MIN_DEFAULT: u32 = u32::MAX;
-
     /// Drop this thread's utilization floor to 0, keeping its policy and
     /// priority. A real-time thread with no clamp of its own inherits
     /// `sched_util_clamp_min_rt_default` (1024), and schedutil then runs its
-    /// cluster at the top frequency every time it wakes. The pollers wake
-    /// every millisecond for a few microseconds of /proc reads, which held
-    /// the M2's performance cluster at 2.4-3.2 GHz with nothing playing.
+    /// cluster at the top frequency every time it wakes. Both the supervisor
+    /// loop (every 10 ms) and the pollers wake for a few microseconds of
+    /// `/proc` or control-file work; keeping `uclamp_min` at 0 prevents them
+    /// from slamming a performance cluster to max clock during playback.
     /// They need the CPU on time, not fast. Failure (no uclamp support) is
     /// harmless and ignored.
     fn no_frequency_floor() {
-        set_util_min(0);
-    }
-
-    /// This thread's utilization floor: `UTIL_MIN_DEFAULT` gives it back
-    /// to the kernel's default (for a real-time thread
-    /// `sched_util_clamp_min_rt_default`). Failure is harmless and ignored.
-    fn set_util_min(util_min: u32) {
         let attr = SchedAttr {
             size: core::mem::size_of::<SchedAttr>() as u32,
             sched_policy: 0,
@@ -924,12 +925,93 @@ mod linux {
             sched_runtime: 0,
             sched_deadline: 0,
             sched_period: 0,
-            sched_util_min: util_min,
+            sched_util_min: 0,
             sched_util_max: 0,
         };
         // SAFETY: this thread's own attributes; a valid, fully initialised
         // sched_attr whose size field matches the struct.
         unsafe { libc::syscall(libc::SYS_sched_setattr, 0, &attr as *const SchedAttr, 0u32) };
+    }
+
+    /// Pick efficiency CPUs (`capacity < max_capacity`) within `allowed` on a
+    /// heterogeneous SoC. Returns `None` on homogeneous systems, when capacity
+    /// data is missing, or when fewer than two efficiency CPUs are allowed so
+    /// RT threads never serialize onto a single core.
+    fn select_efficiency_cpus(capacities: &[(usize, u32)], allowed: &[usize]) -> Option<Vec<usize>> {
+        let mut eligible: Vec<(usize, u32)> =
+            capacities.iter().copied().filter(|&(cpu, cap)| cap > 0 && allowed.contains(&cpu)).collect();
+        if eligible.len() < 2 {
+            return None;
+        }
+        let min_cap = eligible.iter().map(|&(_, cap)| cap).min()?;
+        let max_cap = eligible.iter().map(|&(_, cap)| cap).max()?;
+        if min_cap >= max_cap {
+            return None;
+        }
+        eligible.retain(|&(_, cap)| cap < max_cap);
+        if eligible.len() < 2 {
+            return None;
+        }
+        eligible.sort_unstable_by_key(|&(cpu, _)| cpu);
+        eligible.dedup_by_key(|&mut (cpu, _)| cpu);
+        (eligible.len() >= 2).then(|| eligible.into_iter().map(|(cpu, _)| cpu).collect())
+    }
+
+    /// Read `(cpu_id, cpu_capacity)` pairs from `cpu_root` (`/sys/devices/system/cpu`).
+    fn read_cpu_capacities(cpu_root: &Path) -> Vec<(usize, u32)> {
+        let Ok(entries) = std::fs::read_dir(cpu_root) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let Some(id_str) = name.strip_prefix("cpu") else { continue };
+            let Ok(cpu) = id_str.parse::<usize>() else { continue };
+            let cap_path = entry.path().join("cpu_capacity");
+            let Ok(text) = std::fs::read_to_string(cap_path) else { continue };
+            if let Ok(cap) = text.trim().parse::<u32>() {
+                out.push((cpu, cap));
+            }
+        }
+        out
+    }
+
+    /// Keep lightweight RT supervisor/poller threads on efficiency cores when
+    /// running on a heterogeneous SoC (e.g. Apple Silicon). Without this,
+    /// `SCHED_FIFO` spreads the pollers across idle performance clusters,
+    /// waking every P-cluster up to 1,000 times/s during playback. Failure or
+    /// homogeneous topologies are harmlessly ignored.
+    fn prefer_efficiency_cores() {
+        // SAFETY: `cpu_set_t` is plain old data; `sched_getaffinity` writes it.
+        let mut current: libc::cpu_set_t = unsafe { core::mem::zeroed() };
+        let set_size = core::mem::size_of::<libc::cpu_set_t>();
+        // SAFETY: valid pointer and size for this thread's affinity mask.
+        if unsafe { libc::sched_getaffinity(0, set_size, &mut current) } != 0 {
+            return;
+        }
+        let max_cpus = (libc::CPU_SETSIZE as usize).min(set_size * 8);
+        let mut allowed = Vec::new();
+        for cpu in 0..max_cpus {
+            // SAFETY: `cpu < CPU_SETSIZE` and `current` was initialised above.
+            if unsafe { libc::CPU_ISSET(cpu, &current) } {
+                allowed.push(cpu);
+            }
+        }
+        let capacities = read_cpu_capacities(Path::new("/sys/devices/system/cpu"));
+        let Some(ecpus) = select_efficiency_cpus(&capacities, &allowed) else {
+            return;
+        };
+        // SAFETY: zero-initialised `cpu_set_t` filled with validated CPU indices.
+        let mut next: libc::cpu_set_t = unsafe { core::mem::zeroed() };
+        for cpu in ecpus {
+            if cpu < max_cpus {
+                // SAFETY: `cpu < CPU_SETSIZE`.
+                unsafe { libc::CPU_SET(cpu, &mut next) };
+            }
+        }
+        // SAFETY: setting this thread's own affinity to a subset of its current mask.
+        unsafe { libc::sched_setaffinity(0, set_size, &next) };
     }
 
     fn sleep_until(t: u64) {
@@ -1417,6 +1499,8 @@ mod linux {
                 eprintln!("SCHED_FIFO unavailable; continuing at normal priority");
             }
         }
+        no_frequency_floor();
+        prefer_efficiency_cores();
         let mut engine = Page(page);
         let mut pcm_view = PcmLatest(snapshot);
         let mut session = Session::new(session_path, live);
@@ -1622,21 +1706,17 @@ mod linux {
                 last_problem = sup.problem().map(str::to_owned);
             }
             // The pace: idle after a quiet spell, full rate on a demand or
-            // a grant. Idle, the loop also drops its frequency floor: a
-            // real-time thread inherits the kernel's RT default (1024), and
-            // schedutil then raises the cluster to its top step on every
-            // tick, for nothing to do. With a stream it keeps the default.
+            // a grant. The loop keeps `uclamp_min = 0` permanently (set at
+            // startup) so active ticks do not boost a cluster to max clock.
             let mut woke = false;
             let now = now_ns();
             let wake_demand = pace.idle() && session.wake_demand(now);
             match pace.after_tick(now, sup.granted() || demand_seen || wake_demand) {
                 Change::Idle => {
                     poll_pace.set_idle(true);
-                    set_util_min(0);
                 }
                 Change::Active => {
                     poll_pace.set_idle(false);
-                    set_util_min(UTIL_MIN_DEFAULT);
                     idle_ready_said = false;
                     woke = true;
                 }
@@ -1917,6 +1997,46 @@ mod linux {
             assert_eq!(adjust_deadline(far, now, true, true, false), now);
             // Waking for demand always schedules WAKE_TICK_NS (2 ms).
             assert_eq!(adjust_deadline(far, now, false, true, true), now + pace::WAKE_TICK_NS);
+        }
+
+        #[test]
+        fn select_efficiency_cpus_picks_e_cores_only_on_heterogeneous_topologies() {
+            // M4 Max-like 14-core layout: 4 E-cores (1..4 @ 383), 10 P-cores (@ 1024).
+            let m4max: Vec<(usize, u32)> =
+                (0..14).map(|c| (c, if (1..=4).contains(&c) { 383 } else { 1024 })).collect();
+            let all: Vec<usize> = (0..14).collect();
+            assert_eq!(select_efficiency_cpus(&m4max, &all), Some(vec![1, 2, 3, 4]));
+
+            // Respects operator affinity subset; refuses to pin to a single E-core.
+            assert_eq!(select_efficiency_cpus(&m4max, &[0, 2, 4, 9]), Some(vec![2, 4]));
+            assert_eq!(select_efficiency_cpus(&m4max, &[0, 2, 9]), None);
+
+            // Homogeneous CPU topology (all equal capacity) -> no-op.
+            let homog: Vec<(usize, u32)> = (0..8).map(|c| (c, 1024)).collect();
+            assert_eq!(select_efficiency_cpus(&homog, &(0..8).collect::<Vec<_>>()), None);
+
+            // Empty / zero capacities -> no-op.
+            assert_eq!(select_efficiency_cpus(&[], &all), None);
+            assert_eq!(select_efficiency_cpus(&[(0, 0), (1, 0), (2, 1024)], &all), None);
+        }
+
+        #[test]
+        fn read_cpu_capacities_parses_sysfs_layout() {
+            let base = std::env::temp_dir().join(format!("sgv2-cpucap-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            for (name, cap) in
+                [("cpu0", Some("1024\n")), ("cpu1", Some("383\n")), ("cpu2", Some("383\n")), ("cpufreq", None)]
+            {
+                let d = base.join(name);
+                std::fs::create_dir_all(&d).unwrap();
+                if let Some(val) = cap {
+                    std::fs::write(d.join("cpu_capacity"), val).unwrap();
+                }
+            }
+            let mut caps = read_cpu_capacities(&base);
+            caps.sort_unstable();
+            assert_eq!(caps, vec![(0, 1024), (1, 383), (2, 383)]);
+            let _ = std::fs::remove_dir_all(&base);
         }
     }
 }
