@@ -80,12 +80,22 @@ struct Scratch {
     out_buf: [[f32; BLOCK]; MAX_CHANNELS],
     empty_sense: [f32; BLOCK],
     interleaved_tmp: [f32; BLOCK * MAX_CHANNELS],
+    /// Fixed-size framing FIFO for `voicing::Chain` so non-power-of-two Windows
+    /// audio engine quanta (e.g. 480 frames = 10 ms at 48 kHz) always feed exact
+    /// `BLOCK`-frame (512) blocks into `Lowflow` (`SPECTRAL_HOP = 128`) and
+    /// `Norm` (`CALL = 512`) without triggering partial-hop resets.
+    /// Invariant while voicing is active: `voicing_in_len + voicing_out_len == BLOCK`.
+    voicing_in: [[f32; BLOCK * 2]; 2],
+    voicing_out: [[f32; BLOCK * 2]; MAX_CHANNELS],
+    voicing_blk: [[f32; BLOCK]; MAX_CHANNELS],
+    voicing_in_len: usize,
+    voicing_out_len: usize,
 }
 
 impl Scratch {
     fn new_boxed() -> Box<Self> {
         let layout = std::alloc::Layout::new::<Self>();
-        // SAFETY: `Scratch` is all `f32` arrays, so all-zero bytes are valid `0.0f32`.
+        // SAFETY: `Scratch` contains only `f32` arrays and `usize` fields, so all-zero bytes are valid.
         let ptr = unsafe { std::alloc::alloc_zeroed(layout) }.cast::<Self>();
         if ptr.is_null() {
             std::alloc::handle_alloc_error(layout);
@@ -193,10 +203,26 @@ impl WindowsEngine {
         engine.prestage = Some(prestage);
         engine.prestage_from_tuning = prestage_from_tuning;
         engine.voicing = voicing;
+        engine.reset_voicing_fifo();
         engine.params_crc = engine_crc;
         engine.load_error = None;
         engine.last_health = Health::OK;
         engine
+    }
+
+    fn reset_voicing_fifo(&mut self) {
+        self.scratch.voicing_in_len = 0;
+        if self.voicing.is_some() && self.channels >= 2 {
+            for buf in &mut self.scratch.voicing_in {
+                buf.fill(0.0);
+            }
+            for buf in &mut self.scratch.voicing_out {
+                buf.fill(0.0);
+            }
+            self.scratch.voicing_out_len = BLOCK;
+        } else {
+            self.scratch.voicing_out_len = 0;
+        }
     }
 
     /// Build a `WindowsEngine` on a dedicated 2 MiB worker stack so `sgv2-core`'s
@@ -292,7 +318,8 @@ impl WindowsEngine {
     }
 
     pub fn latency_frames(&self) -> u32 {
-        self.unit.unit().latency_frames()
+        let fifo = if self.voicing.is_some() && self.channels >= 2 { BLOCK as u32 } else { 0 };
+        self.unit.unit().latency_frames().saturating_add(fifo)
     }
 
     pub fn last_health(&self) -> Health {
@@ -372,21 +399,53 @@ impl WindowsEngine {
         let ch = self.channels;
         let use_mid = if let Some(chain) = &mut self.voicing {
             if ch >= 2 {
-                let s_in: [&[f32]; 2] = [&self.scratch.in_buf[0][..n], &self.scratch.in_buf[1][..n]];
-                let mut mid_slices: [&mut [f32]; MAX_CHANNELS] = {
-                    let [b0, b1, b2, b3, b4, b5, b6, b7] = &mut self.scratch.mid_buf;
-                    [
-                        &mut b0[..n],
-                        &mut b1[..n],
-                        &mut b2[..n],
-                        &mut b3[..n],
-                        &mut b4[..n],
-                        &mut b5[..n],
-                        &mut b6[..n],
-                        &mut b7[..n],
-                    ]
-                };
-                chain.process(&s_in, &mut mid_slices[..ch], n);
+                let in_len = self.scratch.voicing_in_len;
+                self.scratch.voicing_in[0][in_len..in_len + n].copy_from_slice(&self.scratch.in_buf[0][..n]);
+                self.scratch.voicing_in[1][in_len..in_len + n].copy_from_slice(&self.scratch.in_buf[1][..n]);
+                let mut total_in = in_len + n;
+                if total_in >= BLOCK {
+                    {
+                        let s_in: [&[f32]; 2] =
+                            [&self.scratch.voicing_in[0][..BLOCK], &self.scratch.voicing_in[1][..BLOCK]];
+                        let mut blk_slices: [&mut [f32]; MAX_CHANNELS] = {
+                            let [b0, b1, b2, b3, b4, b5, b6, b7] = &mut self.scratch.voicing_blk;
+                            [
+                                &mut b0[..BLOCK],
+                                &mut b1[..BLOCK],
+                                &mut b2[..BLOCK],
+                                &mut b3[..BLOCK],
+                                &mut b4[..BLOCK],
+                                &mut b5[..BLOCK],
+                                &mut b6[..BLOCK],
+                                &mut b7[..BLOCK],
+                            ]
+                        };
+                        chain.process(&s_in, &mut blk_slices[..ch], BLOCK);
+                    }
+                    let rem = total_in - BLOCK;
+                    if rem > 0 {
+                        self.scratch.voicing_in[0].copy_within(BLOCK..total_in, 0);
+                        self.scratch.voicing_in[1].copy_within(BLOCK..total_in, 0);
+                    }
+                    total_in = rem;
+                    let out_len = self.scratch.voicing_out_len;
+                    for c in 0..ch {
+                        self.scratch.voicing_out[c][out_len..out_len + BLOCK]
+                            .copy_from_slice(&self.scratch.voicing_blk[c][..BLOCK]);
+                    }
+                    self.scratch.voicing_out_len = out_len + BLOCK;
+                }
+                self.scratch.voicing_in_len = total_in;
+
+                let out_len = self.scratch.voicing_out_len;
+                let rem_out = out_len - n;
+                for c in 0..ch {
+                    self.scratch.mid_buf[c][..n].copy_from_slice(&self.scratch.voicing_out[c][..n]);
+                    if rem_out > 0 {
+                        self.scratch.voicing_out[c].copy_within(n..out_len, 0);
+                    }
+                }
+                self.scratch.voicing_out_len = rem_out;
                 true
             } else {
                 false
@@ -492,6 +551,7 @@ impl WindowsEngine {
             if let Some(v) = &mut self.voicing {
                 v.reset();
             }
+            self.reset_voicing_fifo();
             return self.unit.as_dyn().restore_state(&rec, age_s);
         }
         false
@@ -505,6 +565,7 @@ impl WindowsEngine {
         if let Some(v) = &mut self.voicing {
             v.reset();
         }
+        self.reset_voicing_fifo();
         if let Some(pg) = page {
             if self.params_crc != 0 && !self.unit.is_failsafe() {
                 if let Some((rec, age_s)) = pg.provided_for(self.params_crc) {
