@@ -227,6 +227,18 @@ mod linux {
         }
     }
 
+    /// Whether a read that began at `started` and ended at `finished` may be
+    /// published. A read that blocked behind an open (or close) took the
+    /// whole open, so its snapshot is stale the moment it lands, with no read
+    /// in progress either: the view was Unknown until the next poll, and a
+    /// tick in that millisecond released the grant the open was for (#420,
+    /// about 1 in 15-30 J700 starts). Such a read is read again at once
+    /// instead, and the view meanwhile keeps the blocked read's start, so it
+    /// stays Opening within `PCM_OPENING_MAX_NS` and goes Unknown after it.
+    fn publishable(started: u64, finished: u64) -> bool {
+        finished.saturating_sub(started) <= PCM_SNAPSHOT_MAX_NS
+    }
+
     /// The RT side: never touches /proc.
     struct PcmLatest(Arc<PcmSnapshot>);
     impl PcmView for PcmLatest {
@@ -318,9 +330,11 @@ mod linux {
             let mut tbuf = String::with_capacity(2048);
             let mut states = Vec::with_capacity(paths.len());
             let mut last = PcmState::Closed;
+            // The start of a read that came back too late to publish.
+            let mut blocked_since: Option<u64> = None;
             loop {
                 let started = now_ns();
-                out.reading_ns.store(started, Ordering::Release);
+                out.reading_ns.store(blocked_since.unwrap_or(started), Ordering::Release);
                 states.clear();
                 for p in &paths {
                     let st = if read_small(p, &mut buf) { parse_pcm_status(&buf) } else { PcmState::Unknown };
@@ -330,6 +344,13 @@ mod linux {
                     states.push(owner_to_tgid(st, &mut tgid));
                 }
                 let now = combine(&states);
+                if !publishable(started, now_ns()) {
+                    // See `publishable`: read again at once; until then the
+                    // view keeps the blocked read's start.
+                    blocked_since.get_or_insert(started);
+                    continue;
+                }
+                blocked_since = None;
                 out.state.store(now.pack(), Ordering::Release);
                 out.taken_ns.store(started, Ordering::Release);
                 out.reading_ns.store(0, Ordering::Release);
@@ -1829,6 +1850,21 @@ mod linux {
             assert_eq!(snapshot_view(closed, 100 * ms, 140 * ms, 150 * ms), PcmState::Unknown);
             // never taken
             assert_eq!(snapshot_view(closed, 0, 1, 2), PcmState::Unknown);
+        }
+
+        #[test]
+        fn a_read_that_blocked_behind_an_open_is_read_again_before_it_counts() {
+            let ms = 1_000_000u64;
+            // the J700 case: a read blocked 82 ms behind the speaker open
+            assert!(!publishable(101 * ms, 183 * ms));
+            assert!(publishable(183 * ms, 183 * ms + 200_000));
+            assert!(publishable(100 * ms, 100 * ms + PCM_SNAPSHOT_MAX_NS));
+            // while it is read again the view keeps the blocked start: Opening
+            let closed = PcmState::Closed;
+            assert_eq!(snapshot_view(closed, 100 * ms, 101 * ms, 183 * ms), PcmState::Opening);
+            // what the view was before: the late snapshot as published, no read in progress
+            let open = parse_pcm_status("state: OPEN\nowner_pid   : 42\n");
+            assert_eq!(snapshot_view(open, 101 * ms, 0, 183 * ms), PcmState::Unknown);
         }
 
         #[test]
