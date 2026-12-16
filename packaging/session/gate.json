@@ -47,6 +47,18 @@
         "evidence": "j313 ladder 2026-11-30 09:46 CET: 39,723 records, lost=0, health_or=0x0, 0 xruns on sgv2.voicing.j313.out (2.6-3.3 ms, B/Q 0.24-0.30); Atsp open-loop coil max 116.27 / 116.00 C (tmg 85.99 / 85.90 C, modeled power max 2.781 / 2.719 W, gain 0.00 dB); built-in mic RMS -28.1 / -19.9 / -10.4 dBFS at 0.3 / 0.6 / 1.0; kill -9 at 270.2 s withdrew protection at once (owner gone, 1 start refused), restored saved thermal state (112.2/111.6 -> 103.5/102.7 C), and re-granted lease in 1.457 s; idle released cleanly to Speaker Protection=0, 0 kernel audio/TDM/DART errors"
       }
     ],
+    "AID6": [
+      {
+        "date": "2026-12-16",
+        "board": "j274",
+        "what": "slider 0.3 / 0.6 / 1.0 ladder for 60 / 60 / 300 s (-8.18 dBFS RMS stereo pink noise) through sgv2.voicing.j274 -> sgv2.protect.j274.out (1ch atsp), supervisor kill -9 at 270.0 s (+150 s of 1.0 hold); speakerguardd-v2 1.0.0~alpha.2-14 (4975d8e1) with aurora-speaker-upgrade 0.1-17 on 7.3.0-10-aurora with Aura Stage 1 1.0.0b20-gfaaeed17 / Stage 2 1.0.0b21-g500e5111 (macOS 27.2 26B123 AID6 tuning)",
+        "covers": [
+          "loud-step",
+          "thermal-ramp"
+        ],
+        "evidence": "j274 ladder 2026-12-16 12:04 UTC: 39,736 engine records (512-frame quantum), lost=0, health_or=0x0, 0 xruns on sgv2.voicing.j274.out (2.4 ms, B/Q 0.22) and sgv2.protect.j274.out (28.5 us, B/Q 0.00), wake held 105 frames (2.2 ms, 0 overflow), V/I sense 2/2 switches enabled and read back; Atsp open-loop coil model climbed from 46.00 C (0.3 max 49.58 C, 0.6 max 80.39 C) to 146.12 C max on 1.0 hold (magnet max 100.12 C, modeled power max 3.517 W), thermal limiter actively engaged holding -3.652 dB max attenuation (min gain 0.6567), cooling smoothly to 109.10 C over 10 s after stop; kill -9 at 270.0 s withdrew protection at once (owner gone, Speaker Playback Volume 201 -> 0), offered saved thermal state (0 s ago; pre-kill 141.22 C -> post-kill 140.51 C), and re-granted lease in 1.362 s (1 speaker start refused before); idle released cleanly to Speaker Protection=0 / Speaker Playback Volume=0 / Speaker Volume Unlock=0, 0 kernel audio/TDM/DART/tas2770 errors, 0 failed units"
+      }
+    ],
     "AID12": [
       {
         "date": "2026-11-25",
