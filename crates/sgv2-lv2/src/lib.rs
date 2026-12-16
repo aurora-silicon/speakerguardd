@@ -49,6 +49,10 @@
 //! restores the latest record that fits, cooled for the time since (see
 //! [`handoff`]). A pause, a suspend or a graph rebuild in the same process
 //! therefore never gives a hot speaker full power back.
+//!
+//! `instantiate` also turns transparent huge pages off for the host process
+//! ([`thp`]): khugepaged collapsing the heap blocks the data thread long
+//! enough to overrun its cycle.
 
 pub mod attach;
 pub mod gate;
@@ -57,6 +61,7 @@ pub mod mic;
 pub mod page;
 pub mod preroll;
 pub mod spatial;
+pub mod thp;
 pub mod ttl;
 pub mod voicing;
 
@@ -329,6 +334,8 @@ unsafe extern "C" fn instantiate(
     let blob_path = env_or("SGV2_PARAMS", "/run/speakerguardd/params.bin".into());
     let page_path = env_or("SGV2_ENGINE_PAGE", format!("/run/speakerguardd/{uid}/engine"));
     handoff::init();
+    // keep khugepaged from stalling the data thread (see thp)
+    thp::disable_for_host();
     let blob = std::fs::read(&blob_path).ok();
     let (mut unit, _err, mut params_crc) = load_unit(blob.as_deref(), rate, channels, sense, role);
     let pre = match load_prestage(blob.as_deref(), rate, channels, &unit) {
