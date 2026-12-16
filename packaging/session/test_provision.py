@@ -3277,6 +3277,10 @@ class CardOrder(unittest.TestCase):
     def setUp(self):
         self.sysfs = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.sysfs, True)
+        # The waits below must not read the build host's /proc/device-tree:
+        # an arm64 builder with a readable tree and no macaudio node answers
+        # (None, None) at once. An unreadable tree keeps the wait.
+        self.nodt = os.path.join(self.sysfs, "no-device-tree")
         gate_proc(self)
         self.asked = []
         # the jack card has no speaker controls; the speaker card has both
@@ -3317,7 +3321,7 @@ class CardOrder(unittest.TestCase):
         t.start()
         self.addCleanup(t.cancel)
         t0 = time.monotonic()
-        self.assertEqual(gate.kernel_interface(10, self.sysfs), ("dual", "AppleJ616"))
+        self.assertEqual(gate.kernel_interface(10, self.sysfs, dt=self.nodt), ("dual", "AppleJ616"))
         self.assertGreaterEqual(time.monotonic() - t0, 0.5)
         self.assertEqual(set(self.asked), {"AppleJ616"})
 
@@ -3346,7 +3350,7 @@ class CardOrder(unittest.TestCase):
         t.start()
         self.addCleanup(t.cancel)
         t0 = time.monotonic()
-        self.assertEqual(gate.kernel_interface(10, self.sysfs), ("dual", "AppleJ616"))
+        self.assertEqual(gate.kernel_interface(10, self.sysfs, dt=self.nodt), ("dual", "AppleJ616"))
         self.assertGreaterEqual(time.monotonic() - t0, 0.5)
 
     def test_without_alsa_proc_the_control_device_decides(self):
