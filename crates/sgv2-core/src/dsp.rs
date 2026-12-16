@@ -139,6 +139,223 @@ pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
     }
 }
 
+/// Computes a 2-band × 2-sample tile of FIR dot products:
+/// `[[dot_f32(taps0, &x[0..n]), dot_f32(taps0, &x[1..n+1])],
+///   [dot_f32(taps1, &x[0..n]), dot_f32(taps1, &x[1..n+1])]]`
+/// using direct unaligned NEON loads (no `vextq_f32` ALU overhead) while
+/// preserving the exact 4-accumulator reduction of [`dot_f32`] (0 ULP exact).
+#[inline]
+pub fn dot_f32_2x2(taps0: &[f32], taps1: &[f32], x: &[f32]) -> [[f32; 2]; 2] {
+    let n = taps0.len().min(taps1.len());
+    assert!(x.len() > n);
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: NEON is mandatory on aarch64; `n <= taps0.len().min(taps1.len())`
+    // and `x.len() > n` (i.e. `n + 1 <= x.len()`), checked above.
+    unsafe {
+        let pt0 = taps0.as_ptr();
+        let pt1 = taps1.as_ptr();
+        let px = x.as_ptr();
+        let mut a00_0 = vdupq_n_f32(0.0);
+        let mut a00_1 = vdupq_n_f32(0.0);
+        let mut a00_2 = vdupq_n_f32(0.0);
+        let mut a00_3 = vdupq_n_f32(0.0);
+        let mut a01_0 = vdupq_n_f32(0.0);
+        let mut a01_1 = vdupq_n_f32(0.0);
+        let mut a01_2 = vdupq_n_f32(0.0);
+        let mut a01_3 = vdupq_n_f32(0.0);
+        let mut a10_0 = vdupq_n_f32(0.0);
+        let mut a10_1 = vdupq_n_f32(0.0);
+        let mut a10_2 = vdupq_n_f32(0.0);
+        let mut a10_3 = vdupq_n_f32(0.0);
+        let mut a11_0 = vdupq_n_f32(0.0);
+        let mut a11_1 = vdupq_n_f32(0.0);
+        let mut a11_2 = vdupq_n_f32(0.0);
+        let mut a11_3 = vdupq_n_f32(0.0);
+
+        let mut i = 0;
+        while i + 16 <= n {
+            let x0_0 = vld1q_f32(px.add(i));
+            let x1_0 = vld1q_f32(px.add(i + 1));
+            let t0_0 = vld1q_f32(pt0.add(i));
+            let t1_0 = vld1q_f32(pt1.add(i));
+            a00_0 = vfmaq_f32(a00_0, t0_0, x0_0);
+            a01_0 = vfmaq_f32(a01_0, t0_0, x1_0);
+            a10_0 = vfmaq_f32(a10_0, t1_0, x0_0);
+            a11_0 = vfmaq_f32(a11_0, t1_0, x1_0);
+
+            let x0_1 = vld1q_f32(px.add(i + 4));
+            let x1_1 = vld1q_f32(px.add(i + 5));
+            let t0_1 = vld1q_f32(pt0.add(i + 4));
+            let t1_1 = vld1q_f32(pt1.add(i + 4));
+            a00_1 = vfmaq_f32(a00_1, t0_1, x0_1);
+            a01_1 = vfmaq_f32(a01_1, t0_1, x1_1);
+            a10_1 = vfmaq_f32(a10_1, t1_1, x0_1);
+            a11_1 = vfmaq_f32(a11_1, t1_1, x1_1);
+
+            let x0_2 = vld1q_f32(px.add(i + 8));
+            let x1_2 = vld1q_f32(px.add(i + 9));
+            let t0_2 = vld1q_f32(pt0.add(i + 8));
+            let t1_2 = vld1q_f32(pt1.add(i + 8));
+            a00_2 = vfmaq_f32(a00_2, t0_2, x0_2);
+            a01_2 = vfmaq_f32(a01_2, t0_2, x1_2);
+            a10_2 = vfmaq_f32(a10_2, t1_2, x0_2);
+            a11_2 = vfmaq_f32(a11_2, t1_2, x1_2);
+
+            let x0_3 = vld1q_f32(px.add(i + 12));
+            let x1_3 = vld1q_f32(px.add(i + 13));
+            let t0_3 = vld1q_f32(pt0.add(i + 12));
+            let t1_3 = vld1q_f32(pt1.add(i + 12));
+            a00_3 = vfmaq_f32(a00_3, t0_3, x0_3);
+            a01_3 = vfmaq_f32(a01_3, t0_3, x1_3);
+            a10_3 = vfmaq_f32(a10_3, t1_3, x0_3);
+            a11_3 = vfmaq_f32(a11_3, t1_3, x1_3);
+
+            i += 16;
+        }
+        while i + 4 <= n {
+            let x0 = vld1q_f32(px.add(i));
+            let x1 = vld1q_f32(px.add(i + 1));
+            let t0 = vld1q_f32(pt0.add(i));
+            let t1 = vld1q_f32(pt1.add(i));
+            a00_0 = vfmaq_f32(a00_0, t0, x0);
+            a01_0 = vfmaq_f32(a01_0, t0, x1);
+            a10_0 = vfmaq_f32(a10_0, t1, x0);
+            a11_0 = vfmaq_f32(a11_0, t1, x1);
+            i += 4;
+        }
+        let mut r00 = vaddvq_f32(vaddq_f32(vaddq_f32(a00_0, a00_1), vaddq_f32(a00_2, a00_3)));
+        let mut r01 = vaddvq_f32(vaddq_f32(vaddq_f32(a01_0, a01_1), vaddq_f32(a01_2, a01_3)));
+        let mut r10 = vaddvq_f32(vaddq_f32(vaddq_f32(a10_0, a10_1), vaddq_f32(a10_2, a10_3)));
+        let mut r11 = vaddvq_f32(vaddq_f32(vaddq_f32(a11_0, a11_1), vaddq_f32(a11_2, a11_3)));
+        while i < n {
+            let xv0 = *px.add(i);
+            let xv1 = *px.add(i + 1);
+            let tv0 = *pt0.add(i);
+            let tv1 = *pt1.add(i);
+            r00 += tv0 * xv0;
+            r01 += tv0 * xv1;
+            r10 += tv1 * xv0;
+            r11 += tv1 * xv1;
+            i += 1;
+        }
+        [[r00, r01], [r10, r11]]
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        [
+            [dot_f32_scalar(taps0, &x[..n]), dot_f32_scalar(taps0, &x[1..1 + n])],
+            [dot_f32_scalar(taps1, &x[..n]), dot_f32_scalar(taps1, &x[1..1 + n])],
+        ]
+    }
+}
+
+/// Computes four consecutive FIR outputs `[dot_f32(taps, &x[0..n]),
+/// dot_f32(taps, &x[1..n+1]), dot_f32(taps, &x[2..n+2]), dot_f32(taps, &x[3..n+3])]`
+/// in one pass over `taps` and `x`, using `vextq_f32` on aarch64 to cut memory
+/// loads by 4x while preserving the exact 4-accumulator reduction of [`dot_f32`].
+#[inline]
+pub fn dot_f32_4(taps: &[f32], x: &[f32]) -> [f32; 4] {
+    let n = taps.len();
+    assert!(x.len() >= n + 3);
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: NEON is mandatory on aarch64; `n == taps.len()` and `x.len() >= n + 3`
+    // are checked above. Inside the 16-tap loop, `x4` only uses a 4-lane load when
+    // `i + 20 <= x.len()` and otherwise loads only the 3 remaining in-bounds elements
+    // `x[i + 16..i + 19]` (`i + 18 < n + 3 <= x.len()`).
+    unsafe {
+        let pt = taps.as_ptr();
+        let px = x.as_ptr();
+        let mut s0_0 = vdupq_n_f32(0.0);
+        let mut s0_1 = vdupq_n_f32(0.0);
+        let mut s0_2 = vdupq_n_f32(0.0);
+        let mut s0_3 = vdupq_n_f32(0.0);
+        let mut s1_0 = vdupq_n_f32(0.0);
+        let mut s1_1 = vdupq_n_f32(0.0);
+        let mut s1_2 = vdupq_n_f32(0.0);
+        let mut s1_3 = vdupq_n_f32(0.0);
+        let mut s2_0 = vdupq_n_f32(0.0);
+        let mut s2_1 = vdupq_n_f32(0.0);
+        let mut s2_2 = vdupq_n_f32(0.0);
+        let mut s2_3 = vdupq_n_f32(0.0);
+        let mut s3_0 = vdupq_n_f32(0.0);
+        let mut s3_1 = vdupq_n_f32(0.0);
+        let mut s3_2 = vdupq_n_f32(0.0);
+        let mut s3_3 = vdupq_n_f32(0.0);
+
+        let mut i = 0;
+        if n >= 16 {
+            let mut x0 = vld1q_f32(px);
+            while i + 16 <= n {
+                let x1 = vld1q_f32(px.add(i + 4));
+                let x2 = vld1q_f32(px.add(i + 8));
+                let x3 = vld1q_f32(px.add(i + 12));
+                let x4 = if i + 20 <= x.len() {
+                    vld1q_f32(px.add(i + 16))
+                } else {
+                    vld1q_f32([*px.add(i + 16), *px.add(i + 17), *px.add(i + 18), 0.0].as_ptr())
+                };
+
+                let t0 = vld1q_f32(pt.add(i));
+                s0_0 = vfmaq_f32(s0_0, t0, x0);
+                s1_0 = vfmaq_f32(s1_0, t0, vextq_f32::<1>(x0, x1));
+                s2_0 = vfmaq_f32(s2_0, t0, vextq_f32::<2>(x0, x1));
+                s3_0 = vfmaq_f32(s3_0, t0, vextq_f32::<3>(x0, x1));
+
+                let t1 = vld1q_f32(pt.add(i + 4));
+                s0_1 = vfmaq_f32(s0_1, t1, x1);
+                s1_1 = vfmaq_f32(s1_1, t1, vextq_f32::<1>(x1, x2));
+                s2_1 = vfmaq_f32(s2_1, t1, vextq_f32::<2>(x1, x2));
+                s3_1 = vfmaq_f32(s3_1, t1, vextq_f32::<3>(x1, x2));
+
+                let t2 = vld1q_f32(pt.add(i + 8));
+                s0_2 = vfmaq_f32(s0_2, t2, x2);
+                s1_2 = vfmaq_f32(s1_2, t2, vextq_f32::<1>(x2, x3));
+                s2_2 = vfmaq_f32(s2_2, t2, vextq_f32::<2>(x2, x3));
+                s3_2 = vfmaq_f32(s3_2, t2, vextq_f32::<3>(x2, x3));
+
+                let t3 = vld1q_f32(pt.add(i + 12));
+                s0_3 = vfmaq_f32(s0_3, t3, x3);
+                s1_3 = vfmaq_f32(s1_3, t3, vextq_f32::<1>(x3, x4));
+                s2_3 = vfmaq_f32(s2_3, t3, vextq_f32::<2>(x3, x4));
+                s3_3 = vfmaq_f32(s3_3, t3, vextq_f32::<3>(x3, x4));
+
+                x0 = x4;
+                i += 16;
+            }
+        }
+        while i + 4 <= n {
+            let t0 = vld1q_f32(pt.add(i));
+            s0_0 = vfmaq_f32(s0_0, t0, vld1q_f32(px.add(i)));
+            s1_0 = vfmaq_f32(s1_0, t0, vld1q_f32(px.add(i + 1)));
+            s2_0 = vfmaq_f32(s2_0, t0, vld1q_f32(px.add(i + 2)));
+            s3_0 = vfmaq_f32(s3_0, t0, vld1q_f32(px.add(i + 3)));
+            i += 4;
+        }
+        let mut r0 = vaddvq_f32(vaddq_f32(vaddq_f32(s0_0, s0_1), vaddq_f32(s0_2, s0_3)));
+        let mut r1 = vaddvq_f32(vaddq_f32(vaddq_f32(s1_0, s1_1), vaddq_f32(s1_2, s1_3)));
+        let mut r2 = vaddvq_f32(vaddq_f32(vaddq_f32(s2_0, s2_1), vaddq_f32(s2_2, s2_3)));
+        let mut r3 = vaddvq_f32(vaddq_f32(vaddq_f32(s3_0, s3_1), vaddq_f32(s3_2, s3_3)));
+        while i < n {
+            let tv = *pt.add(i);
+            r0 += tv * *px.add(i);
+            r1 += tv * *px.add(i + 1);
+            r2 += tv * *px.add(i + 2);
+            r3 += tv * *px.add(i + 3);
+            i += 1;
+        }
+        [r0, r1, r2, r3]
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        [
+            dot_f32_scalar(taps, &x[..n]),
+            dot_f32_scalar(taps, &x[1..1 + n]),
+            dot_f32_scalar(taps, &x[2..2 + n]),
+            dot_f32_scalar(taps, &x[3..3 + n]),
+        ]
+    }
+}
+
 /// Largest `|x[n]|`, NaN-propagating as "infinite" (a non-finite sample
 /// must never look quiet to a peak check).
 #[inline]
@@ -709,5 +926,49 @@ mod tests {
         x[33] = 0.0;
         x[3] = f32::NAN;
         assert_eq!(peak_abs(&x), f32::INFINITY);
+    }
+
+    #[test]
+    fn dot_f32_4_matches_dot_f32() {
+        for n in [0usize, 1, 2, 3, 4, 7, 15, 16, 17, 31, 32, 33, 63, 64, 191, 319] {
+            let taps = sig(n, 11 + n as u32);
+            let x = sig(n + 3, 29 + n as u32);
+            let got = dot_f32_4(&taps, &x);
+            for (k, &v) in got.iter().enumerate() {
+                let want = dot_f32(&taps, &x[k..k + n]);
+                assert_eq!(v.to_bits(), want.to_bits(), "n={n} k={k}: got {v} want {want}");
+            }
+        }
+    }
+
+    #[test]
+    fn dot_f32_2x2_matches_dot_f32() {
+        for n in [0usize, 1, 2, 3, 4, 7, 15, 16, 17, 31, 32, 33, 63, 64, 191, 319] {
+            let taps0 = sig(n, 13 + n as u32);
+            let taps1 = sig(n, 47 + n as u32);
+            let x = sig(n + 1, 71 + n as u32);
+            let got = dot_f32_2x2(&taps0, &taps1, &x);
+            for k in 0..2 {
+                assert_eq!(got[0][k].to_bits(), dot_f32(&taps0, &x[k..k + n]).to_bits(), "b=0 n={n} k={k}");
+                assert_eq!(got[1][k].to_bits(), dot_f32(&taps1, &x[k..k + n]).to_bits(), "b=1 n={n} k={k}");
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic]
+    fn dot_f32_4_panics_on_short_input() {
+        let taps = sig(16, 1);
+        let x = sig(18, 2);
+        let _ = dot_f32_4(&taps, &x);
+    }
+
+    #[test]
+    #[should_panic]
+    fn dot_f32_2x2_panics_on_short_input() {
+        let taps0 = sig(16, 1);
+        let taps1 = sig(16, 2);
+        let x = sig(16, 3);
+        let _ = dot_f32_2x2(&taps0, &taps1, &x);
     }
 }

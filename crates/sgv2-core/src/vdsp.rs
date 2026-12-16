@@ -84,6 +84,7 @@ impl Section {
         self.a = [a1 as f32, a2 as f32];
     }
 
+    #[cfg(not(target_arch = "aarch64"))]
     #[inline]
     fn d(&self, k: isize) -> f32 {
         if k < 0 {
@@ -93,6 +94,7 @@ impl Section {
         }
     }
 
+    #[cfg(not(target_arch = "aarch64"))]
     #[inline]
     fn h(&self, k: isize) -> f32 {
         if k < 0 {
@@ -102,6 +104,7 @@ impl Section {
         }
     }
 
+    #[cfg(not(target_arch = "aarch64"))]
     #[inline]
     fn chain(terms: &[(f32, f32)]) -> f32 {
         let mut acc = terms[0].0 * terms[0].1;
@@ -111,40 +114,114 @@ impl Section {
         acc
     }
 
+    #[inline]
     fn group4(&self, x: &[f32; 4], y: &mut [f32]) {
-        let [z1, z2] = self.z;
-        for (i, out) in y.iter_mut().enumerate().take(4) {
-            let i = i as isize;
-            *out = Self::chain(&[
-                (self.h(i), x[0]),
-                (self.h(i - 1), x[1]),
-                (self.h(i - 2), x[2]),
-                (self.h(i - 3), x[3]),
-                (self.d(i), z1),
-                (self.d(i - 1), z2),
-            ]);
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is mandatory on aarch64; `y.len() >= 4` for every caller.
+        unsafe {
+            use core::arch::aarch64::*;
+            debug_assert!(y.len() >= 4);
+            let h = self.h;
+            let d = self.d;
+            let [z1, z2] = self.z;
+            let c0 = vld1q_f32([h[0], h[1], h[2], h[3]].as_ptr());
+            let c1 = vld1q_f32([0.0, h[0], h[1], h[2]].as_ptr());
+            let c2 = vld1q_f32([0.0, 0.0, h[0], h[1]].as_ptr());
+            let c3 = vld1q_f32([0.0, 0.0, 0.0, h[0]].as_ptr());
+            let d0 = vld1q_f32([d[0], d[1], d[2], d[3]].as_ptr());
+            let d1 = vld1q_f32([0.0, d[0], d[1], d[2]].as_ptr());
+            let mut acc = vmulq_n_f32(c0, x[0]);
+            acc = vfmaq_n_f32(acc, c1, x[1]);
+            acc = vfmaq_n_f32(acc, c2, x[2]);
+            acc = vfmaq_n_f32(acc, c3, x[3]);
+            acc = vfmaq_n_f32(acc, d0, z1);
+            acc = vfmaq_n_f32(acc, d1, z2);
+            vst1q_f32(y.as_mut_ptr(), acc);
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let [z1, z2] = self.z;
+            for (i, out) in y.iter_mut().enumerate().take(4) {
+                let i = i as isize;
+                *out = Self::chain(&[
+                    (self.h(i), x[0]),
+                    (self.h(i - 1), x[1]),
+                    (self.h(i - 2), x[2]),
+                    (self.h(i - 3), x[3]),
+                    (self.d(i), z1),
+                    (self.d(i - 1), z2),
+                ]);
+            }
         }
     }
 
+    #[inline]
     fn group8(&self, x: &[f32; 8], y: &mut [f32]) {
-        let [z1, z2] = self.z;
-        self.group4(&[x[0], x[1], x[2], x[3]], &mut y[..4]);
-        for i in 4..8isize {
-            let first = Self::chain(&[
-                (self.h(i), x[0]),
-                (self.h(i - 1), x[1]),
-                (self.h(i - 2), x[2]),
-                (self.h(i - 3), x[3]),
-                (self.d(i), z1),
-            ]);
-            let second = Self::chain(&[
-                (self.h(i - 4), x[4]),
-                (self.d(i - 1), z2),
-                (self.h(i - 5), x[5]),
-                (self.h(i - 6), x[6]),
-                (self.h(i - 7), x[7]),
-            ]);
-            y[i as usize] = first + second;
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is mandatory on aarch64; `y.len() >= 8` for every caller.
+        unsafe {
+            use core::arch::aarch64::*;
+            debug_assert!(y.len() >= 8);
+            let h = self.h;
+            let d = self.d;
+            let [z1, z2] = self.z;
+            let h03 = vld1q_f32([h[0], h[1], h[2], h[3]].as_ptr());
+            let h12 = vld1q_f32([0.0, h[0], h[1], h[2]].as_ptr());
+            let h21 = vld1q_f32([0.0, 0.0, h[0], h[1]].as_ptr());
+            let h30 = vld1q_f32([0.0, 0.0, 0.0, h[0]].as_ptr());
+            let d03 = vld1q_f32([d[0], d[1], d[2], d[3]].as_ptr());
+            let d12 = vld1q_f32([0.0, d[0], d[1], d[2]].as_ptr());
+
+            let mut lo = vmulq_n_f32(h03, x[0]);
+            lo = vfmaq_n_f32(lo, h12, x[1]);
+            lo = vfmaq_n_f32(lo, h21, x[2]);
+            lo = vfmaq_n_f32(lo, h30, x[3]);
+            lo = vfmaq_n_f32(lo, d03, z1);
+            lo = vfmaq_n_f32(lo, d12, z2);
+            vst1q_f32(y.as_mut_ptr(), lo);
+
+            let h47 = vld1q_f32(h.as_ptr().add(4));
+            let h36 = vld1q_f32(h.as_ptr().add(3));
+            let h25 = vld1q_f32(h.as_ptr().add(2));
+            let h14 = vld1q_f32(h.as_ptr().add(1));
+            let d47 = vld1q_f32(d.as_ptr().add(4));
+            let d36 = vld1q_f32(d.as_ptr().add(3));
+
+            let mut first = vmulq_n_f32(h47, x[0]);
+            first = vfmaq_n_f32(first, h36, x[1]);
+            first = vfmaq_n_f32(first, h25, x[2]);
+            first = vfmaq_n_f32(first, h14, x[3]);
+            first = vfmaq_n_f32(first, d47, z1);
+
+            let mut second = vmulq_n_f32(h03, x[4]);
+            second = vfmaq_n_f32(second, d36, z2);
+            second = vfmaq_n_f32(second, h12, x[5]);
+            second = vfmaq_n_f32(second, h21, x[6]);
+            second = vfmaq_n_f32(second, h30, x[7]);
+
+            vst1q_f32(y.as_mut_ptr().add(4), vaddq_f32(first, second));
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let [z1, z2] = self.z;
+            self.group4(&[x[0], x[1], x[2], x[3]], &mut y[..4]);
+            for i in 4..8isize {
+                let first = Self::chain(&[
+                    (self.h(i), x[0]),
+                    (self.h(i - 1), x[1]),
+                    (self.h(i - 2), x[2]),
+                    (self.h(i - 3), x[3]),
+                    (self.d(i), z1),
+                ]);
+                let second = Self::chain(&[
+                    (self.h(i - 4), x[4]),
+                    (self.d(i - 1), z2),
+                    (self.h(i - 5), x[5]),
+                    (self.h(i - 6), x[6]),
+                    (self.h(i - 7), x[7]),
+                ]);
+                y[i as usize] = first + second;
+            }
         }
     }
 
@@ -269,10 +346,37 @@ impl Cascade {
     }
 
     pub fn run(&mut self, buf: &mut [f32]) {
-        for s in &mut self.s[..self.n] {
-            if self.multichannel {
-                s.run_frames(buf);
-            } else {
+        if self.multichannel {
+            let mut i = 0;
+            while i + 1 < self.n {
+                let (first, rest) = self.s.split_at_mut(i + 1);
+                let s0 = &mut first[i];
+                let s1 = &mut rest[0];
+                let [b00, b01, b02] = s0.b;
+                let [a01, a02] = s0.a;
+                let [mut z01, mut z02] = s0.z;
+                let [b10, b11, b12] = s1.b;
+                let [a11, a12] = s1.a;
+                let [mut z11, mut z12] = s1.z;
+                for v in buf.iter_mut() {
+                    let x = *v;
+                    let y0 = libm::fmaf(b00, x, z01);
+                    z01 = libm::fmaf(-a01, y0, libm::fmaf(b01, x, z02));
+                    z02 = libm::fmaf(-a02, y0, b02 * x);
+                    let y1 = libm::fmaf(b10, y0, z11);
+                    z11 = libm::fmaf(-a11, y1, libm::fmaf(b11, y0, z12));
+                    z12 = libm::fmaf(-a12, y1, b12 * y0);
+                    *v = y1;
+                }
+                s0.z = [z01, z02];
+                s1.z = [z11, z12];
+                i += 2;
+            }
+            if i < self.n {
+                self.s[i].run_frames(buf);
+            }
+        } else {
+            for s in &mut self.s[..self.n] {
                 s.run(buf);
             }
         }

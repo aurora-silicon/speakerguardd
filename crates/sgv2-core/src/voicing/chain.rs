@@ -612,18 +612,17 @@ impl ToneRamp {
 
 /// The filter box over frames `at..at + n` of every channel.
 fn process_filters(stage: &mut PreStage, dynamic: bool, x: &[Vec<f32>], y: &mut [Vec<f32>], at: usize, n: usize) {
+    for (i, o) in x.iter().zip(y.iter_mut()) {
+        o[at..at + n].copy_from_slice(&i[at..at + n]);
+    }
+    let mut it = y.iter_mut();
+    let mut refs: [&mut [f32]; MAX_CHANNELS] =
+        core::array::from_fn(|_| it.next().map(|v| &mut v[at..at + n]).unwrap_or(&mut []));
+    let w = x.len().min(MAX_CHANNELS);
     if dynamic {
-        for (i, o) in x.iter().zip(y.iter_mut()) {
-            o[at..at + n].copy_from_slice(&i[at..at + n]);
-        }
-        let mut it = y.iter_mut();
-        let mut refs: [&mut [f32]; MAX_CHANNELS] =
-            core::array::from_fn(|_| it.next().map(|v| &mut v[at..at + n]).unwrap_or(&mut []));
-        stage.process_block_float(&mut refs[..x.len().min(MAX_CHANNELS)], n);
+        stage.process_block_float(&mut refs[..w], n);
     } else {
-        for (c, (i, o)) in x.iter().zip(y.iter_mut()).enumerate() {
-            stage.process_float(c, &i[at..at + n], &mut o[at..at + n]);
-        }
+        stage.process_float_multi(&mut refs[..w], n);
     }
 }
 
@@ -908,19 +907,7 @@ impl Run {
                     }
                     return;
                 }
-                if *dynamic {
-                    for (i, o) in x.iter().zip(y.iter_mut()) {
-                        o[..frames].copy_from_slice(&i[..frames]);
-                    }
-                    let mut it = y.iter_mut();
-                    let mut refs: [&mut [f32]; MAX_CHANNELS] =
-                        core::array::from_fn(|_| it.next().map(|v| &mut v[..frames]).unwrap_or(&mut []));
-                    stage.process_block_float(&mut refs[..x.len().min(MAX_CHANNELS)], frames);
-                } else {
-                    for (c, (i, o)) in x.iter().zip(y.iter_mut()).enumerate() {
-                        stage.process_float(c, &i[..frames], &mut o[..frames]);
-                    }
-                }
+                process_filters(stage, *dynamic, x, y, 0, frames);
             }
             Run::Comp(p) => {
                 for (i, o) in x.iter().zip(y.iter_mut()) {

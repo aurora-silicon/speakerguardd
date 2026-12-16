@@ -139,9 +139,9 @@ use alloc::vec::Vec;
 mod laws;
 pub use laws::{
     arbitrate_producer_segment, current_coefficients, lr2_current_sections, mask_lattice_resized,
-    minimum_phase_triplet, modeled_velocity_peak, release_lambda, temperature_candidate, transform_len,
-    velocity_band_gains, velocity_band_gains_limit_window, velocity_band_gains_window, velocity_limit, BandGain,
-    CurrentSections, Fft, Masker, ThermalBranch,
+    minimum_phase_triplet, modeled_velocity_peak, next_real_fft_len, release_lambda, temperature_candidate,
+    transform_len, velocity_band_gains, velocity_band_gains_limit_window, velocity_band_gains_window, velocity_limit,
+    BandGain, CurrentSections, Fft, Masker, RealFft, ThermalBranch,
 };
 
 use crate::blob::{BlobError, Pod};
@@ -1267,6 +1267,69 @@ impl Biquad {
         self.x = [0.0; 2];
         self.y = [0.0; 2];
     }
+
+    /// Runs this zero-state prototype across 4 independent bands simultaneously
+    /// in two `float64x2_t` registers on aarch64 (0 ULP exact vs `step`).
+    #[cfg(target_arch = "aarch64")]
+    #[inline]
+    fn run_zero_state_4bands(proto: &Biquad, vfs: f64, ab: &[Vec<f32>; BANDS], out: &mut [Vec<f32>; BANDS]) {
+        use core::arch::aarch64::*;
+        let len = out[0].len();
+        // SAFETY: NEON is mandatory on aarch64; all 4 band buffers have length `len`.
+        unsafe {
+            let b0 = vdupq_n_f64(proto.b[0]);
+            let b1 = vdupq_n_f64(proto.b[1]);
+            let b2 = vdupq_n_f64(proto.b[2]);
+            let a0 = vdupq_n_f64(proto.a[0]);
+            let a1 = vdupq_n_f64(proto.a[1]);
+            let vvfs = vdupq_n_f64(vfs);
+            let mut x0_a = vdupq_n_f64(0.0);
+            let mut x1_a = vdupq_n_f64(0.0);
+            let mut y0_a = vdupq_n_f64(0.0);
+            let mut y1_a = vdupq_n_f64(0.0);
+            let mut x0_b = vdupq_n_f64(0.0);
+            let mut x1_b = vdupq_n_f64(0.0);
+            let mut y0_b = vdupq_n_f64(0.0);
+            let mut y1_b = vdupq_n_f64(0.0);
+            let (p_ab0, p_ab1, p_ab2, p_ab3) = (ab[0].as_ptr(), ab[1].as_ptr(), ab[2].as_ptr(), ab[3].as_ptr());
+            let (p_o0, p_o1, p_o2, p_o3) =
+                (out[0].as_mut_ptr(), out[1].as_mut_ptr(), out[2].as_mut_ptr(), out[3].as_mut_ptr());
+            let mut tmp_a = [0.0f32; 2];
+            let mut tmp_b = [0.0f32; 2];
+            for i in 0..len {
+                let xa = vmulq_f64(vvfs, vld1q_f64([*p_ab0.add(i) as f64, *p_ab1.add(i) as f64].as_ptr()));
+                let xb = vmulq_f64(vvfs, vld1q_f64([*p_ab2.add(i) as f64, *p_ab3.add(i) as f64].as_ptr()));
+                let ya = vsubq_f64(
+                    vsubq_f64(
+                        vaddq_f64(vaddq_f64(vmulq_f64(b0, xa), vmulq_f64(b1, x0_a)), vmulq_f64(b2, x1_a)),
+                        vmulq_f64(a0, y0_a),
+                    ),
+                    vmulq_f64(a1, y1_a),
+                );
+                let yb = vsubq_f64(
+                    vsubq_f64(
+                        vaddq_f64(vaddq_f64(vmulq_f64(b0, xb), vmulq_f64(b1, x0_b)), vmulq_f64(b2, x1_b)),
+                        vmulq_f64(a0, y0_b),
+                    ),
+                    vmulq_f64(a1, y1_b),
+                );
+                x1_a = x0_a;
+                x0_a = xa;
+                y1_a = y0_a;
+                y0_a = ya;
+                x1_b = x0_b;
+                x0_b = xb;
+                y1_b = y0_b;
+                y0_b = yb;
+                vst1_f32(tmp_a.as_mut_ptr(), vcvt_f32_f64(ya));
+                vst1_f32(tmp_b.as_mut_ptr(), vcvt_f32_f64(yb));
+                *p_o0.add(i) = tmp_a[0];
+                *p_o1.add(i) = tmp_a[1];
+                *p_o2.add(i) = tmp_b[0];
+                *p_o3.add(i) = tmp_b[1];
+            }
+        }
+    }
 }
 
 /// A Float32 direct-form-I biquad: the persistent motion models whose
@@ -1306,6 +1369,50 @@ impl Biquad32 {
     fn clear(&mut self) {
         self.x = [0.0; 2];
         self.y = [0.0; 2];
+    }
+
+    /// Runs this zero-state Float32 prototype across 4 independent bands in one
+    /// `float32x4_t` NEON register (0 ULP exact vs `step`).
+    #[cfg(target_arch = "aarch64")]
+    #[inline]
+    fn run_zero_state_4bands(proto: &Biquad32, vfs: f32, ab: &[Vec<f32>; BANDS], out: &mut [Vec<f32>; BANDS]) {
+        use core::arch::aarch64::*;
+        let len = out[0].len();
+        // SAFETY: NEON is mandatory on aarch64; all 4 band buffers have length `len`.
+        unsafe {
+            let b0 = vdupq_n_f32(proto.b[0]);
+            let b1 = vdupq_n_f32(proto.b[1]);
+            let b2 = vdupq_n_f32(proto.b[2]);
+            let na0 = vdupq_n_f32(-proto.a[0]);
+            let na1 = vdupq_n_f32(-proto.a[1]);
+            let vvfs = vdupq_n_f32(vfs);
+            let mut x0 = vdupq_n_f32(0.0);
+            let mut x1 = vdupq_n_f32(0.0);
+            let mut y0 = vdupq_n_f32(0.0);
+            let mut y1 = vdupq_n_f32(0.0);
+            let (p_ab0, p_ab1, p_ab2, p_ab3) = (ab[0].as_ptr(), ab[1].as_ptr(), ab[2].as_ptr(), ab[3].as_ptr());
+            let (p_o0, p_o1, p_o2, p_o3) =
+                (out[0].as_mut_ptr(), out[1].as_mut_ptr(), out[2].as_mut_ptr(), out[3].as_mut_ptr());
+            let mut tmp = [0.0f32; 4];
+            for i in 0..len {
+                let x =
+                    vmulq_f32(vvfs, vld1q_f32([*p_ab0.add(i), *p_ab1.add(i), *p_ab2.add(i), *p_ab3.add(i)].as_ptr()));
+                let mut acc = vmulq_f32(b2, x1);
+                acc = vfmaq_f32(acc, na1, y1);
+                acc = vfmaq_f32(acc, b1, x0);
+                acc = vfmaq_f32(acc, na0, y0);
+                let y = vfmaq_f32(acc, b0, x);
+                x1 = x0;
+                x0 = x;
+                y1 = y0;
+                y0 = y;
+                vst1q_f32(tmp.as_mut_ptr(), y);
+                *p_o0.add(i) = tmp[0];
+                *p_o1.add(i) = tmp[1];
+                *p_o2.add(i) = tmp[2];
+                *p_o3.add(i) = tmp[3];
+            }
+        }
     }
 }
 
@@ -1414,6 +1521,7 @@ impl CurrentStage {
     fn new((b, a): ([f32; 3], [f32; 2])) -> Self {
         CurrentStage { b, a, u: [0.0; 2], i: [0.0; 2] }
     }
+    #[allow(dead_code)]
     #[inline]
     fn step(&mut self, u: f32) -> f32 {
         let b = self.b.map(|v| v as f64);
@@ -1544,6 +1652,66 @@ impl MonitorCurrentStage {
     fn process(&mut self, input: &[f32], output: &mut [f32]) {
         debug_assert_eq!(input.len(), output.len());
         let bulk = input.len() / 8 * 8;
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is mandatory on aarch64; `base + 8 <= bulk <= input.len() == output.len()`
+        // and `self.table.len() == 56`.
+        unsafe {
+            use core::arch::aarch64::*;
+            let pt = self.table.as_ptr();
+            let t0 = vld1q_f32(pt);
+            let t4 = vld1q_f32(pt.add(4));
+            let t8 = vld1q_f32(pt.add(8));
+            let t12 = vld1q_f32(pt.add(12));
+            let t16 = vld1q_f32(pt.add(16));
+            let t20 = vld1q_f32(pt.add(20));
+            let t32 = vld1q_f32(pt.add(32));
+            let t36 = vld1q_f32(pt.add(36));
+            let t40 = vld1q_f32(pt.add(40));
+            let t44 = vld1q_f32(pt.add(44));
+            let t48 = vld1q_f32(pt.add(48));
+            let t52 = vld1q_f32(pt.add(52));
+            let s24 = vld1_f32(pt.add(24));
+            let s26 = vld1_f32(pt.add(26));
+            let ns28 = vneg_f32(vld1_f32(pt.add(28)));
+            let ns30 = vneg_f32(vld1_f32(pt.add(30)));
+            let mut z0 = self.z[0];
+            let mut z1 = self.z[1];
+            for base in (0..bulk).step_by(8) {
+                let x = &input[base..base + 8];
+                let py = output.as_mut_ptr().add(base);
+                let mut low = vmulq_n_f32(t0, x[0]);
+                low = vfmaq_n_f32(low, t4, x[1]);
+                low = vfmaq_n_f32(low, t8, x[2]);
+                low = vfmaq_n_f32(low, t12, x[3]);
+                low = vfmaq_n_f32(low, t16, z0);
+                low = vfmaq_n_f32(low, t20, z1);
+                vst1q_f32(py, low);
+
+                let mut upper = vmulq_n_f32(t32, x[0]);
+                upper = vfmaq_n_f32(upper, t36, x[1]);
+                upper = vfmaq_n_f32(upper, t40, x[2]);
+                upper = vfmaq_n_f32(upper, t44, x[3]);
+                upper = vfmaq_n_f32(upper, t48, z0);
+                let mut lower = vmulq_n_f32(t0, x[4]);
+                lower = vfmaq_n_f32(lower, t52, z1);
+                lower = vfmaq_n_f32(lower, t4, x[5]);
+                lower = vfmaq_n_f32(lower, t8, x[6]);
+                lower = vfmaq_n_f32(lower, t12, x[7]);
+                let hi = vaddq_f32(upper, lower);
+                vst1q_f32(py.add(4), hi);
+
+                let y6 = vgetq_lane_f32::<2>(hi);
+                let y7 = vgetq_lane_f32::<3>(hi);
+                let mut st = vmul_n_f32(s24, x[6]);
+                st = vfma_n_f32(st, s26, x[7]);
+                st = vfma_n_f32(st, ns28, y6);
+                st = vfma_n_f32(st, ns30, y7);
+                z0 = vget_lane_f32::<0>(st);
+                z1 = vget_lane_f32::<1>(st);
+            }
+            self.z = [z0, z1];
+        }
+        #[cfg(not(target_arch = "aarch64"))]
         for base in (0..bulk).step_by(8) {
             let x = &input[base..base + 8];
             let y = &mut output[base..base + 8];
@@ -1760,6 +1928,20 @@ struct Chan {
     xb: Vec<f32>,
     /// Centred bank taps, bands 0..3 (symmetric, so in dot-product order).
     bank: [Vec<f32>; BANDS - 1],
+    /// Overlap-save real FFT filterbank for bands 0..3 (used when `hist >= 32`).
+    bank_fft: Option<RealFft>,
+    bank_spec: [Vec<(f64, f64)>; BANDS - 1],
+    fft_in: Vec<(f64, f64)>,
+    fft_z: Vec<(f64, f64)>,
+    fft_xspec: Vec<(f64, f64)>,
+    #[cfg(target_arch = "aarch64")]
+    fft2_in_re: Vec<[f64; 2]>,
+    #[cfg(target_arch = "aarch64")]
+    fft2_in_im: Vec<[f64; 2]>,
+    #[cfg(target_arch = "aarch64")]
+    fft2_out_re: Vec<[f64; 2]>,
+    #[cfg(target_arch = "aarch64")]
+    fft2_out_im: Vec<[f64; 2]>,
     /// Bank-stage bands: the OD frames before the frame, then the frame.
     ab: [Vec<f32>; BANDS],
     /// The ordinary sample-peak allocator's one-sample-earlier realization
@@ -3319,6 +3501,20 @@ impl Run {
         for (ci, c) in p.ch[..n].iter().enumerate() {
             let h = filterbank(rate, &c.band_center_hz, c.bandwidth, fb);
             let bank: [Vec<f32>; BANDS - 1] = core::array::from_fn(|k| h[k].clone());
+            let hist_len = 2 * fb - 1;
+            let (bank_fft, bank_spec, fft_in, fft_z, fft_xspec) = if hist_len >= 32 {
+                let fft_n = next_real_fft_len(hist_len + ctl - 1);
+                let rfft = RealFft::new(fft_n);
+                let specs: [Vec<(f64, f64)>; BANDS - 1] = core::array::from_fn(|k| {
+                    let mut unrev = bank[k].clone();
+                    unrev.reverse();
+                    rfft.prepare_filter(&unrev)
+                });
+                let m = fft_n / 2;
+                (Some(rfft), specs, vec![(0.0, 0.0); m], vec![(0.0, 0.0); m], vec![(0.0, 0.0); m + 1])
+            } else {
+                (None, core::array::from_fn(|_| Vec::new()), Vec::new(), Vec::new(), Vec::new())
+            };
             let taps = c.pressure_taps as usize;
             let mwin = (ctl + p.latency_frames()).min(laws::MASK_MAX_POINTS);
             // no extracted lattice (or no pressure response): no masking
@@ -3346,11 +3542,26 @@ impl Run {
             let monitor_cur = MonitorCurrent::new(coefficients);
             let br_vc = ThermalBranch::new(c.rth_vc as f64, c.tau_vc as f64, sub_dt);
             let br_mg = ThermalBranch::new(c.rth_mag as f64, c.tau_mag as f64, sub_dt);
+            #[cfg(target_arch = "aarch64")]
+            let fft2_half = bank_fft.as_ref().map_or(0, |f| f.len() / 2);
             ch.push(Chan {
                 src: c.source as usize,
                 vfs: c.volts_full_scale,
                 xb: vec![0.0; 2 * fb - 1 + ctl],
                 bank,
+                bank_fft,
+                bank_spec,
+                fft_in,
+                fft_z,
+                fft_xspec,
+                #[cfg(target_arch = "aarch64")]
+                fft2_in_re: vec![[0.0; 2]; fft2_half],
+                #[cfg(target_arch = "aarch64")]
+                fft2_in_im: vec![[0.0; 2]; fft2_half],
+                #[cfg(target_arch = "aarch64")]
+                fft2_out_re: vec![[0.0; 2]; fft2_half],
+                #[cfg(target_arch = "aarch64")]
+                fft2_out_im: vec![[0.0; 2]; fft2_half],
                 ab: core::array::from_fn(|_| vec![0.0; od + ctl]),
                 peak_ab: core::array::from_fn(|_| vec![0.0; od + ctl]),
                 peak_previous: [0.0; BANDS],
@@ -3601,9 +3812,12 @@ impl Run {
     }
 
     /// Analysis of one channel's frame: the bank stage, the motion models,
-    /// the per-substep peaks and the mask energy.
-    fn analyse(&mut self, ci: usize) {
+    /// the per-substep peaks and the mask energy. When `fft_done` is true,
+    /// `c.xb[hist..hist + ctl]` and `c.fft_xspec` have already been filled by
+    /// a paired 2-channel forward real FFT.
+    fn analyse(&mut self, ci: usize, fft_done: bool) {
         let (ctl, sub, fb, od, ring_len) = (self.ctl, self.sub, self.fb, self.od, self.ring_len);
+        debug_assert_eq!(ctl, SUBSTEPS * sub);
         let mut slot = self.ring;
         let c = &mut self.ch[ci];
         let xin = &self.xin[ci];
@@ -3611,63 +3825,310 @@ impl Run {
         if c.masker.is_some() {
             c.vwin.copy_within(ctl.., 0);
         }
-        c.xb[hist..hist + ctl].copy_from_slice(&xin[..ctl]);
-        let vfs = c.vfs as f64;
-        let (mut px, mut pd, mut pv) = (0.0f32, 0.0f32, 0.0f32);
-        let mut pvb = [0.0f32; BANDS];
-        for i in 0..ctl {
-            let w = &c.xb[i..i + hist];
-            let xc = w[fb - 1];
-            let mut rest = xc;
-            let mut a = [0.0f32; BANDS];
+        if !fft_done {
+            c.xb[hist..hist + ctl].copy_from_slice(&xin[..ctl]);
+        }
+        // Filterbank: overlap-save f64 real FFT when `hist >= 32` (accurate to
+        // < 1e-6 vs scalar f32 FIR, ~6x fewer ops), else NEON 2x2 FIR tile.
+        if let Some(ref rfft) = c.bank_fft {
+            if !fft_done {
+                rfft.forward_real(&c.xb[..hist + ctl - 1], &mut c.fft_in, &mut c.fft_z, &mut c.fft_xspec);
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                let (ab01, ab23) = c.ab.split_at_mut(2);
+                let (ab0, ab1) = ab01.split_at_mut(1);
+                let (ab2, ab3) = ab23.split_at_mut(1);
+                rfft.convolve_2bands(
+                    &c.fft_xspec,
+                    &c.bank_spec[0],
+                    &c.bank_spec[1],
+                    &mut c.fft2_in_re,
+                    &mut c.fft2_in_im,
+                    &mut c.fft2_out_re,
+                    &mut c.fft2_out_im,
+                    hist - 1,
+                    &mut ab0[0][od..od + ctl],
+                    &mut ab1[0][od..od + ctl],
+                );
+                rfft.convolve_2bands(
+                    &c.fft_xspec,
+                    &c.bank_spec[2],
+                    &c.bank_spec[3],
+                    &mut c.fft2_in_re,
+                    &mut c.fft2_in_im,
+                    &mut c.fft2_out_re,
+                    &mut c.fft2_out_im,
+                    hist - 1,
+                    &mut ab2[0][od..od + ctl],
+                    &mut ab3[0][od..od + ctl],
+                );
+            }
+            #[cfg(not(target_arch = "aarch64"))]
             for k in 0..BANDS - 1 {
-                a[k] = fir_reversed(&c.bank[k], w);
-                rest -= a[k];
+                rfft.convolve_band(
+                    &c.fft_xspec,
+                    &c.bank_spec[k],
+                    &mut c.fft_in,
+                    &mut c.fft_z,
+                    hist - 1,
+                    &mut c.ab[k][od..od + ctl],
+                );
             }
-            a[BANDS - 1] = rest;
-            for k in 0..BANDS {
-                c.ab[k][od + i] = a[k];
-            }
-            c.xc[od + i] = xc;
-            let u = vfs * xc as f64;
-            let d = c.disp.step(u);
-            let v = c.vel.step(u);
-            let mut vrest = v;
-            for k in 0..BANDS - 1 {
-                let vk = c.vel_band[k].step(vfs * a[k] as f64);
-                vrest -= vk;
-                pvb[k] = pvb[k].max(libm::fabs(vk) as f32);
-            }
-            pvb[BANDS - 1] = pvb[BANDS - 1].max(libm::fabs(vrest) as f32);
-            px = px.max(xc.abs());
-            pd = pd.max(libm::fabs(d) as f32);
-            pv = pv.max(libm::fabs(v) as f32);
-            // the masker's modeled velocity of the input (residuals 3)
-            if c.masker.is_some() {
-                let mw = c.vwin.len();
-                c.vwin[mw - ctl + i] = c.mvel.step(vfs * xin[i] as f64) as f32;
-            }
-            // the input temperature model, unattenuated (residuals 2): the
-            // same bulk current model and substep reduction as the monitor
-            c.power_work[i % sub] = c.vfs * xin[i];
-            if (i + 1) % sub == 0 {
-                c.tin_cur.power_products_in_place(&mut c.power_work);
-                let p = (vdsp_sve_slice(&c.power_work) / sub as f32).max(0.0);
-                c.tp_vc = c.br_vc.step(c.tp_vc, p);
-                c.tp_mg = c.br_mg.step(c.tp_mg, p);
-                c.tring[c.tn % TRING] = c.ambient as f32 + (c.tp_vc + c.tp_mg);
-                c.tn += 1;
-                c.pk_x[slot] = px;
-                c.pk_d[slot] = pd;
-                c.pk_v[slot] = pv;
-                for k in 0..BANDS {
-                    c.pk_vb[k][slot] = pvb[k];
+        } else {
+            for pair in 0..2 {
+                let k0 = 2 * pair;
+                let k1 = k0 + 1;
+                let taps0 = &c.bank[k0];
+                let taps1 = &c.bank[k1];
+                let (ab_lo, ab_hi) = c.ab.split_at_mut(k1);
+                let ab0 = &mut ab_lo[k0][od..od + ctl];
+                let ab1 = &mut ab_hi[0][od..od + ctl];
+                let mut i = 0;
+                while i + 2 <= ctl {
+                    let ys = crate::dsp::dot_f32_2x2(taps0, taps1, &c.xb[i..i + hist + 1]);
+                    ab0[i] = ys[0][0];
+                    ab0[i + 1] = ys[0][1];
+                    ab1[i] = ys[1][0];
+                    ab1[i + 1] = ys[1][1];
+                    i += 2;
                 }
-                px = 0.0;
-                pd = 0.0;
-                pv = 0.0;
-                pvb = [0.0; BANDS];
-                slot = (slot + 1) % ring_len;
+                while i < ctl {
+                    let w = &c.xb[i..i + hist];
+                    ab0[i] = fir_reversed(taps0, w);
+                    ab1[i] = fir_reversed(taps1, w);
+                    i += 1;
+                }
+            }
+        }
+        let vfs = c.vfs as f64;
+        // Pre-compute band 4 residual and xc slice cleanly.
+        for i in 0..ctl {
+            let xc = c.xb[i + fb - 1];
+            c.ab[BANDS - 1][od + i] = xc - c.ab[0][od + i] - c.ab[1][od + i] - c.ab[2][od + i] - c.ab[3][od + i];
+            c.xc[od + i] = xc;
+        }
+        let has_masker = c.masker.is_some();
+        let mw = c.vwin.len();
+        #[cfg(target_arch = "aarch64")]
+        {
+            use core::arch::aarch64::*;
+            // Pack (disp, vel) into one float64x2_t biquad and vel_band[0..4] into
+            // two float64x2_t biquads (0 ULP exact vs scalar Biquad::step).
+            // SAFETY: NEON is mandatory on aarch64; all buffers have length >= od + ctl / ctl.
+            unsafe {
+                let dv_b0 = vld1q_f64([c.disp.b[0], c.vel.b[0]].as_ptr());
+                let dv_b1 = vld1q_f64([c.disp.b[1], c.vel.b[1]].as_ptr());
+                let dv_b2 = vld1q_f64([c.disp.b[2], c.vel.b[2]].as_ptr());
+                let dv_a0 = vld1q_f64([c.disp.a[0], c.vel.a[0]].as_ptr());
+                let dv_a1 = vld1q_f64([c.disp.a[1], c.vel.a[1]].as_ptr());
+                let mut dv_x0 = vld1q_f64([c.disp.x[0], c.vel.x[0]].as_ptr());
+                let mut dv_x1 = vld1q_f64([c.disp.x[1], c.vel.x[1]].as_ptr());
+                let mut dv_y0 = vld1q_f64([c.disp.y[0], c.vel.y[0]].as_ptr());
+                let mut dv_y1 = vld1q_f64([c.disp.y[1], c.vel.y[1]].as_ptr());
+
+                let vb_b0 = vdupq_n_f64(c.vel_band[0].b[0]);
+                let vb_b1 = vdupq_n_f64(c.vel_band[0].b[1]);
+                let vb_b2 = vdupq_n_f64(c.vel_band[0].b[2]);
+                let vb_a0 = vdupq_n_f64(c.vel_band[0].a[0]);
+                let vb_a1 = vdupq_n_f64(c.vel_band[0].a[1]);
+                let mut va_x0 = vld1q_f64([c.vel_band[0].x[0], c.vel_band[1].x[0]].as_ptr());
+                let mut va_x1 = vld1q_f64([c.vel_band[0].x[1], c.vel_band[1].x[1]].as_ptr());
+                let mut va_y0 = vld1q_f64([c.vel_band[0].y[0], c.vel_band[1].y[0]].as_ptr());
+                let mut va_y1 = vld1q_f64([c.vel_band[0].y[1], c.vel_band[1].y[1]].as_ptr());
+                let mut vb_x0 = vld1q_f64([c.vel_band[2].x[0], c.vel_band[3].x[0]].as_ptr());
+                let mut vb_x1 = vld1q_f64([c.vel_band[2].x[1], c.vel_band[3].x[1]].as_ptr());
+                let mut vb_y0 = vld1q_f64([c.vel_band[2].y[0], c.vel_band[3].y[0]].as_ptr());
+                let mut vb_y1 = vld1q_f64([c.vel_band[2].y[1], c.vel_band[3].y[1]].as_ptr());
+                let vvfs = vdupq_n_f64(vfs);
+
+                let pxc = c.xc.as_ptr().add(od);
+                let (p0, p1, p2, p3) = (
+                    c.ab[0].as_ptr().add(od),
+                    c.ab[1].as_ptr().add(od),
+                    c.ab[2].as_ptr().add(od),
+                    c.ab[3].as_ptr().add(od),
+                );
+                let pxin = xin.as_ptr();
+                let mut tmp = [0.0f64; 2];
+                for s in 0..SUBSTEPS {
+                    let base = s * sub;
+                    let mut px = 0.0f32;
+                    let mut dv_pk = vdupq_n_f64(0.0);
+                    let mut va_pk = vdupq_n_f64(0.0);
+                    let mut vb_pk = vdupq_n_f64(0.0);
+                    let mut pv4 = 0.0f64;
+                    for j in 0..sub {
+                        let i = base + j;
+                        let xc = *pxc.add(i);
+                        let u = vfs * xc as f64;
+                        let vu = vdupq_n_f64(u);
+                        let dv_y = vsubq_f64(
+                            vsubq_f64(
+                                vaddq_f64(
+                                    vaddq_f64(vmulq_f64(dv_b0, vu), vmulq_f64(dv_b1, dv_x0)),
+                                    vmulq_f64(dv_b2, dv_x1),
+                                ),
+                                vmulq_f64(dv_a0, dv_y0),
+                            ),
+                            vmulq_f64(dv_a1, dv_y1),
+                        );
+                        dv_x1 = dv_x0;
+                        dv_x0 = vu;
+                        dv_y1 = dv_y0;
+                        dv_y0 = dv_y;
+                        dv_pk = vmaxnmq_f64(dv_pk, vabsq_f64(dv_y));
+
+                        let xa = vmulq_f64(vvfs, vld1q_f64([*p0.add(i) as f64, *p1.add(i) as f64].as_ptr()));
+                        let xb = vmulq_f64(vvfs, vld1q_f64([*p2.add(i) as f64, *p3.add(i) as f64].as_ptr()));
+                        let ya = vsubq_f64(
+                            vsubq_f64(
+                                vaddq_f64(
+                                    vaddq_f64(vmulq_f64(vb_b0, xa), vmulq_f64(vb_b1, va_x0)),
+                                    vmulq_f64(vb_b2, va_x1),
+                                ),
+                                vmulq_f64(vb_a0, va_y0),
+                            ),
+                            vmulq_f64(vb_a1, va_y1),
+                        );
+                        let yb = vsubq_f64(
+                            vsubq_f64(
+                                vaddq_f64(
+                                    vaddq_f64(vmulq_f64(vb_b0, xb), vmulq_f64(vb_b1, vb_x0)),
+                                    vmulq_f64(vb_b2, vb_x1),
+                                ),
+                                vmulq_f64(vb_a0, vb_y0),
+                            ),
+                            vmulq_f64(vb_a1, vb_y1),
+                        );
+                        va_x1 = va_x0;
+                        va_x0 = xa;
+                        va_y1 = va_y0;
+                        va_y0 = ya;
+                        vb_x1 = vb_x0;
+                        vb_x0 = xb;
+                        vb_y1 = vb_y0;
+                        vb_y0 = yb;
+                        va_pk = vmaxnmq_f64(va_pk, vabsq_f64(ya));
+                        vb_pk = vmaxnmq_f64(vb_pk, vabsq_f64(yb));
+
+                        // Exact left-to-right subtraction: v - vk0 - vk1 - vk2 - vk3.
+                        let vrest = vgetq_lane_f64::<1>(dv_y)
+                            - vgetq_lane_f64::<0>(ya)
+                            - vgetq_lane_f64::<1>(ya)
+                            - vgetq_lane_f64::<0>(yb)
+                            - vgetq_lane_f64::<1>(yb);
+                        pv4 = pv4.max(libm::fabs(vrest));
+                        px = px.max(xc.abs());
+                        let xi = *pxin.add(i);
+                        if has_masker {
+                            *c.vwin.get_unchecked_mut(mw - ctl + i) = c.mvel.step(vfs * xi as f64) as f32;
+                        }
+                        *c.power_work.get_unchecked_mut(j) = c.vfs * xi;
+                    }
+                    c.tin_cur.power_products_in_place(&mut c.power_work);
+                    let p = (vdsp_sve_slice(&c.power_work) / sub as f32).max(0.0);
+                    c.tp_vc = c.br_vc.step(c.tp_vc, p);
+                    c.tp_mg = c.br_mg.step(c.tp_mg, p);
+                    c.tring[c.tn % TRING] = c.ambient as f32 + (c.tp_vc + c.tp_mg);
+                    c.tn += 1;
+                    c.pk_x[slot] = px;
+                    vst1q_f64(tmp.as_mut_ptr(), dv_pk);
+                    c.pk_d[slot] = tmp[0] as f32;
+                    c.pk_v[slot] = tmp[1] as f32;
+                    vst1q_f64(tmp.as_mut_ptr(), va_pk);
+                    c.pk_vb[0][slot] = tmp[0] as f32;
+                    c.pk_vb[1][slot] = tmp[1] as f32;
+                    vst1q_f64(tmp.as_mut_ptr(), vb_pk);
+                    c.pk_vb[2][slot] = tmp[0] as f32;
+                    c.pk_vb[3][slot] = tmp[1] as f32;
+                    c.pk_vb[BANDS - 1][slot] = pv4 as f32;
+                    slot += 1;
+                    if slot == ring_len {
+                        slot = 0;
+                    }
+                }
+                vst1q_f64(tmp.as_mut_ptr(), dv_x0);
+                c.disp.x[0] = tmp[0];
+                c.vel.x[0] = tmp[1];
+                vst1q_f64(tmp.as_mut_ptr(), dv_x1);
+                c.disp.x[1] = tmp[0];
+                c.vel.x[1] = tmp[1];
+                vst1q_f64(tmp.as_mut_ptr(), dv_y0);
+                c.disp.y[0] = tmp[0];
+                c.vel.y[0] = tmp[1];
+                vst1q_f64(tmp.as_mut_ptr(), dv_y1);
+                c.disp.y[1] = tmp[0];
+                c.vel.y[1] = tmp[1];
+
+                vst1q_f64(tmp.as_mut_ptr(), va_x0);
+                c.vel_band[0].x[0] = tmp[0];
+                c.vel_band[1].x[0] = tmp[1];
+                vst1q_f64(tmp.as_mut_ptr(), va_x1);
+                c.vel_band[0].x[1] = tmp[0];
+                c.vel_band[1].x[1] = tmp[1];
+                vst1q_f64(tmp.as_mut_ptr(), va_y0);
+                c.vel_band[0].y[0] = tmp[0];
+                c.vel_band[1].y[0] = tmp[1];
+                vst1q_f64(tmp.as_mut_ptr(), va_y1);
+                c.vel_band[0].y[1] = tmp[0];
+                c.vel_band[1].y[1] = tmp[1];
+
+                vst1q_f64(tmp.as_mut_ptr(), vb_x0);
+                c.vel_band[2].x[0] = tmp[0];
+                c.vel_band[3].x[0] = tmp[1];
+                vst1q_f64(tmp.as_mut_ptr(), vb_x1);
+                c.vel_band[2].x[1] = tmp[0];
+                c.vel_band[3].x[1] = tmp[1];
+                vst1q_f64(tmp.as_mut_ptr(), vb_y0);
+                c.vel_band[2].y[0] = tmp[0];
+                c.vel_band[3].y[0] = tmp[1];
+                vst1q_f64(tmp.as_mut_ptr(), vb_y1);
+                c.vel_band[2].y[1] = tmp[0];
+                c.vel_band[3].y[1] = tmp[1];
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        for s in 0..SUBSTEPS {
+            let base = s * sub;
+            let (mut px, mut pd, mut pv) = (0.0f32, 0.0f32, 0.0f32);
+            let mut pvb = [0.0f32; BANDS];
+            for j in 0..sub {
+                let i = base + j;
+                let xc = c.xc[od + i];
+                let u = vfs * xc as f64;
+                let d = c.disp.step(u);
+                let v = c.vel.step(u);
+                let mut vrest = v;
+                for k in 0..BANDS - 1 {
+                    let vk = c.vel_band[k].step(vfs * c.ab[k][od + i] as f64);
+                    vrest -= vk;
+                    pvb[k] = pvb[k].max(libm::fabs(vk) as f32);
+                }
+                pvb[BANDS - 1] = pvb[BANDS - 1].max(libm::fabs(vrest) as f32);
+                px = px.max(xc.abs());
+                pd = pd.max(libm::fabs(d) as f32);
+                pv = pv.max(libm::fabs(v) as f32);
+                if has_masker {
+                    c.vwin[mw - ctl + i] = c.mvel.step(vfs * xin[i] as f64) as f32;
+                }
+                c.power_work[j] = c.vfs * xin[i];
+            }
+            c.tin_cur.power_products_in_place(&mut c.power_work);
+            let p = (vdsp_sve_slice(&c.power_work) / sub as f32).max(0.0);
+            c.tp_vc = c.br_vc.step(c.tp_vc, p);
+            c.tp_mg = c.br_mg.step(c.tp_mg, p);
+            c.tring[c.tn % TRING] = c.ambient as f32 + (c.tp_vc + c.tp_mg);
+            c.tn += 1;
+            c.pk_x[slot] = px;
+            c.pk_d[slot] = pd;
+            c.pk_v[slot] = pv;
+            for k in 0..BANDS {
+                c.pk_vb[k][slot] = pvb[k];
+            }
+            slot += 1;
+            if slot == ring_len {
+                slot = 0;
             }
         }
         for k in 0..BANDS {
@@ -3686,8 +4147,42 @@ impl Run {
             self.fault = true;
             return;
         }
+        #[cfg(target_arch = "aarch64")]
+        let mut fft_done = [false; 16];
+        #[cfg(not(target_arch = "aarch64"))]
+        let fft_done = [false; 16];
+        #[cfg(target_arch = "aarch64")]
+        {
+            let hist = 2 * self.fb - 1;
+            let ctl = self.ctl;
+            let mut ci = 0;
+            while ci + 1 < self.n && ci + 1 < fft_done.len() {
+                let (left, right) = self.ch.split_at_mut(ci + 1);
+                let c0 = &mut left[ci];
+                let c1 = &mut right[0];
+                if let (Some(r0), Some(r1)) = (c0.bank_fft.as_ref(), c1.bank_fft.as_ref()) {
+                    if r0.len() == r1.len() {
+                        c0.xb[hist..hist + ctl].copy_from_slice(&self.xin[ci][..ctl]);
+                        c1.xb[hist..hist + ctl].copy_from_slice(&self.xin[ci + 1][..ctl]);
+                        r0.forward_real_2ch(
+                            &c0.xb[..hist + ctl - 1],
+                            &c1.xb[..hist + ctl - 1],
+                            &mut c0.fft2_in_re,
+                            &mut c0.fft2_in_im,
+                            &mut c0.fft2_out_re,
+                            &mut c0.fft2_out_im,
+                            &mut c0.fft_xspec,
+                            &mut c1.fft_xspec,
+                        );
+                        fft_done[ci] = true;
+                        fft_done[ci + 1] = true;
+                    }
+                }
+                ci += 2;
+            }
+        }
         for ci in 0..self.n {
-            self.analyse(ci);
+            self.analyse(ci, ci < fft_done.len() && fft_done[ci]);
         }
         self.ring = (self.ring + SUBSTEPS) % self.ring_len;
         let (ctl, sub, od) = (self.ctl, self.sub, self.od);
@@ -3704,6 +4199,32 @@ impl Run {
         // mask level (residuals 3): each channel's detector, the largest
         // level for every channel's velocity curve
         let mut level = f32::NEG_INFINITY;
+        #[cfg(target_arch = "aarch64")]
+        {
+            let mut ci = 0;
+            while ci < self.n {
+                if ci + 1 < self.n && self.ch[ci].masker.is_some() && self.ch[ci + 1].masker.is_some() {
+                    let (left, right) = self.ch.split_at_mut(ci + 1);
+                    let c0 = &mut left[ci];
+                    let c1 = &mut right[0];
+                    let (l0, l1) = Masker::update_pair(
+                        c0.masker.as_mut().unwrap(),
+                        &c0.vwin,
+                        c1.masker.as_mut().unwrap(),
+                        &c1.vwin,
+                    );
+                    level = level.max(l0).max(l1);
+                    ci += 2;
+                } else {
+                    let c = &mut self.ch[ci];
+                    if let Some(m) = c.masker.as_mut() {
+                        level = level.max(m.update(&c.vwin));
+                    }
+                    ci += 1;
+                }
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
         for c in self.ch.iter_mut() {
             if let Some(m) = c.masker.as_mut() {
                 level = level.max(m.update(&c.vwin));
@@ -3715,7 +4236,37 @@ impl Run {
             }
             let (mut energy, mut weighted_energy) = (0.0f64, 0.0f64);
             for k in 0..BANDS {
-                let band_energy = c.ab[k][od..od + ctl].iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>();
+                let slice = &c.ab[k][od..od + ctl];
+                #[cfg(target_arch = "aarch64")]
+                let band_energy = {
+                    use core::arch::aarch64::*;
+                    // SAFETY: NEON is mandatory on aarch64; `i + 4 <= slice.len()`.
+                    unsafe {
+                        let p = slice.as_ptr();
+                        let len = slice.len();
+                        let mut acc0 = vdupq_n_f64(0.0);
+                        let mut acc1 = vdupq_n_f64(0.0);
+                        let mut i = 0;
+                        while i + 4 <= len {
+                            let v = vld1q_f32(p.add(i));
+                            let lo = vcvt_f64_f32(vget_low_f32(v));
+                            let hi = vcvt_high_f64_f32(v);
+                            acc0 = vaddq_f64(acc0, vmulq_f64(lo, lo));
+                            acc1 = vaddq_f64(acc1, vmulq_f64(hi, hi));
+                            i += 4;
+                        }
+                        let sum = vaddq_f64(acc0, acc1);
+                        let mut s = vgetq_lane_f64::<0>(sum) + vgetq_lane_f64::<1>(sum);
+                        while i < len {
+                            let x = *p.add(i) as f64;
+                            s += x * x;
+                            i += 1;
+                        }
+                        s
+                    }
+                };
+                #[cfg(not(target_arch = "aarch64"))]
+                let band_energy = slice.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>();
                 energy += band_energy;
                 weighted_energy += (k + 1) as f64 * band_energy;
             }
@@ -3756,6 +4307,15 @@ impl Run {
             if vel_on {
                 // five fresh zero-state velocity models over the retained
                 // window on the unattenuated bank signals (t-4719)
+                #[cfg(target_arch = "aarch64")]
+                {
+                    Biquad32::run_zero_state_4bands(&c.vel_proto, c.vfs, &c.ab, &mut c.vb);
+                    let mut m = c.vel_proto;
+                    for i in 0..c.vb[4].len() {
+                        c.vb[4][i] = m.step(c.vfs * c.ab[4][i]);
+                    }
+                }
+                #[cfg(not(target_arch = "aarch64"))]
                 for k in 0..BANDS {
                     let mut m = c.vel_proto;
                     for i in 0..c.vb[k].len() {
@@ -3766,6 +4326,15 @@ impl Run {
             if disp_on {
                 // five fresh displacement models, and the fixed residual of
                 // the retained full-band trajectory
+                #[cfg(target_arch = "aarch64")]
+                {
+                    Biquad::run_zero_state_4bands(&c.disp_proto, vfs, &c.ab, &mut c.db);
+                    let mut m = c.disp_proto;
+                    for i in 0..c.db[4].len() {
+                        c.db[4][i] = m.step(vfs * c.ab[4][i] as f64) as f32;
+                    }
+                }
+                #[cfg(not(target_arch = "aarch64"))]
                 for k in 0..BANDS {
                     let mut m = c.disp_proto;
                     for i in 0..c.db[k].len() {
@@ -4012,45 +4581,192 @@ impl Run {
             c.cand[0] = g_peak;
             c.cand[1] = g_disp;
             c.cand[2] = g_vel;
-            for i in 0..ctl {
-                for k in 0..BANDS {
-                    let a = if k == 0 { a_low } else { a_fast };
-                    c.eg[k][i] = c.band[k].sample(a);
-                }
+            for k in 0..BANDS {
+                let a = if k == 0 { a_low } else { a_fast };
+                c.band[k].fill(&mut c.eg[k][..ctl], a);
             }
         }
         // ---- power path on the fast-gained bank stage, from the committed
         // state at the start of the output region through the look-ahead
         let mut phat = [[0.0f64; 4]; MAX_CHANNELS];
-        for (ci, c) in self.ch.iter_mut().enumerate() {
+        let idle = self.idle;
+        let ratio = self.ratio;
+        let p_pole = self.p_pole;
+        let run_power_scalar = |c: &mut Chan, phat_row: &mut [f64; 4]| {
             let mut cur = c.cur_in;
             let mut pb = c.pbar_in;
             let mut acc = 0.0f64;
             let vfs = c.vfs;
-            for idx in 0..ctl + od {
-                // input-referred (rig law 4): the power and temperature
-                // candidates see the bank stage before any gain
-                let u = vfs * c.xc[idx];
-                let i = cur.step(u);
-                acc += u as f64 * i as f64;
-                if (idx + 1) % sub == 0 {
-                    let p = acc / sub as f64;
-                    acc = 0.0;
-                    let s = idx / sub;
-                    if s < SUBSTEPS {
-                        c.p_sub[s] = p;
+            let xc_slice = &c.xc[..ctl + od];
+            if cur.s2.is_none() {
+                let b0 = cur.s1.b[0] as f64;
+                let b1 = cur.s1.b[1] as f64;
+                let b2 = cur.s1.b[2] as f64;
+                let a0 = cur.s1.a[0] as f64;
+                let a1 = cur.s1.a[1] as f64;
+                let (mut u0, mut u1) = (cur.s1.u[0] as f64, cur.s1.u[1] as f64);
+                let (mut i0, mut i1) = (cur.s1.i[0] as f64, cur.s1.i[1] as f64);
+                for (idx, &xc) in xc_slice.iter().enumerate() {
+                    // input-referred (rig law 4): the power and temperature
+                    // candidates see the bank stage before any gain
+                    let u = vfs * xc;
+                    let u_f64 = u as f64;
+                    let iv = (b0 * u_f64 + b1 * u0 + b2 * u1 - a0 * i0 - a1 * i1) as f32;
+                    u1 = u0;
+                    u0 = u_f64;
+                    i1 = i0;
+                    i0 = iv as f64;
+                    acc += u_f64 * (iv as f64);
+                    if (idx + 1) % sub == 0 {
+                        let p = acc / sub as f64;
+                        acc = 0.0;
+                        let s = idx / sub;
+                        if s < SUBSTEPS {
+                            c.p_sub[s] = p;
+                        }
+                        let pamp = idle + ratio * (p * c.load_scale).max(0.0);
+                        for j in 0..4 {
+                            pb[j] = p_pole[j] * pb[j] + (1.0 - p_pole[j]) * pamp;
+                            phat_row[j] = if idx + 1 == sub { pb[j] } else { phat_row[j].max(pb[j]) };
+                        }
+                        if idx + 1 == ctl {
+                            cur.s1.u = [u0 as f32, u1 as f32];
+                            cur.s1.i = [i0 as f32, i1 as f32];
+                            c.cur_in = cur;
+                            c.pbar_in = pb;
+                        }
                     }
-                    let pamp = self.idle + self.ratio * (p * c.load_scale).max(0.0);
-                    for j in 0..4 {
-                        pb[j] = self.p_pole[j] * pb[j] + (1.0 - self.p_pole[j]) * pamp;
-                        phat[ci][j] = if idx + 1 == sub { pb[j] } else { phat[ci][j].max(pb[j]) };
-                    }
-                    if idx + 1 == ctl {
-                        c.cur_in = cur;
-                        c.pbar_in = pb;
+                }
+            } else {
+                for (idx, &xc) in xc_slice.iter().enumerate() {
+                    let u = vfs * xc;
+                    let iv = cur.step(u);
+                    acc += (u as f64) * (iv as f64);
+                    if (idx + 1) % sub == 0 {
+                        let p = acc / sub as f64;
+                        acc = 0.0;
+                        let s = idx / sub;
+                        if s < SUBSTEPS {
+                            c.p_sub[s] = p;
+                        }
+                        let pamp = idle + ratio * (p * c.load_scale).max(0.0);
+                        for j in 0..4 {
+                            pb[j] = p_pole[j] * pb[j] + (1.0 - p_pole[j]) * pamp;
+                            phat_row[j] = if idx + 1 == sub { pb[j] } else { phat_row[j].max(pb[j]) };
+                        }
+                        if idx + 1 == ctl {
+                            c.cur_in = cur;
+                            c.pbar_in = pb;
+                        }
                     }
                 }
             }
+        };
+        #[cfg(target_arch = "aarch64")]
+        {
+            use core::arch::aarch64::*;
+            let mut ci = 0;
+            while ci + 1 < self.n {
+                let (left, right) = self.ch.split_at_mut(ci + 1);
+                let c0 = &mut left[ci];
+                let c1 = &mut right[0];
+                if c0.cur_in.s2.is_some() || c1.cur_in.s2.is_some() {
+                    run_power_scalar(c0, &mut phat[ci]);
+                    run_power_scalar(c1, &mut phat[ci + 1]);
+                    ci += 2;
+                    continue;
+                }
+                let mut cur0 = c0.cur_in;
+                let mut cur1 = c1.cur_in;
+                let mut pb0 = c0.pbar_in;
+                let mut pb1 = c1.pbar_in;
+                // SAFETY: NEON is mandatory on aarch64; `xc` has length `ctl + od`.
+                unsafe {
+                    let b0 = vld1q_f64([cur0.s1.b[0] as f64, cur1.s1.b[0] as f64].as_ptr());
+                    let b1 = vld1q_f64([cur0.s1.b[1] as f64, cur1.s1.b[1] as f64].as_ptr());
+                    let b2 = vld1q_f64([cur0.s1.b[2] as f64, cur1.s1.b[2] as f64].as_ptr());
+                    let a0 = vld1q_f64([cur0.s1.a[0] as f64, cur1.s1.a[0] as f64].as_ptr());
+                    let a1 = vld1q_f64([cur0.s1.a[1] as f64, cur1.s1.a[1] as f64].as_ptr());
+                    let mut u0 = vld1q_f64([cur0.s1.u[0] as f64, cur1.s1.u[0] as f64].as_ptr());
+                    let mut u1 = vld1q_f64([cur0.s1.u[1] as f64, cur1.s1.u[1] as f64].as_ptr());
+                    let mut i0 = vld1q_f64([cur0.s1.i[0] as f64, cur1.s1.i[0] as f64].as_ptr());
+                    let mut i1 = vld1q_f64([cur0.s1.i[1] as f64, cur1.s1.i[1] as f64].as_ptr());
+                    let mut acc = vdupq_n_f64(0.0);
+                    let vfs0 = c0.vfs;
+                    let vfs1 = c1.vfs;
+                    let p_xc0 = c0.xc.as_ptr();
+                    let p_xc1 = c1.xc.as_ptr();
+                    let mut sub_rem = sub;
+                    let mut s_idx = 0usize;
+                    let inv_sub = 1.0 / sub as f64;
+                    let mut tmp = [0.0f64; 2];
+                    for idx in 0..ctl + od {
+                        let uf0 = (vfs0 * *p_xc0.add(idx)) as f64;
+                        let uf1 = (vfs1 * *p_xc1.add(idx)) as f64;
+                        let u = vld1q_f64([uf0, uf1].as_ptr());
+                        let iv_raw = vsubq_f64(
+                            vsubq_f64(
+                                vaddq_f64(vaddq_f64(vmulq_f64(b0, u), vmulq_f64(b1, u0)), vmulq_f64(b2, u1)),
+                                vmulq_f64(a0, i0),
+                            ),
+                            vmulq_f64(a1, i1),
+                        );
+                        let iv = vcvt_f64_f32(vcvt_f32_f64(iv_raw));
+                        u1 = u0;
+                        u0 = u;
+                        i1 = i0;
+                        i0 = iv;
+                        acc = vaddq_f64(acc, vmulq_f64(u, iv));
+                        sub_rem -= 1;
+                        if sub_rem == 0 {
+                            sub_rem = sub;
+                            vst1q_f64(tmp.as_mut_ptr(), acc);
+                            acc = vdupq_n_f64(0.0);
+                            let p0 = tmp[0] * inv_sub;
+                            let p1 = tmp[1] * inv_sub;
+                            if s_idx < SUBSTEPS {
+                                c0.p_sub[s_idx] = p0;
+                                c1.p_sub[s_idx] = p1;
+                            }
+                            let pamp0 = idle + ratio * (p0 * c0.load_scale).max(0.0);
+                            let pamp1 = idle + ratio * (p1 * c1.load_scale).max(0.0);
+                            for j in 0..4 {
+                                pb0[j] = p_pole[j] * pb0[j] + (1.0 - p_pole[j]) * pamp0;
+                                pb1[j] = p_pole[j] * pb1[j] + (1.0 - p_pole[j]) * pamp1;
+                                phat[ci][j] = if s_idx == 0 { pb0[j] } else { phat[ci][j].max(pb0[j]) };
+                                phat[ci + 1][j] = if s_idx == 0 { pb1[j] } else { phat[ci + 1][j].max(pb1[j]) };
+                            }
+                            s_idx += 1;
+                            if idx + 1 == ctl {
+                                let mut t_u0 = [0.0f32; 2];
+                                let mut t_u1 = [0.0f32; 2];
+                                let mut t_i0 = [0.0f32; 2];
+                                let mut t_i1 = [0.0f32; 2];
+                                vst1_f32(t_u0.as_mut_ptr(), vcvt_f32_f64(u0));
+                                vst1_f32(t_u1.as_mut_ptr(), vcvt_f32_f64(u1));
+                                vst1_f32(t_i0.as_mut_ptr(), vcvt_f32_f64(i0));
+                                vst1_f32(t_i1.as_mut_ptr(), vcvt_f32_f64(i1));
+                                cur0.s1.u = [t_u0[0], t_u1[0]];
+                                cur0.s1.i = [t_i0[0], t_i1[0]];
+                                cur1.s1.u = [t_u0[1], t_u1[1]];
+                                cur1.s1.i = [t_i0[1], t_i1[1]];
+                                c0.cur_in = cur0;
+                                c1.cur_in = cur1;
+                                c0.pbar_in = pb0;
+                                c1.pbar_in = pb1;
+                            }
+                        }
+                    }
+                }
+                ci += 2;
+            }
+            if ci < self.n {
+                run_power_scalar(&mut self.ch[ci], &mut phat[ci]);
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        for (ci, c) in self.ch.iter_mut().enumerate() {
+            run_power_scalar(c, &mut phat[ci]);
         }
         // power (rig law 7): one gain for all systems
         let g_pow = if self.axis[3] {
@@ -4174,45 +4890,89 @@ impl Run {
         let (idle, ratio_p) = (self.idle, self.ratio);
         for (ci, c) in self.ch.iter_mut().enumerate() {
             let y = &mut self.yout[ci];
-            let mut s = 0;
             let mut protected_model_peak = 0.0f32;
             let (mut p1, mut p1s) = (0.0f64, 0.0f64);
-            for (i, yo) in y.iter_mut().enumerate().take(ctl) {
-                if i % sub == 0 {
-                    let k = i / sub;
-                    c.ceil_cur_prev[k] = c.cur_out;
-                    c.ceil_vc_prev[k] = c.th_vc;
-                    c.ceil_mg_prev[k] = c.th_mg;
-                }
-                let fast = c.out_sample(i, 1.0);
-                c.ceil_fast_prev[i] = fast;
-                let sg = c.slow.sample(slow_lambda);
-                let g0 = c.eg[0][i] * sg;
-                let mut same = true;
-                let mut g = [0.0f32; BANDS];
-                for k in 0..BANDS {
-                    g[k] = c.eg[k][i] * sg;
-                    same &= g[k] == g0;
-                }
-                let v = if same {
-                    g0 * c.xc[i]
-                } else {
-                    let mut v = 0.0f32;
-                    for k in 0..BANDS {
-                        v += g[k] * c.ab[k][i];
+            #[cfg(target_arch = "aarch64")]
+            // SAFETY: NEON is mandatory on aarch64; slices have length >= ctl / sub.
+            unsafe {
+                use core::arch::aarch64::*;
+                let dv_b0 = vld1_f32([c.dcar_m.b[0], c.vcar_m.b[0]].as_ptr());
+                let dv_b1 = vld1_f32([c.dcar_m.b[1], c.vcar_m.b[1]].as_ptr());
+                let dv_b2 = vld1_f32([c.dcar_m.b[2], c.vcar_m.b[2]].as_ptr());
+                let dv_ma0 = vld1_f32([-c.dcar_m.a[0], -c.vcar_m.a[0]].as_ptr());
+                let dv_ma1 = vld1_f32([-c.dcar_m.a[1], -c.vcar_m.a[1]].as_ptr());
+                let mut dv_x0 = vld1_f32([c.dcar_m.x[0], c.vcar_m.x[0]].as_ptr());
+                let mut dv_x1 = vld1_f32([c.dcar_m.x[1], c.vcar_m.x[1]].as_ptr());
+                let mut dv_y0 = vld1_f32([c.dcar_m.y[0], c.vcar_m.y[0]].as_ptr());
+                let mut dv_y1 = vld1_f32([c.dcar_m.y[1], c.vcar_m.y[1]].as_ptr());
+                let (pe0, pe1, pe2, pe3, pe4) =
+                    (c.eg[0].as_ptr(), c.eg[1].as_ptr(), c.eg[2].as_ptr(), c.eg[3].as_ptr(), c.eg[4].as_ptr());
+                let (pa0, pa1, pa2, pa3, pa4) =
+                    (c.ab[0].as_ptr(), c.ab[1].as_ptr(), c.ab[2].as_ptr(), c.ab[3].as_ptr(), c.ab[4].as_ptr());
+                let pxc = c.xc.as_ptr();
+                let py = y.as_mut_ptr();
+                let pcf = c.ceil_fast_prev.as_mut_ptr();
+                let ppw = c.power_work.as_mut_ptr();
+                let vfs = c.vfs;
+                for s in 0..SUBSTEPS {
+                    c.ceil_cur_prev[s] = c.cur_out;
+                    c.ceil_vc_prev[s] = c.th_vc;
+                    c.ceil_mg_prev[s] = c.th_mg;
+                    let base = s * sub;
+                    for j in 0..sub {
+                        let i = base + j;
+                        let e0 = *pe0.add(i);
+                        let e1 = *pe1.add(i);
+                        let e2 = *pe2.add(i);
+                        let e3 = *pe3.add(i);
+                        let e4 = *pe4.add(i);
+                        let same_e = (e1 == e0) & (e2 == e0) & (e3 == e0) & (e4 == e0);
+                        let sg = c.slow.sample(slow_lambda);
+                        let (fast, v) = if same_e {
+                            let xc = *pxc.add(i);
+                            (e0 * xc, (e0 * sg) * xc)
+                        } else {
+                            let a0 = *pa0.add(i);
+                            let a1 = *pa1.add(i);
+                            let a2 = *pa2.add(i);
+                            let a3 = *pa3.add(i);
+                            let a4 = *pa4.add(i);
+                            let fast = e0 * a0 + e1 * a1 + e2 * a2 + e3 * a3 + e4 * a4;
+                            let v = if sg == 1.0 {
+                                fast
+                            } else {
+                                let g0 = e0 * sg;
+                                let g1 = e1 * sg;
+                                let g2 = e2 * sg;
+                                let g3 = e3 * sg;
+                                let g4 = e4 * sg;
+                                if (g1 == g0) & (g2 == g0) & (g3 == g0) & (g4 == g0) {
+                                    g0 * *pxc.add(i)
+                                } else {
+                                    g0 * a0 + g1 * a1 + g2 * a2 + g3 * a3 + g4 * a4
+                                }
+                            };
+                            (fast, v)
+                        };
+                        *pcf.add(i) = fast;
+                        *ppw.add(j) = vfs * v;
+                        let yo = v.clamp(-1.0, 1.0);
+                        *py.add(i) = yo;
+                        // Persistent motion models (dcar_m, vcar_m) in float32x2_t (0 ULP exact).
+                        let x_in = vdup_n_f32(vfs * yo);
+                        let mut acc = vmul_f32(dv_b2, dv_x1);
+                        acc = vfma_f32(acc, dv_ma1, dv_y1);
+                        acc = vfma_f32(acc, dv_b1, dv_x0);
+                        acc = vfma_f32(acc, dv_ma0, dv_y0);
+                        let y_out = vfma_f32(acc, dv_b0, x_in);
+                        dv_x1 = dv_x0;
+                        dv_x0 = x_in;
+                        dv_y1 = dv_y0;
+                        dv_y0 = y_out;
+                        let modeled_velocity = vget_lane_f32::<1>(y_out);
+                        protected_model_peak = protected_model_peak.max(modeled_velocity.abs());
                     }
-                    v
-                };
-                let u = c.vfs * v;
-                c.power_work[i % sub] = u;
-                *yo = v.clamp(-1.0, 1.0);
-                // The persistent motion models follow the protected output.
-                c.dcar_m.step(c.vfs * *yo);
-                let modeled_velocity = c.vcar_m.step(c.vfs * *yo);
-                protected_model_peak = protected_model_peak.max(modeled_velocity.abs());
-                if (i + 1) % sub == 0 {
                     let p = c.cur_out.power_products_in_place(&mut c.power_work) / sub as f64;
-                    // the output thermal model (residuals 2.1)
                     let pp = (vdsp_sve_slice(&c.power_work) / sub as f32).max(0.0);
                     c.th_vc = c.br_vc.step(c.th_vc, pp);
                     c.th_mg = c.br_mg.step(c.th_mg, pp);
@@ -4222,8 +4982,50 @@ impl Run {
                     }
                     p1 = if s == 0 { c.pbar[0] } else { p1.max(c.pbar[0]) };
                     p1s = if s == 0 { c.pbar[2] } else { p1s.max(c.pbar[2]) };
-                    s += 1;
                 }
+                let mut tmp = [0.0f32; 2];
+                vst1_f32(tmp.as_mut_ptr(), dv_x0);
+                c.dcar_m.x[0] = tmp[0];
+                c.vcar_m.x[0] = tmp[1];
+                vst1_f32(tmp.as_mut_ptr(), dv_x1);
+                c.dcar_m.x[1] = tmp[0];
+                c.vcar_m.x[1] = tmp[1];
+                vst1_f32(tmp.as_mut_ptr(), dv_y0);
+                c.dcar_m.y[0] = tmp[0];
+                c.vcar_m.y[0] = tmp[1];
+                vst1_f32(tmp.as_mut_ptr(), dv_y1);
+                c.dcar_m.y[1] = tmp[0];
+                c.vcar_m.y[1] = tmp[1];
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            for s in 0..SUBSTEPS {
+                c.ceil_cur_prev[s] = c.cur_out;
+                c.ceil_vc_prev[s] = c.th_vc;
+                c.ceil_mg_prev[s] = c.th_mg;
+                let base = s * sub;
+                for j in 0..sub {
+                    let i = base + j;
+                    let fast = c.out_sample(i, 1.0);
+                    c.ceil_fast_prev[i] = fast;
+                    let sg = c.slow.sample(slow_lambda);
+                    let v = c.out_sample(i, sg);
+                    c.power_work[j] = c.vfs * v;
+                    let yo = v.clamp(-1.0, 1.0);
+                    y[i] = yo;
+                    c.dcar_m.step(c.vfs * yo);
+                    let modeled_velocity = c.vcar_m.step(c.vfs * yo);
+                    protected_model_peak = protected_model_peak.max(modeled_velocity.abs());
+                }
+                let p = c.cur_out.power_products_in_place(&mut c.power_work) / sub as f64;
+                let pp = (vdsp_sve_slice(&c.power_work) / sub as f32).max(0.0);
+                c.th_vc = c.br_vc.step(c.th_vc, pp);
+                c.th_mg = c.br_mg.step(c.th_mg, pp);
+                let pamp = idle + ratio_p * (p * c.load_scale).max(0.0);
+                for j in 0..4 {
+                    c.pbar[j] = self.p_pole[j] * c.pbar[j] + (1.0 - self.p_pole[j]) * pamp;
+                }
+                p1 = if s == 0 { c.pbar[0] } else { p1.max(c.pbar[0]) };
+                p1s = if s == 0 { c.pbar[2] } else { p1s.max(c.pbar[2]) };
             }
             if !c.protected_peak_advanced {
                 let stream_source = protected_model_peak.max(0.25 * c.vel_limit_now as f32);

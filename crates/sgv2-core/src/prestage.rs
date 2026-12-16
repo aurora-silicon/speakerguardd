@@ -1053,6 +1053,36 @@ impl DynamicRun {
         libm::fmaf(t, libm::fmaf(t, libm::fmaf(t, a, b), c), d)
     }
 
+    /// Fills `out[..len]` with sidechain samples for `from..from + len`,
+    /// specializing single-channel and stereo-sum masks (0 ULP exact vs `sidechain`).
+    #[inline]
+    fn fill_sidechain(at: &DynamicAt, bufs: &[&mut [f32]], n: usize, sidechains: usize, from: usize, out: &mut [f32]) {
+        let len = out.len();
+        let mask = at.sidechain_mask & ((1u32 << n) - 1);
+        if sidechains == 2 && mask == 3 {
+            let b0 = &bufs[0][from..from + len];
+            let b1 = &bufs[1][from..from + len];
+            for k in 0..len {
+                let v0 = b0[k];
+                let v1 = b1[k];
+                let s0 = if v0.is_finite() { f64::from(v0.clamp(-INPUT_BOUND, INPUT_BOUND)) } else { 0.0 };
+                let s1 = if v1.is_finite() { f64::from(v1.clamp(-INPUT_BOUND, INPUT_BOUND)) } else { 0.0 };
+                out[k] = ((s0 + s1) * 0.5) as f32;
+            }
+        } else if sidechains == 1 {
+            let c = mask.trailing_zeros() as usize;
+            let bc = &bufs[c][from..from + len];
+            for k in 0..len {
+                let v = bc[k];
+                out[k] = if v.is_finite() { v.clamp(-INPUT_BOUND, INPUT_BOUND) } else { 0.0 };
+            }
+        } else {
+            for (k, sample) in out.iter_mut().enumerate() {
+                *sample = Self::sidechain(at, bufs, n, sidechains, from + k) as f32;
+            }
+        }
+    }
+
     /// The side-chain sample: the mean of the selected channels.
     #[inline]
     fn sidechain(at: &DynamicAt, bufs: &[&mut [f32]], n: usize, sidechains: usize, i: usize) -> f64 {
@@ -1083,9 +1113,7 @@ impl DynamicRun {
             while from < frames {
                 let len = (frames - from).min(CONTROL_CHUNK);
                 let mut detected = [0.0f32; CONTROL_CHUNK];
-                for (k, sample) in detected.iter_mut().enumerate().take(len) {
-                    *sample = Self::sidechain(at, bufs, n, sidechains, from + k) as f32;
-                }
+                Self::fill_sidechain(at, bufs, n, sidechains, from, &mut detected[..len]);
                 self.detector_filter.run(&mut detected[..len]);
                 for &sample in &detected[..len] {
                     sum_sq += f64::from(sample) * f64::from(sample);
@@ -1104,9 +1132,7 @@ impl DynamicRun {
         while from < frames {
             let len = (frames - from).min(CONTROL_CHUNK);
             if !at.params.smooth {
-                for (k, sample) in gain.iter_mut().enumerate().take(len) {
-                    *sample = Self::sidechain(at, bufs, n, sidechains, from + k) as f32;
-                }
+                Self::fill_sidechain(at, bufs, n, sidechains, from, &mut gain[..len]);
                 self.detector_filter.run(&mut gain[..len]);
                 let mut a = gain;
                 let mut b = gain;
@@ -1124,21 +1150,163 @@ impl DynamicRun {
                 gain[..len].fill(self.held);
             }
             self.control.run(&mut gain[..len]);
-            let mut carriers = [self.component; CONTROL_CHUNK];
             if let Some(zero_hz) = self.shelf_zero_hz {
-                for (carrier, g) in carriers.iter_mut().zip(gain.iter()).take(len) {
-                    *carrier = Self::moving_shelf_carrier(zero_hz, f64::from(*g), self.fs).unwrap_or(self.component);
+                let mut carriers = [self.component; CONTROL_CHUNK];
+                let mut prev_g_bits = u32::MAX;
+                let mut prev_carrier = self.component;
+                for (carrier, &g) in carriers.iter_mut().zip(gain.iter()).take(len) {
+                    let bits = g.to_bits();
+                    if bits != prev_g_bits {
+                        prev_carrier =
+                            Self::moving_shelf_carrier(zero_hz, f64::from(g), self.fs).unwrap_or(self.component);
+                        prev_g_bits = bits;
+                    }
+                    *carrier = prev_carrier;
                 }
-            }
-            for (c, buf) in bufs.iter_mut().enumerate().take(n) {
-                if at.active_mask >> c & 1 == 0 {
-                    continue;
+                #[cfg(target_arch = "aarch64")]
+                if n == 2 && at.active_mask == 3 {
+                    // SAFETY: NEON is mandatory on aarch64; `bufs.len() >= 2` and `from + len <= bufs[c].len()`.
+                    unsafe {
+                        use core::arch::aarch64::*;
+                        let mut vz0 = vld1_f32([self.component_state[0][0], self.component_state[1][0]].as_ptr());
+                        let mut vz1 = vld1_f32([self.component_state[0][1], self.component_state[1][1]].as_ptr());
+                        let (b_left, b_rest) = bufs.split_at_mut(1);
+                        let s0 = &mut b_left[0][from..from + len];
+                        let s1 = &mut b_rest[0][from..from + len];
+                        let mut out_pair = [0.0f32; 2];
+                        for k in 0..len {
+                            let c_sec = &carriers[k];
+                            let x0 = s0[k];
+                            let x1 = s1[k];
+                            let i0 = if x0.is_finite() { x0.clamp(-INPUT_BOUND, INPUT_BOUND) } else { 0.0 };
+                            let i1 = if x1.is_finite() { x1.clamp(-INPUT_BOUND, INPUT_BOUND) } else { 0.0 };
+                            let vin = vld1_f32([i0, i1].as_ptr());
+                            let comp = vadd_f32(vmul_f32(vdup_n_f32(c_sec.b0 as f32), vin), vz0);
+                            vz0 = vadd_f32(
+                                vsub_f32(
+                                    vmul_f32(vdup_n_f32(c_sec.b1 as f32), vin),
+                                    vmul_f32(vdup_n_f32(c_sec.a1 as f32), comp),
+                                ),
+                                vz1,
+                            );
+                            vz1 = vsub_f32(
+                                vmul_f32(vdup_n_f32(c_sec.b2 as f32), vin),
+                                vmul_f32(vdup_n_f32(c_sec.a2 as f32), comp),
+                            );
+                            let vg = vdup_n_f32(gain[k] - 1.0);
+                            let vout = vadd_f32(vin, vmul_f32(vg, comp));
+                            vst1_f32(out_pair.as_mut_ptr(), vout);
+                            s0[k] = if out_pair[0].is_finite() { out_pair[0] } else { 0.0 };
+                            s1[k] = if out_pair[1].is_finite() { out_pair[1] } else { 0.0 };
+                        }
+                        let mut z0_a = [0.0f32; 2];
+                        let mut z1_a = [0.0f32; 2];
+                        vst1_f32(z0_a.as_mut_ptr(), vz0);
+                        vst1_f32(z1_a.as_mut_ptr(), vz1);
+                        self.component_state[0] = [z0_a[0], z1_a[0]];
+                        self.component_state[1] = [z0_a[1], z1_a[1]];
+                    }
+                } else {
+                    for (c, buf) in bufs.iter_mut().enumerate().take(n) {
+                        if at.active_mask >> c & 1 == 0 {
+                            continue;
+                        }
+                        for ((sample, g), carrier) in
+                            buf[from..from + len].iter_mut().zip(gain.iter()).zip(carriers.iter())
+                        {
+                            let input = if sample.is_finite() { sample.clamp(-INPUT_BOUND, INPUT_BOUND) } else { 0.0 };
+                            let component = Self::step_f32(carrier, &mut self.component_state[c], input);
+                            let output = input + (g - 1.0) * component;
+                            *sample = if output.is_finite() { output } else { 0.0 };
+                        }
+                    }
                 }
-                for ((sample, g), carrier) in buf[from..from + len].iter_mut().zip(gain.iter()).zip(carriers.iter()) {
-                    let input = if sample.is_finite() { sample.clamp(-INPUT_BOUND, INPUT_BOUND) } else { 0.0 };
-                    let component = Self::step_f32(carrier, &mut self.component_state[c], input);
-                    let output = input + (g - 1.0) * component;
-                    *sample = if output.is_finite() { output } else { 0.0 };
+                #[cfg(not(target_arch = "aarch64"))]
+                for (c, buf) in bufs.iter_mut().enumerate().take(n) {
+                    if at.active_mask >> c & 1 == 0 {
+                        continue;
+                    }
+                    for ((sample, g), carrier) in buf[from..from + len].iter_mut().zip(gain.iter()).zip(carriers.iter())
+                    {
+                        let input = if sample.is_finite() { sample.clamp(-INPUT_BOUND, INPUT_BOUND) } else { 0.0 };
+                        let component = Self::step_f32(carrier, &mut self.component_state[c], input);
+                        let output = input + (g - 1.0) * component;
+                        *sample = if output.is_finite() { output } else { 0.0 };
+                    }
+                }
+            } else {
+                let (b0, b1, b2) = (self.component.b0 as f32, self.component.b1 as f32, self.component.b2 as f32);
+                let (a1, a2) = (self.component.a1 as f32, self.component.a2 as f32);
+                #[cfg(target_arch = "aarch64")]
+                if n == 2 && at.active_mask == 3 {
+                    // SAFETY: NEON is mandatory on aarch64; `bufs.len() >= 2` and `from + len <= bufs[c].len()`.
+                    unsafe {
+                        use core::arch::aarch64::*;
+                        let vb0 = vdup_n_f32(b0);
+                        let vb1 = vdup_n_f32(b1);
+                        let vb2 = vdup_n_f32(b2);
+                        let va1 = vdup_n_f32(a1);
+                        let va2 = vdup_n_f32(a2);
+                        let mut vz0 = vld1_f32([self.component_state[0][0], self.component_state[1][0]].as_ptr());
+                        let mut vz1 = vld1_f32([self.component_state[0][1], self.component_state[1][1]].as_ptr());
+                        let (b_left, b_rest) = bufs.split_at_mut(1);
+                        let s0 = &mut b_left[0][from..from + len];
+                        let s1 = &mut b_rest[0][from..from + len];
+                        let mut out_pair = [0.0f32; 2];
+                        for k in 0..len {
+                            let x0 = s0[k];
+                            let x1 = s1[k];
+                            let i0 = if x0.is_finite() { x0.clamp(-INPUT_BOUND, INPUT_BOUND) } else { 0.0 };
+                            let i1 = if x1.is_finite() { x1.clamp(-INPUT_BOUND, INPUT_BOUND) } else { 0.0 };
+                            let vin = vld1_f32([i0, i1].as_ptr());
+                            let comp = vadd_f32(vmul_f32(vb0, vin), vz0);
+                            vz0 = vadd_f32(vsub_f32(vmul_f32(vb1, vin), vmul_f32(va1, comp)), vz1);
+                            vz1 = vsub_f32(vmul_f32(vb2, vin), vmul_f32(va2, comp));
+                            let vg = vdup_n_f32(gain[k] - 1.0);
+                            let vout = vadd_f32(vin, vmul_f32(vg, comp));
+                            vst1_f32(out_pair.as_mut_ptr(), vout);
+                            s0[k] = if out_pair[0].is_finite() { out_pair[0] } else { 0.0 };
+                            s1[k] = if out_pair[1].is_finite() { out_pair[1] } else { 0.0 };
+                        }
+                        let mut z0_a = [0.0f32; 2];
+                        let mut z1_a = [0.0f32; 2];
+                        vst1_f32(z0_a.as_mut_ptr(), vz0);
+                        vst1_f32(z1_a.as_mut_ptr(), vz1);
+                        self.component_state[0] = [z0_a[0], z1_a[0]];
+                        self.component_state[1] = [z0_a[1], z1_a[1]];
+                    }
+                } else {
+                    for (c, buf) in bufs.iter_mut().enumerate().take(n) {
+                        if at.active_mask >> c & 1 == 0 {
+                            continue;
+                        }
+                        let [mut z0, mut z1] = self.component_state[c];
+                        for (sample, &g) in buf[from..from + len].iter_mut().zip(gain.iter()) {
+                            let input = if sample.is_finite() { sample.clamp(-INPUT_BOUND, INPUT_BOUND) } else { 0.0 };
+                            let component = b0 * input + z0;
+                            z0 = b1 * input - a1 * component + z1;
+                            z1 = b2 * input - a2 * component;
+                            let output = input + (g - 1.0) * component;
+                            *sample = if output.is_finite() { output } else { 0.0 };
+                        }
+                        self.component_state[c] = [z0, z1];
+                    }
+                }
+                #[cfg(not(target_arch = "aarch64"))]
+                for (c, buf) in bufs.iter_mut().enumerate().take(n) {
+                    if at.active_mask >> c & 1 == 0 {
+                        continue;
+                    }
+                    let [mut z0, mut z1] = self.component_state[c];
+                    for (sample, &g) in buf[from..from + len].iter_mut().zip(gain.iter()) {
+                        let input = if sample.is_finite() { sample.clamp(-INPUT_BOUND, INPUT_BOUND) } else { 0.0 };
+                        let component = b0 * input + z0;
+                        z0 = b1 * input - a1 * component + z1;
+                        z1 = b2 * input - a2 * component;
+                        let output = input + (g - 1.0) * component;
+                        *sample = if output.is_finite() { output } else { 0.0 };
+                    }
+                    self.component_state[c] = [z0, z1];
                 }
             }
             from += len;
@@ -1274,6 +1442,7 @@ impl ControlFilter {
         self.z = [z1 as f32, z2 as f32];
     }
 
+    #[cfg(not(target_arch = "aarch64"))]
     #[inline]
     fn d(&self, k: isize) -> f32 {
         if k < 0 {
@@ -1283,6 +1452,7 @@ impl ControlFilter {
         }
     }
 
+    #[cfg(not(target_arch = "aarch64"))]
     #[inline]
     fn h(&self, k: isize) -> f32 {
         if k < 0 {
@@ -1293,6 +1463,7 @@ impl ControlFilter {
     }
 
     /// One lane's chain: a rounded product, then fused multiply-adds.
+    #[cfg(not(target_arch = "aarch64"))]
     #[inline]
     fn chain(terms: &[(f32, f32)]) -> f32 {
         let mut acc = terms[0].0 * terms[0].1;
@@ -1302,21 +1473,49 @@ impl ControlFilter {
         acc
     }
 
+    #[inline]
     fn group4(&self, x: &[f32; 4], y: &mut [f32]) {
-        let [z1, z2] = self.z;
-        for (i, out) in y.iter_mut().enumerate().take(4) {
-            let i = i as isize;
-            *out = Self::chain(&[
-                (self.h(i), x[0]),
-                (self.h(i - 1), x[1]),
-                (self.h(i - 2), x[2]),
-                (self.h(i - 3), x[3]),
-                (self.d(i), z1),
-                (self.d(i - 1), z2),
-            ]);
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is mandatory on aarch64; `y.len() >= 4` for every caller.
+        unsafe {
+            use core::arch::aarch64::*;
+            debug_assert!(y.len() >= 4);
+            let h = self.h;
+            let d = self.d;
+            let [z1, z2] = self.z;
+            let c0 = vld1q_f32([h[0], h[1], h[2], h[3]].as_ptr());
+            let c1 = vld1q_f32([0.0, h[0], h[1], h[2]].as_ptr());
+            let c2 = vld1q_f32([0.0, 0.0, h[0], h[1]].as_ptr());
+            let c3 = vld1q_f32([0.0, 0.0, 0.0, h[0]].as_ptr());
+            let d0 = vld1q_f32([d[0], d[1], d[2], d[3]].as_ptr());
+            let d1 = vld1q_f32([0.0, d[0], d[1], d[2]].as_ptr());
+            let mut acc = vmulq_n_f32(c0, x[0]);
+            acc = vfmaq_n_f32(acc, c1, x[1]);
+            acc = vfmaq_n_f32(acc, c2, x[2]);
+            acc = vfmaq_n_f32(acc, c3, x[3]);
+            acc = vfmaq_n_f32(acc, d0, z1);
+            acc = vfmaq_n_f32(acc, d1, z2);
+            vst1q_f32(y.as_mut_ptr(), acc);
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let [z1, z2] = self.z;
+            for (i, out) in y.iter_mut().enumerate().take(4) {
+                let i = i as isize;
+                *out = Self::chain(&[
+                    (self.h(i), x[0]),
+                    (self.h(i - 1), x[1]),
+                    (self.h(i - 2), x[2]),
+                    (self.h(i - 3), x[3]),
+                    (self.d(i), z1),
+                    (self.d(i - 1), z2),
+                ]);
+            }
         }
     }
 
+    #[cfg(not(target_arch = "aarch64"))]
+    #[inline]
     fn group8(&self, x: &[f32; 8], y: &mut [f32]) {
         let [z1, z2] = self.z;
         self.group4(&[x[0], x[1], x[2], x[3]], &mut y[..4]);
@@ -1364,6 +1563,83 @@ impl ControlFilter {
         let (old_x1, old_y1) = (self.history[1], self.history[3]);
         let (mut last_x, mut prev_x) = (0.0f32, 0.0f32);
         let mut at = 0;
+        #[cfg(target_arch = "aarch64")]
+        if n >= 8 {
+            // Hoist the 12 coefficient vectors once for all 8-frame groups.
+            // SAFETY: NEON is mandatory on aarch64; `at + 8 <= n` throughout.
+            unsafe {
+                use core::arch::aarch64::*;
+                let h = self.h;
+                let d = self.d;
+                let [_, b1, b2] = self.b;
+                let [a1, a2] = self.a;
+                let h03 = vld1q_f32([h[0], h[1], h[2], h[3]].as_ptr());
+                let h12 = vld1q_f32([0.0, h[0], h[1], h[2]].as_ptr());
+                let h21 = vld1q_f32([0.0, 0.0, h[0], h[1]].as_ptr());
+                let h30 = vld1q_f32([0.0, 0.0, 0.0, h[0]].as_ptr());
+                let d03 = vld1q_f32([d[0], d[1], d[2], d[3]].as_ptr());
+                let d12 = vld1q_f32([0.0, d[0], d[1], d[2]].as_ptr());
+                let h47 = vld1q_f32(h.as_ptr().add(4));
+                let h36 = vld1q_f32(h.as_ptr().add(3));
+                let h25 = vld1q_f32(h.as_ptr().add(2));
+                let h14 = vld1q_f32(h.as_ptr().add(1));
+                let d47 = vld1q_f32(d.as_ptr().add(4));
+                let d36 = vld1q_f32(d.as_ptr().add(3));
+                let [mut z1, mut z2] = self.z;
+                let p = buf.as_mut_ptr();
+                while n - at >= 8 {
+                    let x0 = *p.add(at);
+                    let x1 = *p.add(at + 1);
+                    let x2 = *p.add(at + 2);
+                    let x3 = *p.add(at + 3);
+                    let x4 = *p.add(at + 4);
+                    let x5 = *p.add(at + 5);
+                    let x6 = *p.add(at + 6);
+                    let x7 = *p.add(at + 7);
+
+                    let mut lo = vmulq_n_f32(h03, x0);
+                    lo = vfmaq_n_f32(lo, h12, x1);
+                    lo = vfmaq_n_f32(lo, h21, x2);
+                    lo = vfmaq_n_f32(lo, h30, x3);
+                    lo = vfmaq_n_f32(lo, d03, z1);
+                    lo = vfmaq_n_f32(lo, d12, z2);
+                    vst1q_f32(p.add(at), lo);
+
+                    let mut first = vmulq_n_f32(h47, x0);
+                    first = vfmaq_n_f32(first, h36, x1);
+                    first = vfmaq_n_f32(first, h25, x2);
+                    first = vfmaq_n_f32(first, h14, x3);
+                    first = vfmaq_n_f32(first, d47, z1);
+
+                    let mut second = vmulq_n_f32(h03, x4);
+                    second = vfmaq_n_f32(second, d36, z2);
+                    second = vfmaq_n_f32(second, h12, x5);
+                    second = vfmaq_n_f32(second, h21, x6);
+                    second = vfmaq_n_f32(second, h30, x7);
+
+                    let hi = vaddq_f32(first, second);
+                    vst1q_f32(p.add(at + 4), hi);
+
+                    let y6 = vgetq_lane_f32::<2>(hi);
+                    let y7 = vgetq_lane_f32::<3>(hi);
+                    let mut n1 = b2 * x6;
+                    let mut n2 = 0.0 * x6;
+                    n1 = libm::fmaf(b1, x7, n1);
+                    n2 = libm::fmaf(b2, x7, n2);
+                    n1 = libm::fmaf(-a2, y6, n1);
+                    n2 = libm::fmaf(-0.0, y6, n2);
+                    n1 = libm::fmaf(-a1, y7, n1);
+                    n2 = libm::fmaf(-a2, y7, n2);
+                    z1 = n1;
+                    z2 = n2;
+                    prev_x = x6;
+                    last_x = x7;
+                    at += 8;
+                }
+                self.z = [z1, z2];
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
         while n - at >= 8 {
             let mut x = [0.0f32; 8];
             x.copy_from_slice(&buf[at..at + 8]);
@@ -1515,25 +1791,253 @@ impl PreStage {
         };
         let to = to.min(ch.count).min(MAX_SECTIONS);
         let from = from.min(to);
-        for y in buf.iter_mut() {
-            let mut v = if y.is_finite() { y.clamp(-INPUT_BOUND, INPUT_BOUND) } else { 0.0 };
+        let mut orig = [0.0f32; 64];
+        let g = gain as f32;
+        let mut at = 0;
+        while at < buf.len() {
+            let len = 64.min(buf.len() - at);
+            let slice = &mut buf[at..at + len];
+            orig[..len].copy_from_slice(slice);
+            for y in slice.iter_mut() {
+                *y = if y.is_finite() { y.clamp(-INPUT_BOUND, INPUT_BOUND) } else { 0.0 };
+            }
+            let z_before = *z;
             for (s, st) in ch.sections[from..to].iter().zip(z[from..to].iter_mut()) {
-                let (b0, b1, b2, a1, a2) = (s.b0 as f32, s.b1 as f32, s.b2 as f32, s.a1 as f32, s.a2 as f32);
-                let out = libm::fmaf(b0, v, st[0] as f32);
-                let z0 = libm::fmaf(-a1, out, libm::fmaf(b1, v, st[1] as f32));
-                let z1 = libm::fmaf(-a2, out, b2 * v);
-                *st = [z0 as f64, z1 as f64];
-                v = out;
-            }
-            v *= gain as f32;
-            if v.is_finite() {
-                *y = v;
-            } else {
-                for st in z[from..to].iter_mut() {
-                    *st = [0.0; 2];
+                let (b0, b1, b2) = (s.b0 as f32, s.b1 as f32, s.b2 as f32);
+                let (na1, na2) = (-(s.a1 as f32), -(s.a2 as f32));
+                let (mut z0, mut z1) = (st[0] as f32, st[1] as f32);
+                for y in slice.iter_mut() {
+                    let v = *y;
+                    let out = libm::fmaf(b0, v, z0);
+                    z0 = libm::fmaf(na1, out, libm::fmaf(b1, v, z1));
+                    z1 = libm::fmaf(na2, out, b2 * v);
+                    *y = out;
                 }
-                *y = 0.0;
+                *st = [z0 as f64, z1 as f64];
             }
+            let mut all_finite = true;
+            for y in slice.iter_mut() {
+                let v = *y * g;
+                *y = v;
+                all_finite &= v.is_finite();
+            }
+            if !all_finite {
+                *z = z_before;
+                slice.copy_from_slice(&orig[..len]);
+                for y in slice.iter_mut() {
+                    let mut v = if y.is_finite() { y.clamp(-INPUT_BOUND, INPUT_BOUND) } else { 0.0 };
+                    for (s, st) in ch.sections[from..to].iter().zip(z[from..to].iter_mut()) {
+                        let (b0, b1, b2, a1, a2) = (s.b0 as f32, s.b1 as f32, s.b2 as f32, s.a1 as f32, s.a2 as f32);
+                        let out = libm::fmaf(b0, v, st[0] as f32);
+                        let z0 = libm::fmaf(-a1, out, libm::fmaf(b1, v, st[1] as f32));
+                        let z1 = libm::fmaf(-a2, out, b2 * v);
+                        *st = [z0 as f64, z1 as f64];
+                        v = out;
+                    }
+                    v *= g;
+                    if v.is_finite() {
+                        *y = v;
+                    } else {
+                        for st in z[from..to].iter_mut() {
+                            *st = [0.0; 2];
+                        }
+                        *y = 0.0;
+                    }
+                }
+            }
+            at += len;
+        }
+    }
+
+    /// Runs `from[c]..to[c]` and `gain[c]` on up to 4 channels simultaneously
+    /// in NEON `float32x4_t` (0 ULP exact vs `run_sections_float`).
+    #[cfg(target_arch = "aarch64")]
+    fn run_sections_float_4ch(
+        &mut self,
+        n: usize,
+        from: [usize; 4],
+        to: [usize; 4],
+        gain: [f64; 4],
+        bufs: &mut [&mut [f32]],
+        frames: usize,
+    ) {
+        use core::arch::aarch64::*;
+        let mut counts = [0usize; 4];
+        let mut max_sec = 0usize;
+        for c in 0..n {
+            let t = to[c].min(self.params.channel[c].count).min(MAX_SECTIONS);
+            let f = from[c].min(t);
+            counts[c] = t - f;
+            max_sec = max_sec.max(counts[c]);
+        }
+        let len_all = (0..n).map(|c| frames.min(bufs[c].len())).min().unwrap_or(0);
+        if len_all == 0 {
+            return;
+        }
+        if max_sec == 0 {
+            for c in 0..n {
+                let g = gain[c] as f32;
+                for v in &mut bufs[c][..len_all] {
+                    let s = if v.is_finite() { v.clamp(-INPUT_BOUND, INPUT_BOUND) } else { 0.0 };
+                    let y = s * g;
+                    *v = if y.is_finite() { y } else { 0.0 };
+                }
+            }
+            return;
+        }
+        let mut b0s = [[1.0f32; 4]; MAX_SECTIONS];
+        let mut b1s = [[0.0f32; 4]; MAX_SECTIONS];
+        let mut b2s = [[0.0f32; 4]; MAX_SECTIONS];
+        let mut na1s = [[0.0f32; 4]; MAX_SECTIONS];
+        let mut na2s = [[0.0f32; 4]; MAX_SECTIONS];
+        for s_idx in 0..max_sec {
+            for c in 0..n {
+                if s_idx < counts[c] {
+                    let s = self.params.channel[c].sections[from[c] + s_idx];
+                    b0s[s_idx][c] = s.b0 as f32;
+                    b1s[s_idx][c] = s.b1 as f32;
+                    b2s[s_idx][c] = s.b2 as f32;
+                    na1s[s_idx][c] = -(s.a1 as f32);
+                    na2s[s_idx][c] = -(s.a2 as f32);
+                }
+            }
+        }
+        let gains = [gain[0] as f32, gain[1] as f32, gain[2] as f32, gain[3] as f32];
+        const CHUNK: usize = 64;
+        let mut work = [[0.0f32; 4]; CHUNK];
+        let mut at = 0;
+        while at < len_all {
+            let len = CHUNK.min(len_all - at);
+            for i in 0..len {
+                let mut lane = [0.0f32; 4];
+                for c in 0..n {
+                    let v = bufs[c][at + i];
+                    lane[c] = if v.is_finite() { v.clamp(-INPUT_BOUND, INPUT_BOUND) } else { 0.0 };
+                }
+                work[i] = lane;
+            }
+            let mut z_before = [[[0.0f64; 2]; MAX_SECTIONS]; 4];
+            z_before[..n].copy_from_slice(&self.state[..n]);
+            // SAFETY: NEON is mandatory on aarch64; `s_idx < max_sec <= MAX_SECTIONS`
+            // and `i < len <= CHUNK`.
+            unsafe {
+                let ptr = work.as_mut_ptr().cast::<f32>();
+                let mut s_idx = 0;
+                while s_idx + 1 < max_sec {
+                    let mut z00_a = [0.0f32; 4];
+                    let mut z01_a = [0.0f32; 4];
+                    let mut z10_a = [0.0f32; 4];
+                    let mut z11_a = [0.0f32; 4];
+                    for c in 0..n {
+                        if s_idx < counts[c] {
+                            let st = self.state[c][from[c] + s_idx];
+                            z00_a[c] = st[0] as f32;
+                            z01_a[c] = st[1] as f32;
+                        }
+                        if s_idx + 1 < counts[c] {
+                            let st = self.state[c][from[c] + s_idx + 1];
+                            z10_a[c] = st[0] as f32;
+                            z11_a[c] = st[1] as f32;
+                        }
+                    }
+                    let vb00 = vld1q_f32(b0s[s_idx].as_ptr());
+                    let vb01 = vld1q_f32(b1s[s_idx].as_ptr());
+                    let vb02 = vld1q_f32(b2s[s_idx].as_ptr());
+                    let vna01 = vld1q_f32(na1s[s_idx].as_ptr());
+                    let vna02 = vld1q_f32(na2s[s_idx].as_ptr());
+                    let mut vz00 = vld1q_f32(z00_a.as_ptr());
+                    let mut vz01 = vld1q_f32(z01_a.as_ptr());
+
+                    let vb10 = vld1q_f32(b0s[s_idx + 1].as_ptr());
+                    let vb11 = vld1q_f32(b1s[s_idx + 1].as_ptr());
+                    let vb12 = vld1q_f32(b2s[s_idx + 1].as_ptr());
+                    let vna11 = vld1q_f32(na1s[s_idx + 1].as_ptr());
+                    let vna12 = vld1q_f32(na2s[s_idx + 1].as_ptr());
+                    let mut vz10 = vld1q_f32(z10_a.as_ptr());
+                    let mut vz11 = vld1q_f32(z11_a.as_ptr());
+
+                    for i in 0..len {
+                        let p = ptr.add(4 * i);
+                        let v = vld1q_f32(p);
+                        let o0 = vfmaq_f32(vz00, vb00, v);
+                        vz00 = vfmaq_f32(vfmaq_f32(vz01, vb01, v), vna01, o0);
+                        vz01 = vfmaq_f32(vmulq_f32(vb02, v), vna02, o0);
+
+                        let o1 = vfmaq_f32(vz10, vb10, o0);
+                        vz10 = vfmaq_f32(vfmaq_f32(vz11, vb11, o0), vna11, o1);
+                        vz11 = vfmaq_f32(vmulq_f32(vb12, o0), vna12, o1);
+                        vst1q_f32(p, o1);
+                    }
+                    vst1q_f32(z00_a.as_mut_ptr(), vz00);
+                    vst1q_f32(z01_a.as_mut_ptr(), vz01);
+                    vst1q_f32(z10_a.as_mut_ptr(), vz10);
+                    vst1q_f32(z11_a.as_mut_ptr(), vz11);
+                    for c in 0..n {
+                        if s_idx < counts[c] {
+                            self.state[c][from[c] + s_idx] = [z00_a[c] as f64, z01_a[c] as f64];
+                        }
+                        if s_idx + 1 < counts[c] {
+                            self.state[c][from[c] + s_idx + 1] = [z10_a[c] as f64, z11_a[c] as f64];
+                        }
+                    }
+                    s_idx += 2;
+                }
+                if s_idx < max_sec {
+                    let mut z0_a = [0.0f32; 4];
+                    let mut z1_a = [0.0f32; 4];
+                    for c in 0..n {
+                        if s_idx < counts[c] {
+                            let st = self.state[c][from[c] + s_idx];
+                            z0_a[c] = st[0] as f32;
+                            z1_a[c] = st[1] as f32;
+                        }
+                    }
+                    let vb0 = vld1q_f32(b0s[s_idx].as_ptr());
+                    let vb1 = vld1q_f32(b1s[s_idx].as_ptr());
+                    let vb2 = vld1q_f32(b2s[s_idx].as_ptr());
+                    let vna1 = vld1q_f32(na1s[s_idx].as_ptr());
+                    let vna2 = vld1q_f32(na2s[s_idx].as_ptr());
+                    let mut vz0 = vld1q_f32(z0_a.as_ptr());
+                    let mut vz1 = vld1q_f32(z1_a.as_ptr());
+                    for i in 0..len {
+                        let p = ptr.add(4 * i);
+                        let v = vld1q_f32(p);
+                        let o = vfmaq_f32(vz0, vb0, v);
+                        vz0 = vfmaq_f32(vfmaq_f32(vz1, vb1, v), vna1, o);
+                        vz1 = vfmaq_f32(vmulq_f32(vb2, v), vna2, o);
+                        vst1q_f32(p, o);
+                    }
+                    vst1q_f32(z0_a.as_mut_ptr(), vz0);
+                    vst1q_f32(z1_a.as_mut_ptr(), vz1);
+                    for c in 0..n {
+                        if s_idx < counts[c] {
+                            self.state[c][from[c] + s_idx] = [z0_a[c] as f64, z1_a[c] as f64];
+                        }
+                    }
+                }
+            }
+            let mut non_finite = [false; 4];
+            for &w in work.iter().take(len) {
+                for c in 0..n {
+                    let v = w[c] * gains[c];
+                    if !v.is_finite() {
+                        non_finite[c] = true;
+                    }
+                }
+            }
+            for c in 0..n {
+                if non_finite[c] {
+                    self.state[c] = z_before[c];
+                    self.run_sections_float(c, from[c], to[c], gain[c], &mut bufs[c][at..at + len]);
+                } else {
+                    let g = gains[c];
+                    let out = &mut bufs[c][at..at + len];
+                    for i in 0..len {
+                        out[i] = work[i][c] * g;
+                    }
+                }
+            }
+            at += len;
         }
     }
 
@@ -1607,6 +2111,22 @@ impl PreStage {
                 && self.params.dynamic[dynamic_index].before_box == k
             {
                 let at = self.params.dynamic[dynamic_index];
+                #[cfg(target_arch = "aarch64")]
+                if (2..=4).contains(&n) {
+                    let mut f4 = [0usize; 4];
+                    let mut t4 = [0usize; 4];
+                    f4[..n].copy_from_slice(&from[..n]);
+                    t4[..n].copy_from_slice(&at.split[..n]);
+                    from[..n].copy_from_slice(&at.split[..n]);
+                    self.run_sections_float_4ch(n, f4, t4, [1.0; 4], &mut bufs[..n], frames);
+                } else {
+                    for c in 0..n {
+                        let len = frames.min(bufs[c].len());
+                        self.run_sections_float(c, from[c], at.split[c], 1.0, &mut bufs[c][..len]);
+                        from[c] = at.split[c];
+                    }
+                }
+                #[cfg(not(target_arch = "aarch64"))]
                 for c in 0..n {
                     let len = frames.min(bufs[c].len());
                     self.run_sections_float(c, from[c], at.split[c], 1.0, &mut bufs[c][..len]);
@@ -1617,6 +2137,36 @@ impl PreStage {
                 }
                 dynamic_index += 1;
             }
+            #[cfg(target_arch = "aarch64")]
+            if (2..=4).contains(&n) {
+                let mut f4 = [0usize; 4];
+                let mut t4 = [0usize; 4];
+                let mut g4 = [1.0f64; 4];
+                for c in 0..n {
+                    let (to, gain) = if k < count {
+                        (self.params.boxes[k].split[c], self.params.boxes[k].gain[c])
+                    } else {
+                        (self.params.channel[c].count, self.params.channel[c].gain)
+                    };
+                    f4[c] = from[c];
+                    t4[c] = to;
+                    g4[c] = gain;
+                    from[c] = to;
+                }
+                self.run_sections_float_4ch(n, f4, t4, g4, &mut bufs[..n], frames);
+            } else {
+                for c in 0..n {
+                    let len = frames.min(bufs[c].len());
+                    let (to, gain) = if k < count {
+                        (self.params.boxes[k].split[c], self.params.boxes[k].gain[c])
+                    } else {
+                        (self.params.channel[c].count, self.params.channel[c].gain)
+                    };
+                    self.run_sections_float(c, from[c], to, gain, &mut bufs[c][..len]);
+                    from[c] = to;
+                }
+            }
+            #[cfg(not(target_arch = "aarch64"))]
             for c in 0..n {
                 let len = frames.min(bufs[c].len());
                 let (to, gain) = if k < count {
@@ -1685,34 +2235,45 @@ impl PreStage {
     /// when many low-frequency sections are cascaded; each frame steps as
     /// in [`Self::run_sections_float`]. The protection pre-stage
     /// deliberately keeps the f64 path above.
+    #[allow(dead_code)]
     pub(crate) fn process_float(&mut self, c: usize, input: &[f32], output: &mut [f32]) {
-        let (Some(ch), Some(z)) = (self.params.channel.get(c), self.state.get_mut(c)) else {
-            output.fill(0.0);
-            return;
-        };
-        if c >= self.params.channels {
+        let len = input.len().min(output.len());
+        if c >= self.params.channels || self.params.channel.get(c).is_none() {
             output.fill(0.0);
             return;
         }
-        let secs = &ch.sections[..ch.count.min(MAX_SECTIONS)];
-        for (x, y) in input.iter().zip(output.iter_mut()) {
-            let mut v = if x.is_finite() { x.clamp(-INPUT_BOUND, INPUT_BOUND) } else { 0.0 };
-            for (s, st) in secs.iter().zip(z.iter_mut()) {
-                let (b0, b1, b2, a1, a2) = (s.b0 as f32, s.b1 as f32, s.b2 as f32, s.a1 as f32, s.a2 as f32);
-                let out = libm::fmaf(b0, v, st[0] as f32);
-                let z0 = libm::fmaf(-a1, out, libm::fmaf(b1, v, st[1] as f32));
-                let z1 = libm::fmaf(-a2, out, b2 * v);
-                st[0] = z0 as f64;
-                st[1] = z1 as f64;
-                v = out;
+        output[..len].copy_from_slice(&input[..len]);
+        let count = self.params.channel[c].count;
+        let gain = self.params.channel[c].gain;
+        self.run_sections_float(c, 0, count, gain, &mut output[..len]);
+    }
+
+    /// Filter-only float path across all channels in parallel (uses NEON
+    /// 4-channel vectorization on aarch64 for 2..=4 channels).
+    pub(crate) fn process_float_multi(&mut self, bufs: &mut [&mut [f32]], frames: usize) {
+        let n = bufs.len().min(MAX_CHANNELS);
+        for (c, b) in bufs.iter_mut().enumerate().take(n) {
+            if c >= self.params.channels {
+                b.fill(0.0);
             }
-            v *= ch.gain as f32;
-            if v.is_finite() {
-                *y = v;
-            } else {
-                *z = [[0.0; 2]; MAX_SECTIONS];
-                *y = 0.0;
+        }
+        let n = n.min(self.params.channels);
+        #[cfg(target_arch = "aarch64")]
+        if (2..=4).contains(&n) {
+            let mut to = [0usize; 4];
+            let mut gain = [1.0f64; 4];
+            for c in 0..n {
+                to[c] = self.params.channel[c].count;
+                gain[c] = self.params.channel[c].gain;
             }
+            self.run_sections_float_4ch(n, [0; 4], to, gain, &mut bufs[..n], frames);
+            return;
+        }
+        for (c, buf) in bufs.iter_mut().enumerate().take(n) {
+            let len = frames.min(buf.len());
+            let count = self.params.channel[c].count;
+            let gain = self.params.channel[c].gain;
+            self.run_sections_float(c, 0, count, gain, &mut buf[..len]);
         }
     }
 }

@@ -243,6 +243,40 @@ const BS1770: [[f64; 12]; 2] = [
 ];
 const TAPS: usize = 12;
 
+/// All four BS.1770 phases in forward tap order (phases 2 and 3 are mirrors of 1 and 0).
+const BS1770_PHASES: [[f64; TAPS]; 4] = [
+    BS1770[0],
+    BS1770[1],
+    [
+        BS1770[1][11],
+        BS1770[1][10],
+        BS1770[1][9],
+        BS1770[1][8],
+        BS1770[1][7],
+        BS1770[1][6],
+        BS1770[1][5],
+        BS1770[1][4],
+        BS1770[1][3],
+        BS1770[1][2],
+        BS1770[1][1],
+        BS1770[1][0],
+    ],
+    [
+        BS1770[0][11],
+        BS1770[0][10],
+        BS1770[0][9],
+        BS1770[0][8],
+        BS1770[0][7],
+        BS1770[0][6],
+        BS1770[0][5],
+        BS1770[0][4],
+        BS1770[0][3],
+        BS1770[0][2],
+        BS1770[0][1],
+        BS1770[0][0],
+    ],
+];
+
 /// The longest look-ahead and hold the unit offers (1 ms, 20 ms), at up to
 /// 192 kHz.
 const MAX_LOOKAHEAD_S: f64 = 0.001;
@@ -535,14 +569,15 @@ fn saturation_fir(mode: u32, fs: f64) -> [f64; FIR_TAPS] {
     h
 }
 
-/// Per-channel output saturation state.
+/// Per-channel output saturation state (double-buffered rings, newest at `*_at`
+/// moving backwards so `ring[at..at + len]` is newest-to-oldest contiguously).
 #[derive(Clone)]
 struct Saturator {
-    /// Base-rate input history (newest at `x_at`).
-    x: [f64; PHASE_TAPS],
+    /// Base-rate input history (double-buffered, newest at `x_at`).
+    x: [f64; 2 * PHASE_TAPS],
     x_at: usize,
-    /// Oversampled shaper output history (newest at `v_at`).
-    v: [f64; V_RING],
+    /// Oversampled shaper output history (double-buffered, newest at `v_at`).
+    v: [f64; 2 * V_RING],
     v_at: usize,
     pre: BiquadState,
     post: BiquadState,
@@ -556,9 +591,9 @@ const V_RING: usize = FIR_TAPS + OVERSAMPLE - 1;
 impl Saturator {
     fn new() -> Saturator {
         Saturator {
-            x: [0.0; PHASE_TAPS],
+            x: [0.0; 2 * PHASE_TAPS],
             x_at: 0,
-            v: [0.0; V_RING],
+            v: [0.0; 2 * V_RING],
             v_at: 0,
             pre: BiquadState::default(),
             post: BiquadState::default(),
@@ -581,6 +616,9 @@ struct Saturation {
     flavor: u32,
     oversampled: bool,
     h: [f64; FIR_TAPS],
+    /// Polyphase slices of `h` for the 3x upsampler: `h_phase[p][j] = h[p + 3*j]`.
+    h_phase: [[f64; PHASE_TAPS]; OVERSAMPLE],
+    h_phase_len: [usize; OVERSAMPLE],
     pre: Biquad,
     post: Biquad,
     det: [Biquad; 3],
@@ -601,6 +639,12 @@ struct Saturation {
     drive_db: f64,
     k: f64,
     ch: Vec<Saturator>,
+    /// Interleaved stereo rings used when `ch.len() == 2` so both channels
+    /// share one `float64x2_t` pass without scalar loads/packing.
+    x2: [[f64; 2]; 2 * PHASE_TAPS],
+    x2_at: usize,
+    v2: [[f64; 2]; 2 * V_RING],
+    v2_at: usize,
 }
 
 impl Saturation {
@@ -609,11 +653,26 @@ impl Saturation {
         let (pre, post) = deesser(p.deesser_hz, p.deesser_db, p.deesser_q, fs_os);
         let hp = |q| Biquad::rbj(true, DRIVE_HP_HZ.min(0.45 * fs), q, fs);
         let lp = Biquad::rbj(false, DRIVE_LP_HZ.min(0.45 * fs), DRIVE_LP_Q, fs);
+        let h = saturation_fir(p.saturation_mode, fs);
+        let mut h_phase = [[0.0; PHASE_TAPS]; OVERSAMPLE];
+        let mut h_phase_len = [0usize; OVERSAMPLE];
+        for phase in 0..OVERSAMPLE {
+            let mut i = phase;
+            let mut j = 0;
+            while i < FIR_TAPS {
+                h_phase[phase][j] = h[i];
+                i += OVERSAMPLE;
+                j += 1;
+            }
+            h_phase_len[phase] = j;
+        }
         Saturation {
             ceiling: db(p.saturation_ceiling_db),
             flavor: p.saturation_flavor,
             oversampled: p.saturation_mode != 0,
-            h: saturation_fir(p.saturation_mode, fs),
+            h,
+            h_phase,
+            h_phase_len,
             pre,
             post,
             det: [hp(DRIVE_HP_Q[0]), hp(DRIVE_HP_Q[1]), lp],
@@ -626,6 +685,10 @@ impl Saturation {
             drive_db: start_db(),
             k: 1.0,
             ch: vec![Saturator::new(); channels],
+            x2: [[0.0; 2]; 2 * PHASE_TAPS],
+            x2_at: 0,
+            v2: [[0.0; 2]; 2 * V_RING],
+            v2_at: 0,
         }
     }
 
@@ -638,6 +701,95 @@ impl Saturation {
         self.drive_db = start_db();
         self.k = 1.0;
         self.ch.iter_mut().for_each(|c| *c = Saturator::new());
+        self.x2 = [[0.0; 2]; 2 * PHASE_TAPS];
+        self.x2_at = 0;
+        self.v2 = [[0.0; 2]; 2 * V_RING];
+        self.v2_at = 0;
+    }
+
+    /// Adds `n` stereo frames to the drive block's measurements (0 ULP exact vs `measure`).
+    fn measure_stereo(&mut self, piece: &[f64], n: usize) {
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is mandatory on aarch64; `piece.len() >= DRIVE_BLOCK + n` and `self.ch.len() >= 2`.
+        unsafe {
+            use core::arch::aarch64::*;
+            let b00 = vdupq_n_f64(self.det[0].b[0]);
+            let b01 = vdupq_n_f64(self.det[0].b[1]);
+            let b02 = vdupq_n_f64(self.det[0].b[2]);
+            let a00 = vdupq_n_f64(self.det[0].a[0]);
+            let a01 = vdupq_n_f64(self.det[0].a[1]);
+            let b10 = vdupq_n_f64(self.det[1].b[0]);
+            let b11 = vdupq_n_f64(self.det[1].b[1]);
+            let b12 = vdupq_n_f64(self.det[1].b[2]);
+            let a10 = vdupq_n_f64(self.det[1].a[0]);
+            let a11 = vdupq_n_f64(self.det[1].a[1]);
+            let b20 = vdupq_n_f64(self.det[2].b[0]);
+            let b21 = vdupq_n_f64(self.det[2].b[1]);
+            let b22 = vdupq_n_f64(self.det[2].b[2]);
+            let a20 = vdupq_n_f64(self.det[2].a[0]);
+            let a21 = vdupq_n_f64(self.det[2].a[1]);
+            let (s0, s1) = (&self.ch[0].det, &self.ch[1].det);
+            let mut z00 = vld1q_f64([s0[0].z[0], s1[0].z[0]].as_ptr());
+            let mut z01 = vld1q_f64([s0[0].z[1], s1[0].z[1]].as_ptr());
+            let mut z10 = vld1q_f64([s0[1].z[0], s1[1].z[0]].as_ptr());
+            let mut z11 = vld1q_f64([s0[1].z[1], s1[1].z[1]].as_ptr());
+            let mut z20 = vld1q_f64([s0[2].z[0], s1[2].z[0]].as_ptr());
+            let mut z21 = vld1q_f64([s0[2].z[1], s1[2].z[1]].as_ptr());
+            let p0 = piece.as_ptr();
+            let p1 = piece.as_ptr().add(DRIVE_BLOCK);
+            let mut ex = self.ex;
+            let mut eg = self.eg;
+            let mut peak = self.peak;
+            for i in 0..n {
+                let x0 = *p0.add(i);
+                let x1 = *p1.add(i);
+                let x = vld1q_f64([x0, x1].as_ptr());
+                let y0 = vaddq_f64(vmulq_f64(b00, x), z00);
+                z00 = vaddq_f64(vsubq_f64(vmulq_f64(b01, x), vmulq_f64(a00, y0)), z01);
+                z01 = vsubq_f64(vmulq_f64(b02, x), vmulq_f64(a01, y0));
+                let y1 = vaddq_f64(vmulq_f64(b10, y0), z10);
+                z10 = vaddq_f64(vsubq_f64(vmulq_f64(b11, y0), vmulq_f64(a10, y1)), z11);
+                z11 = vsubq_f64(vmulq_f64(b12, y0), vmulq_f64(a11, y1));
+                let y2 = vaddq_f64(vmulq_f64(b20, y1), z20);
+                z20 = vaddq_f64(vsubq_f64(vmulq_f64(b21, y1), vmulq_f64(a20, y2)), z21);
+                z21 = vsubq_f64(vmulq_f64(b22, y1), vmulq_f64(a21, y2));
+                let g0 = vgetq_lane_f64::<0>(y2);
+                let g1 = vgetq_lane_f64::<1>(y2);
+                ex += x0 * x0;
+                eg += g0 * g0;
+                peak = peak.max(libm::fabs(x0));
+                ex += x1 * x1;
+                eg += g1 * g1;
+                peak = peak.max(libm::fabs(x1));
+            }
+            self.ex = ex;
+            self.eg = eg;
+            self.peak = peak;
+            let mut t = [0.0f64; 2];
+            vst1q_f64(t.as_mut_ptr(), z00);
+            self.ch[0].det[0].z[0] = t[0];
+            self.ch[1].det[0].z[0] = t[1];
+            vst1q_f64(t.as_mut_ptr(), z01);
+            self.ch[0].det[0].z[1] = t[0];
+            self.ch[1].det[0].z[1] = t[1];
+            vst1q_f64(t.as_mut_ptr(), z10);
+            self.ch[0].det[1].z[0] = t[0];
+            self.ch[1].det[1].z[0] = t[1];
+            vst1q_f64(t.as_mut_ptr(), z11);
+            self.ch[0].det[1].z[1] = t[0];
+            self.ch[1].det[1].z[1] = t[1];
+            vst1q_f64(t.as_mut_ptr(), z20);
+            self.ch[0].det[2].z[0] = t[0];
+            self.ch[1].det[2].z[0] = t[1];
+            vst1q_f64(t.as_mut_ptr(), z21);
+            self.ch[0].det[2].z[1] = t[0];
+            self.ch[1].det[2].z[1] = t[1];
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        for i in 0..n {
+            self.measure(0, piece[i]);
+            self.measure(1, piece[DRIVE_BLOCK + i]);
+        }
     }
 
     /// Adds one frame of one channel to the drive block's measurements.
@@ -704,6 +856,7 @@ impl Saturation {
     /// cut and shaped, and the decimated output is divided by `makeup`
     /// (returned [`SATURATION_DELAY`] frames late); at the base rate
     /// (mode 0) the sample is shaped with `k[0]` and its make-up.
+    #[inline]
     fn run(&mut self, c: usize, x: f64, k: [f64; OVERSAMPLE], makeup: f64) -> f64 {
         let h = &self.h;
         let flavor = self.flavor;
@@ -711,33 +864,333 @@ impl Saturation {
             return Self::shape(flavor, k[0], x);
         }
         let s = &mut self.ch[c];
-        s.x_at = (s.x_at + 1) % PHASE_TAPS;
-        s.x[s.x_at] = x;
+        let x_at = if s.x_at == 0 { PHASE_TAPS - 1 } else { s.x_at - 1 };
+        s.x_at = x_at;
+        s.x[x_at] = x;
+        s.x[x_at + PHASE_TAPS] = x;
         for (phase, &kp) in k.iter().enumerate() {
-            // u[3n + phase] = 3 * sum_j h[phase + 3 j] x[n - j]
+            let len = self.h_phase_len[phase];
             let mut u = 0.0;
-            let mut i = phase;
-            let mut j = 0;
-            while i < FIR_TAPS {
-                u += h[i] * s.x[(s.x_at + PHASE_TAPS - j) % PHASE_TAPS];
-                i += OVERSAMPLE;
-                j += 1;
+            for (&hv, &xv) in self.h_phase[phase][..len].iter().zip(&s.x[x_at..x_at + len]) {
+                u += hv * xv;
             }
             u *= OVERSAMPLE as f64;
             let d = self.pre.run(&mut s.pre, kp * u);
             let shaped = Self::shape_driven(flavor, d);
             let v = self.post.run(&mut s.post, shaped);
-            s.v_at = (s.v_at + 1) % V_RING;
-            s.v[s.v_at] = v;
+            let v_at = if s.v_at == 0 { V_RING - 1 } else { s.v_at - 1 };
+            s.v_at = v_at;
+            s.v[v_at] = v;
+            s.v[v_at + V_RING] = v;
         }
-        // y[n] = sum_i h[i] v[3n - i]; v[3n] was pushed OVERSAMPLE - 1
-        // samples before the newest.
-        let newest_3n = (s.v_at + V_RING - (OVERSAMPLE - 1)) % V_RING;
+        let start = s.v_at + (OVERSAMPLE - 1);
         let mut y = 0.0;
-        for (i, hv) in h.iter().enumerate() {
-            y += hv * s.v[(newest_3n + V_RING - i) % V_RING];
+        for (&hv, &vv) in h.iter().zip(&s.v[start..start + FIR_TAPS]) {
+            y += hv * vv;
         }
         y / makeup
+    }
+
+    /// Runs one block (`0..n`) of stereo saturation: computes all 3 upsample
+    /// phases together per sample, shapes into a contiguous oversampled buffer,
+    /// then decimates 4 base-rate outputs at a time (0 ULP exact vs `run`).
+    #[allow(clippy::too_many_arguments)]
+    fn run_stereo_block(
+        &mut self,
+        piece: &[f64],
+        n: usize,
+        k_before: f64,
+        k_after: f64,
+        switch_os: usize,
+        switch_makeup: usize,
+        out: &mut [[f64; 2]],
+    ) {
+        let flavor = self.flavor;
+        if !self.oversampled {
+            for i in 0..n {
+                let k0 = if OVERSAMPLE * i < switch_os { k_before } else { k_after };
+                out[i] = [Self::shape(flavor, k0, piece[i]), Self::shape(flavor, k0, piece[DRIVE_BLOCK + i])];
+            }
+            self.started = self.started.saturating_add(n);
+            return;
+        }
+        // Contiguous oversampled scratch: old tail `FIR_TAPS - 1` followed by `3 * n` new samples.
+        // `v_buf[idx]` stores oldest-to-newest: index `FIR_TAPS - 1 + 3*i + p` is `v[3*i + p]`.
+        let mut v_buf = [[0.0f64; 2]; FIR_TAPS + OVERSAMPLE * DRIVE_BLOCK];
+        let delay_tail = FIR_TAPS - 1;
+        // Copy previous `FIR_TAPS - 1` samples from `self.v2` (newest at `self.v2_at` -> oldest).
+        for j in 0..delay_tail {
+            v_buf[delay_tail - 1 - j] = self.v2[self.v2_at + j];
+        }
+
+        let len0 = self.h_phase_len[0];
+        let len1 = self.h_phase_len[1];
+        let len2 = self.h_phase_len[2];
+        let min_len = len0.min(len1).min(len2);
+
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is mandatory on aarch64; `piece`, `x2`, `v_buf` are in bounds.
+        unsafe {
+            use core::arch::aarch64::*;
+            let pre_b0 = vdupq_n_f64(self.pre.b[0]);
+            let pre_b1 = vdupq_n_f64(self.pre.b[1]);
+            let pre_b2 = vdupq_n_f64(self.pre.b[2]);
+            let pre_a0 = vdupq_n_f64(self.pre.a[0]);
+            let pre_a1 = vdupq_n_f64(self.pre.a[1]);
+            let post_b0 = vdupq_n_f64(self.post.b[0]);
+            let post_b1 = vdupq_n_f64(self.post.b[1]);
+            let post_b2 = vdupq_n_f64(self.post.b[2]);
+            let post_a0 = vdupq_n_f64(self.post.a[0]);
+            let post_a1 = vdupq_n_f64(self.post.a[1]);
+            let mut pre_z0 = vld1q_f64([self.ch[0].pre.z[0], self.ch[1].pre.z[0]].as_ptr());
+            let mut pre_z1 = vld1q_f64([self.ch[0].pre.z[1], self.ch[1].pre.z[1]].as_ptr());
+            let mut post_z0 = vld1q_f64([self.ch[0].post.z[0], self.ch[1].post.z[0]].as_ptr());
+            let mut post_z1 = vld1q_f64([self.ch[0].post.z[1], self.ch[1].post.z[1]].as_ptr());
+            let v_os = vdupq_n_f64(OVERSAMPLE as f64);
+            let v_cs = vdupq_n_f64(CUBIC_SCALE);
+            let v_one = vdupq_n_f64(1.0);
+            let v_neg_one = vdupq_n_f64(-1.0);
+            let v_c15 = vdupq_n_f64(1.5);
+            let v_c05 = vdupq_n_f64(0.5);
+
+            for i in 0..n {
+                let x = [piece[i], piece[DRIVE_BLOCK + i]];
+                let x_at = if self.x2_at == 0 { PHASE_TAPS - 1 } else { self.x2_at - 1 };
+                self.x2_at = x_at;
+                self.x2[x_at] = x;
+                self.x2[x_at + PHASE_TAPS] = x;
+
+                // All 3 upsample phases share one pass over `x2`, hiding vaddq_f64 latency.
+                let u = Self::upsample3_stereo(
+                    &self.h_phase[0][..len0],
+                    &self.h_phase[1][..len1],
+                    &self.h_phase[2][..len2],
+                    min_len,
+                    &self.x2[x_at..x_at + PHASE_TAPS],
+                );
+
+                let os = OVERSAMPLE * i;
+                for phase in 0..OVERSAMPLE {
+                    let kp = if os + phase < switch_os { k_before } else { k_after };
+                    let inp = vmulq_f64(vdupq_n_f64(kp), vmulq_f64(vld1q_f64(u[phase].as_ptr()), v_os));
+                    let d = vaddq_f64(vmulq_f64(pre_b0, inp), pre_z0);
+                    pre_z0 = vaddq_f64(vsubq_f64(vmulq_f64(pre_b1, inp), vmulq_f64(pre_a0, d)), pre_z1);
+                    pre_z1 = vsubq_f64(vmulq_f64(pre_b2, inp), vmulq_f64(pre_a1, d));
+                    let sh = if flavor == 1 {
+                        let cu = vmulq_f64(v_cs, d);
+                        let poly = vsubq_f64(vmulq_f64(v_c15, cu), vmulq_f64(vmulq_f64(vmulq_f64(v_c05, cu), cu), cu));
+                        let gt = vcgtq_f64(cu, v_one);
+                        let lt = vcltq_f64(cu, v_neg_one);
+                        vbslq_f64(gt, v_one, vbslq_f64(lt, v_neg_one, poly))
+                    } else {
+                        vld1q_f64([libm::sin(vgetq_lane_f64::<0>(d)), libm::sin(vgetq_lane_f64::<1>(d))].as_ptr())
+                    };
+                    let vo = vaddq_f64(vmulq_f64(post_b0, sh), post_z0);
+                    post_z0 = vaddq_f64(vsubq_f64(vmulq_f64(post_b1, sh), vmulq_f64(post_a0, vo)), post_z1);
+                    post_z1 = vsubq_f64(vmulq_f64(post_b2, sh), vmulq_f64(post_a1, vo));
+                    vst1q_f64(v_buf[delay_tail + os + phase].as_mut_ptr(), vo);
+                }
+            }
+            let mut t = [0.0f64; 2];
+            vst1q_f64(t.as_mut_ptr(), pre_z0);
+            self.ch[0].pre.z[0] = t[0];
+            self.ch[1].pre.z[0] = t[1];
+            vst1q_f64(t.as_mut_ptr(), pre_z1);
+            self.ch[0].pre.z[1] = t[0];
+            self.ch[1].pre.z[1] = t[1];
+            vst1q_f64(t.as_mut_ptr(), post_z0);
+            self.ch[0].post.z[0] = t[0];
+            self.ch[1].post.z[0] = t[1];
+            vst1q_f64(t.as_mut_ptr(), post_z1);
+            self.ch[0].post.z[1] = t[0];
+            self.ch[1].post.z[1] = t[1];
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        for i in 0..n {
+            let x = [piece[i], piece[DRIVE_BLOCK + i]];
+            let x_at = if self.x2_at == 0 { PHASE_TAPS - 1 } else { self.x2_at - 1 };
+            self.x2_at = x_at;
+            self.x2[x_at] = x;
+            self.x2[x_at + PHASE_TAPS] = x;
+
+            let u = Self::upsample3_stereo(
+                &self.h_phase[0][..len0],
+                &self.h_phase[1][..len1],
+                &self.h_phase[2][..len2],
+                min_len,
+                &self.x2[x_at..x_at + PHASE_TAPS],
+            );
+
+            let os = OVERSAMPLE * i;
+            for phase in 0..OVERSAMPLE {
+                let kp = if os + phase < switch_os { k_before } else { k_after };
+                let u0 = u[phase][0] * OVERSAMPLE as f64;
+                let u1 = u[phase][1] * OVERSAMPLE as f64;
+                let d0 = self.pre.run(&mut self.ch[0].pre, kp * u0);
+                let d1 = self.pre.run(&mut self.ch[1].pre, kp * u1);
+                let sh0 = Self::shape_driven(flavor, d0);
+                let sh1 = Self::shape_driven(flavor, d1);
+                let v0 = self.post.run(&mut self.ch[0].post, sh0);
+                let v1 = self.post.run(&mut self.ch[1].post, sh1);
+                v_buf[delay_tail + os + phase] = [v0, v1];
+            }
+        }
+
+        // Write final `V_RING` samples back to `self.v2` for the next block.
+        let total_v = delay_tail + OVERSAMPLE * n;
+        let keep = V_RING.min(total_v);
+        self.v2_at = 0;
+        for j in 0..keep {
+            let val = v_buf[total_v - 1 - j];
+            self.v2[j] = val;
+            self.v2[j + V_RING] = val;
+        }
+
+        // Decimate: `y[i] = sum_{t=0..FIR_TAPS} h[t] * v_buf[delay_tail + 3*i - t]`.
+        // Compute 4 base-rate outputs simultaneously to hide 3-cycle vaddq_f64 latency.
+        let delay = self.delay();
+        let started0 = self.started;
+        let mut i = 0;
+        while i + 4 <= n {
+            let ys = Self::decimate4_stereo(&self.h, &v_buf, delay_tail + OVERSAMPLE * i);
+            for m in 0..4 {
+                if started0 + i + m < delay {
+                    out[i + m] = [0.0, 0.0];
+                } else {
+                    let makeup = if i + m < switch_makeup { k_before } else { k_after };
+                    out[i + m] = [ys[m][0] / makeup, ys[m][1] / makeup];
+                }
+            }
+            i += 4;
+        }
+        while i < n {
+            if started0 + i < delay {
+                out[i] = [0.0, 0.0];
+            } else {
+                let y = Self::decimate1_stereo(&self.h, &v_buf, delay_tail + OVERSAMPLE * i);
+                let makeup = if i < switch_makeup { k_before } else { k_after };
+                out[i] = [y[0] / makeup, y[1] / makeup];
+            }
+            i += 1;
+        }
+        self.started = started0.saturating_add(n);
+    }
+
+    #[inline]
+    fn upsample3_stereo(
+        h0: &[f64],
+        h1: &[f64],
+        h2: &[f64],
+        min_len: usize,
+        hist: &[[f64; 2]],
+    ) -> [[f64; 2]; OVERSAMPLE] {
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is mandatory on aarch64; all indices stay in bounds.
+        unsafe {
+            use core::arch::aarch64::*;
+            let p0 = h0.as_ptr();
+            let p1 = h1.as_ptr();
+            let p2 = h2.as_ptr();
+            let ph = hist.as_ptr().cast::<f64>();
+            let mut a0 = vdupq_n_f64(0.0);
+            let mut a1 = vdupq_n_f64(0.0);
+            let mut a2 = vdupq_n_f64(0.0);
+            for j in 0..min_len {
+                let x = vld1q_f64(ph.add(2 * j));
+                a0 = vaddq_f64(a0, vmulq_f64(vdupq_n_f64(*p0.add(j)), x));
+                a1 = vaddq_f64(a1, vmulq_f64(vdupq_n_f64(*p1.add(j)), x));
+                a2 = vaddq_f64(a2, vmulq_f64(vdupq_n_f64(*p2.add(j)), x));
+            }
+            for j in min_len..h0.len() {
+                let x = vld1q_f64(ph.add(2 * j));
+                a0 = vaddq_f64(a0, vmulq_f64(vdupq_n_f64(*p0.add(j)), x));
+            }
+            for j in min_len..h1.len() {
+                let x = vld1q_f64(ph.add(2 * j));
+                a1 = vaddq_f64(a1, vmulq_f64(vdupq_n_f64(*p1.add(j)), x));
+            }
+            for j in min_len..h2.len() {
+                let x = vld1q_f64(ph.add(2 * j));
+                a2 = vaddq_f64(a2, vmulq_f64(vdupq_n_f64(*p2.add(j)), x));
+            }
+            let mut out = [[0.0f64; 2]; OVERSAMPLE];
+            vst1q_f64(out[0].as_mut_ptr(), a0);
+            vst1q_f64(out[1].as_mut_ptr(), a1);
+            vst1q_f64(out[2].as_mut_ptr(), a2);
+            out
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let _ = min_len;
+            [Self::dot_stereo(h0, hist), Self::dot_stereo(h1, hist), Self::dot_stereo(h2, hist)]
+        }
+    }
+
+    #[inline]
+    fn decimate4_stereo(h: &[f64; FIR_TAPS], v_buf: &[[f64; 2]], base: usize) -> [[f64; 2]; 4] {
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is mandatory on aarch64; `base >= FIR_TAPS - 1` and
+        // `base + 9 < v_buf.len()`.
+        unsafe {
+            use core::arch::aarch64::*;
+            let ph = h.as_ptr();
+            let pv = v_buf.as_ptr().cast::<f64>();
+            let mut a0 = vdupq_n_f64(0.0);
+            let mut a1 = vdupq_n_f64(0.0);
+            let mut a2 = vdupq_n_f64(0.0);
+            let mut a3 = vdupq_n_f64(0.0);
+            for t in 0..FIR_TAPS {
+                let hv = vdupq_n_f64(*ph.add(t));
+                let idx = base - t;
+                a0 = vaddq_f64(a0, vmulq_f64(hv, vld1q_f64(pv.add(2 * idx))));
+                a1 = vaddq_f64(a1, vmulq_f64(hv, vld1q_f64(pv.add(2 * (idx + 3)))));
+                a2 = vaddq_f64(a2, vmulq_f64(hv, vld1q_f64(pv.add(2 * (idx + 6)))));
+                a3 = vaddq_f64(a3, vmulq_f64(hv, vld1q_f64(pv.add(2 * (idx + 9)))));
+            }
+            let mut out = [[0.0f64; 2]; 4];
+            vst1q_f64(out[0].as_mut_ptr(), a0);
+            vst1q_f64(out[1].as_mut_ptr(), a1);
+            vst1q_f64(out[2].as_mut_ptr(), a2);
+            vst1q_f64(out[3].as_mut_ptr(), a3);
+            out
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let mut out = [[0.0f64; 2]; 4];
+            for (t, &hv) in h.iter().enumerate() {
+                let idx = base - t;
+                for (m, slot) in out.iter_mut().enumerate() {
+                    let v = v_buf[idx + 3 * m];
+                    slot[0] += hv * v[0];
+                    slot[1] += hv * v[1];
+                }
+            }
+            out
+        }
+    }
+
+    #[inline]
+    fn decimate1_stereo(h: &[f64; FIR_TAPS], v_buf: &[[f64; 2]], base: usize) -> [f64; 2] {
+        let mut y = [0.0f64; 2];
+        for t in 0..FIR_TAPS {
+            let hv = h[t];
+            let v = v_buf[base - t];
+            y[0] += hv * v[0];
+            y[1] += hv * v[1];
+        }
+        y
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
+    #[inline]
+    fn dot_stereo(taps: &[f64], hist: &[[f64; 2]]) -> [f64; 2] {
+        let mut y0 = 0.0;
+        let mut y1 = 0.0;
+        for (&hv, xv) in taps.iter().zip(hist.iter()) {
+            y0 += hv * xv[0];
+            y1 += hv * xv[1];
+        }
+        [y0, y1]
     }
 }
 
@@ -776,19 +1229,21 @@ impl MinHold {
         let cap = self.cap;
         // drop values that have left the window
         while self.len > 0 && self.now - self.at[self.head] >= cap as u64 {
-            self.head = (self.head + 1) % cap;
+            self.head = if self.head + 1 == cap { 0 } else { self.head + 1 };
             self.len -= 1;
         }
         // drop values no smaller than v from the back
         while self.len > 0 {
-            let back = (self.head + self.len - 1) % cap;
+            let sum = self.head + self.len - 1;
+            let back = if sum >= cap { sum - cap } else { sum };
             if self.val[back] >= v {
                 self.len -= 1;
             } else {
                 break;
             }
         }
-        let slot = (self.head + self.len) % cap;
+        let sum = self.head + self.len;
+        let slot = if sum >= cap { sum - cap } else { sum };
         self.val[slot] = v;
         self.at[slot] = self.now;
         self.len += 1;
@@ -821,7 +1276,7 @@ pub struct Run {
     fast_lookahead_pole: f32,
     release_decimate_1_at: usize,
     release_decimate_2_at: usize,
-    release_fir_state: [f32; RELEASE_FIR_TAPS],
+    release_fir_state: [f32; 2 * RELEASE_FIR_TAPS],
     release_fir_at: usize,
     release_hilbert: [[ReleaseBiquad; 2]; 2],
     release_power: Box<[f32]>,
@@ -829,10 +1284,13 @@ pub struct Run {
     release_power_sum: f64,
     /// Window weights, `w[j]` applies to the held target `j` frames ago.
     weight: Box<[f64]>,
+    /// Precomputed `sum(weight[j] * 1.0)` in exact loop order for the unity fast path.
+    weight_sum_one: f64,
     /// Ring of the last `lookahead` held targets.
     held: Box<[f64]>,
     held_at: usize,
-    slow_target: MinHold,
+    /// Number of consecutive `1.0` entries at the front of `held` (capped at `lookahead`).
+    held_ones: usize,
     target: MinHold,
     slow: f32,
     /// Per channel: the last `lookahead` input samples (ring) and the last
@@ -840,6 +1298,8 @@ pub struct Run {
     line: Box<[f32]>,
     line_at: usize,
     hist: Box<[f64]>,
+    /// Interleaved stereo ring for true-peak interpolation (`[ch0, ch1]`).
+    hist2: [[f64; 2]; 2 * TAPS],
     hist_at: usize,
     input_gain: f64,
     output_gain: f64,
@@ -891,7 +1351,7 @@ impl Run {
             fast_lookahead_pole: libm::powf(1.0 - a_fast, lookahead as f32),
             release_decimate_1_at: 0,
             release_decimate_2_at: 0,
-            release_fir_state: [0.0; RELEASE_FIR_TAPS],
+            release_fir_state: [0.0; 2 * RELEASE_FIR_TAPS],
             release_fir_at: 0,
             release_hilbert: [[ReleaseBiquad::default(); 2]; 2],
             release_power: vec![
@@ -902,15 +1362,23 @@ impl Run {
             .into_boxed_slice(),
             release_power_at: 0,
             release_power_sum: 0.0,
+            weight_sum_one: {
+                let mut s = 0.0;
+                for &w in &weight {
+                    s += w * 1.0;
+                }
+                s
+            },
             weight,
-            held: vec![1.0; lookahead].into_boxed_slice(),
+            held: vec![1.0; 2 * lookahead].into_boxed_slice(),
             held_at: 0,
-            slow_target: MinHold::new(1),
+            held_ones: lookahead,
             target: MinHold::new(window),
             slow: 1.0,
             line: vec![0.0; lookahead * channels].into_boxed_slice(),
             line_at: 0,
-            hist: vec![0.0; TAPS * channels].into_boxed_slice(),
+            hist: vec![0.0; 2 * TAPS * channels].into_boxed_slice(),
+            hist2: [[0.0; 2]; 2 * TAPS],
             hist_at: 0,
             input_gain: db(p.input_gain_db),
             output_gain: db(p.output_gain_db),
@@ -925,7 +1393,7 @@ impl Run {
     pub fn reset(&mut self) {
         self.held.iter_mut().for_each(|v| *v = 1.0);
         self.held_at = 0;
-        self.slow_target.reset();
+        self.held_ones = self.lookahead;
         self.target.reset();
         self.slow = 1.0;
         self.release_anchor = 0.0;
@@ -934,7 +1402,7 @@ impl Run {
         self.release_became_slow = false;
         self.release_decimate_1_at = 0;
         self.release_decimate_2_at = 0;
-        self.release_fir_state = [0.0; RELEASE_FIR_TAPS];
+        self.release_fir_state = [0.0; 2 * RELEASE_FIR_TAPS];
         self.release_fir_at = 0;
         self.release_hilbert = [[ReleaseBiquad::default(); 2]; 2];
         self.release_power.fill(0.0);
@@ -943,6 +1411,7 @@ impl Run {
         self.line.iter_mut().for_each(|v| *v = 0.0);
         self.line_at = 0;
         self.hist.iter_mut().for_each(|v| *v = 0.0);
+        self.hist2 = [[0.0; 2]; 2 * TAPS];
         self.hist_at = 0;
         if let Some(s) = &mut self.saturation {
             s.reset();
@@ -955,14 +1424,16 @@ impl Run {
     }
 
     /// Advances the linked release detector by one audio-rate sample.
+    #[inline]
     fn release_control(&mut self, linked: f32) {
-        self.release_fir_at = (self.release_fir_at + 1) % RELEASE_FIR_TAPS;
-        self.release_fir_state[self.release_fir_at] = linked;
+        let at = if self.release_fir_at == 0 { RELEASE_FIR_TAPS - 1 } else { self.release_fir_at - 1 };
+        self.release_fir_at = at;
+        self.release_fir_state[at] = linked;
+        self.release_fir_state[at + RELEASE_FIR_TAPS] = linked;
         if self.release_decimate_1_at == 0 {
             let mut filtered = 0.0f32;
-            for (i, tap) in RELEASE_FIR.iter().enumerate() {
-                filtered +=
-                    tap * self.release_fir_state[(self.release_fir_at + RELEASE_FIR_TAPS - i) % RELEASE_FIR_TAPS];
+            for (&tap, &hv) in RELEASE_FIR.iter().zip(&self.release_fir_state[at..at + RELEASE_FIR_TAPS]) {
+                filtered += tap * hv;
             }
 
             let mut quadrature = [filtered; 2];
@@ -981,7 +1452,8 @@ impl Run {
                 self.release_power_sum -= f64::from(self.release_power[self.release_power_at]);
                 self.release_power_sum += f64::from(value);
                 self.release_power[self.release_power_at] = value;
-                self.release_power_at = (self.release_power_at + 1) % self.release_power.len();
+                let next_at = self.release_power_at + 1;
+                self.release_power_at = if next_at == self.release_power.len() { 0 } else { next_at };
                 let level = (self.release_power_sum / self.release_power.len() as f64 + RELEASE_POWER_FLOOR) as f32;
                 if level > self.release_anchor * self.release_up {
                     self.release_anchor = level;
@@ -993,15 +1465,19 @@ impl Run {
                 self.fast_release_left = self.fast_release_left.saturating_sub(1);
                 self.release_became_slow = was_fast && !self.fast_release;
             }
-            self.release_decimate_2_at = (self.release_decimate_2_at + 1) % RELEASE_DECIMATE_2;
+            self.release_decimate_2_at =
+                if self.release_decimate_2_at + 1 == RELEASE_DECIMATE_2 { 0 } else { self.release_decimate_2_at + 1 };
         }
-        self.release_decimate_1_at = (self.release_decimate_1_at + 1) % RELEASE_DECIMATE_1;
+        self.release_decimate_1_at =
+            if self.release_decimate_1_at + 1 == RELEASE_DECIMATE_1 { 0 } else { self.release_decimate_1_at + 1 };
     }
 
     /// The linked gain for this frame, given the newest input frame.
+    #[inline]
     fn gain(&mut self, peak: f64) -> f64 {
         let t = if peak > self.ceiling { self.ceiling / peak } else { 1.0 };
-        let u = self.slow_target.push((t / self.floor).min(1.0)) as f32;
+        // `slow_target` has window 1, so its sliding minimum is always the input.
+        let u = (t / self.floor).min(1.0) as f32;
         if self.release_became_slow && u > 0.99 {
             // The native 10x/4x coefficient return is aligned to the start
             // of the look-ahead interval. Undo the fast-pole moves made over
@@ -1017,11 +1493,41 @@ impl Run {
         }
         let h = self.target.push(f64::from(self.slow) * t.max(self.floor));
         let l = self.lookahead;
-        self.held_at = (self.held_at + 1) % l;
-        self.held[self.held_at] = h;
+        let held_at = if self.held_at == 0 { l - 1 } else { self.held_at - 1 };
+        self.held_at = held_at;
+        self.held[held_at] = h;
+        self.held[held_at + l] = h;
+        if h.to_bits() == 1.0f64.to_bits() {
+            if self.held_ones < l {
+                self.held_ones += 1;
+            }
+            if self.held_ones == l {
+                return self.weight_sum_one.min(1.0);
+            }
+        } else {
+            self.held_ones = 0;
+        }
         let mut g = 0.0;
-        for (j, w) in self.weight.iter().enumerate() {
-            g += w * self.held[(self.held_at + l - j) % l];
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is mandatory on aarch64; `weight.len() == l` and `held_at + l <= 2 * l`.
+        unsafe {
+            use core::arch::aarch64::*;
+            let pw = self.weight.as_ptr();
+            let ph = self.held.as_ptr().add(held_at);
+            let mut j = 0;
+            while j + 2 <= l {
+                let prod = vmulq_f64(vld1q_f64(pw.add(j)), vld1q_f64(ph.add(j)));
+                g += vgetq_lane_f64::<0>(prod);
+                g += vgetq_lane_f64::<1>(prod);
+                j += 2;
+            }
+            if j < l {
+                g += *pw.add(j) * *ph.add(j);
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        for (&w, &hv) in self.weight.iter().zip(&self.held[held_at..held_at + l]) {
+            g += w * hv;
         }
         g.min(1.0)
     }
@@ -1059,9 +1565,13 @@ impl Run {
         // the previous block's drive and this block's (measured first)
         let (mut k_before, mut k_after, mut switch_os, mut switch_makeup) = (1.0, 1.0, 0, 0);
         if let Some(s) = &mut self.saturation {
-            for i in 0..n {
-                for c in 0..ch {
-                    s.measure(c, self.piece[c * DRIVE_BLOCK + i]);
+            if ch == 2 && self.channels == 2 {
+                s.measure_stereo(&self.piece, n);
+            } else {
+                for i in 0..n {
+                    for c in 0..ch {
+                        s.measure(c, self.piece[c * DRIVE_BLOCK + i]);
+                    }
                 }
             }
             k_before = s.k;
@@ -1073,11 +1583,89 @@ impl Run {
             }
         }
         let l = self.lookahead;
+        if ch == 2 && self.channels == 2 {
+            let mut sat_buf = [[0.0f64; 2]; DRIVE_BLOCK];
+            if let Some(s) = &mut self.saturation {
+                s.run_stereo_block(&self.piece, n, k_before, k_after, switch_os, switch_makeup, &mut sat_buf[..n]);
+            } else {
+                for (i, slot) in sat_buf.iter_mut().enumerate().take(n) {
+                    *slot = [self.piece[i], self.piece[DRIVE_BLOCK + i]];
+                }
+            }
+            for i in 0..n {
+                let x = sat_buf[i];
+                let hist_at = if self.hist_at == 0 { TAPS - 1 } else { self.hist_at - 1 };
+                self.hist_at = hist_at;
+                self.hist2[hist_at] = x;
+                self.hist2[hist_at + TAPS] = x;
+                let peak = if self.true_peak {
+                    #[cfg(target_arch = "aarch64")]
+                    // SAFETY: NEON is mandatory on aarch64; `hist_at + TAPS <= 2 * TAPS`.
+                    unsafe {
+                        use core::arch::aarch64::*;
+                        let ph = self.hist2.as_ptr().add(hist_at).cast::<f64>();
+                        let mut p0 = vdupq_n_f64(0.0);
+                        let mut p1 = vdupq_n_f64(0.0);
+                        let mut p2 = vdupq_n_f64(0.0);
+                        let mut p3 = vdupq_n_f64(0.0);
+                        for t in 0..TAPS {
+                            let hv = vld1q_f64(ph.add(2 * t));
+                            p0 = vaddq_f64(p0, vmulq_f64(vdupq_n_f64(BS1770_PHASES[0][t]), hv));
+                            p1 = vaddq_f64(p1, vmulq_f64(vdupq_n_f64(BS1770_PHASES[1][t]), hv));
+                            p2 = vaddq_f64(p2, vmulq_f64(vdupq_n_f64(BS1770_PHASES[2][t]), hv));
+                            p3 = vaddq_f64(p3, vmulq_f64(vdupq_n_f64(BS1770_PHASES[3][t]), hv));
+                        }
+                        let m01 = vmaxnmq_f64(vabsq_f64(p0), vabsq_f64(p1));
+                        let m23 = vmaxnmq_f64(vabsq_f64(p2), vabsq_f64(p3));
+                        let best = vmaxnmq_f64(m01, m23);
+                        let a0 = libm::fabs(x[0]).max(self.tp_scale * vgetq_lane_f64::<0>(best));
+                        let a1 = libm::fabs(x[1]).max(self.tp_scale * vgetq_lane_f64::<1>(best));
+                        a0.max(a1)
+                    }
+                    #[cfg(not(target_arch = "aarch64"))]
+                    {
+                        let win = &self.hist2[hist_at..hist_at + TAPS];
+                        let (mut p00, mut p10, mut p20, mut p30) = (0.0, 0.0, 0.0, 0.0);
+                        let (mut p01, mut p11, mut p21, mut p31) = (0.0, 0.0, 0.0, 0.0);
+                        for t in 0..TAPS {
+                            let h0 = win[t][0];
+                            let h1 = win[t][1];
+                            p00 += BS1770_PHASES[0][t] * h0;
+                            p10 += BS1770_PHASES[1][t] * h0;
+                            p20 += BS1770_PHASES[2][t] * h0;
+                            p30 += BS1770_PHASES[3][t] * h0;
+                            p01 += BS1770_PHASES[0][t] * h1;
+                            p11 += BS1770_PHASES[1][t] * h1;
+                            p21 += BS1770_PHASES[2][t] * h1;
+                            p31 += BS1770_PHASES[3][t] * h1;
+                        }
+                        let b0 = libm::fabs(p00).max(libm::fabs(p10)).max(libm::fabs(p20)).max(libm::fabs(p30));
+                        let b1 = libm::fabs(p01).max(libm::fabs(p11)).max(libm::fabs(p21)).max(libm::fabs(p31));
+                        libm::fabs(x[0]).max(self.tp_scale * b0).max(libm::fabs(x[1]).max(self.tp_scale * b1))
+                    }
+                } else {
+                    libm::fabs(x[0]).max(libm::fabs(x[1]))
+                };
+                let linked = (x[0] as f32) + (x[1] as f32);
+                self.release_control(linked);
+                let g = self.gain(peak);
+                let line_at = self.line_at;
+                let d0 = self.line[line_at];
+                let d1 = self.line[l + line_at];
+                self.line[line_at] = x[0] as f32;
+                self.line[l + line_at] = x[1] as f32;
+                bufs[0][at + i] = (f64::from(d0) * g * self.output_gain) as f32;
+                bufs[1][at + i] = (f64::from(d1) * g * self.output_gain) as f32;
+                self.line_at = if line_at + 1 == l { 0 } else { line_at + 1 };
+            }
+            return;
+        }
         for i in 0..n {
             let mut peak = 0.0f64;
             let mut linked = 0.0f32;
             let mut frame = [0.0f64; MAX_CHANNELS];
-            self.hist_at = (self.hist_at + 1) % TAPS;
+            let hist_at = if self.hist_at == 0 { TAPS - 1 } else { self.hist_at - 1 };
+            self.hist_at = hist_at;
             for (c, slot) in frame[..ch].iter_mut().enumerate() {
                 let mut x = self.piece[c * DRIVE_BLOCK + i];
                 if let Some(s) = &mut self.saturation {
@@ -1093,16 +1681,17 @@ impl Run {
                     }
                 }
                 *slot = x;
-                let hist = &mut self.hist[c * TAPS..(c + 1) * TAPS];
-                hist[self.hist_at] = x;
+                let hist = &mut self.hist[c * (2 * TAPS)..(c + 1) * (2 * TAPS)];
+                hist[hist_at] = x;
+                hist[hist_at + TAPS] = x;
                 let mut a = libm::fabs(x);
                 if self.true_peak {
+                    let win = &hist[hist_at..hist_at + TAPS];
                     let mut best = 0.0f64;
-                    for phase in 0..4 {
+                    for phase in &BS1770_PHASES {
                         let mut acc = 0.0;
-                        for t in 0..TAPS {
-                            let coef = if phase < 2 { BS1770[phase][t] } else { BS1770[3 - phase][TAPS - 1 - t] };
-                            acc += coef * hist[(self.hist_at + TAPS - t) % TAPS];
+                        for (&coef, &hv) in phase.iter().zip(win.iter()) {
+                            acc += coef * hv;
                         }
                         best = best.max(libm::fabs(acc));
                     }
@@ -1122,7 +1711,7 @@ impl Run {
                 self.line[slot] = frame[c] as f32;
                 b[at + i] = (f64::from(delayed) * g * self.output_gain) as f32;
             }
-            self.line_at = (self.line_at + 1) % l;
+            self.line_at = if self.line_at + 1 == l { 0 } else { self.line_at + 1 };
         }
     }
 }

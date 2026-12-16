@@ -133,12 +133,36 @@ impl Params {
     }
 }
 
+/// Pre-interleaved taps for one 2x2 FIR matrix: `t02[k] = [taps[0][k], taps[2][k]]`
+/// and `t13[k] = [taps[1][k], taps[3][k]]` for direct `float64x2_t` loads.
+struct PackedTaps {
+    t02: [[f64; 2]; MAX_TAPS],
+    t13: [[f64; 2]; MAX_TAPS],
+    count: usize,
+}
+
+impl PackedTaps {
+    fn from_params(p: &Params) -> Self {
+        let mut t02 = [[0.0; 2]; MAX_TAPS];
+        let mut t13 = [[0.0; 2]; MAX_TAPS];
+        for k in 0..p.count {
+            t02[k] = [p.taps[0][k], p.taps[2][k]];
+            t13[k] = [p.taps[1][k], p.taps[3][k]];
+        }
+        Self { t02, t13, count: p.count }
+    }
+}
+
 /// Allocation-free direct convolution.  Shipped filters are 96 taps; the
 /// bounded direct form is cheaper there than partition setup and has no block
 /// latency.  All storage is made with the runner.
 pub struct Run {
     params: Params,
-    history: [[f64; MAX_TAPS]; 2],
+    packed_main: PackedTaps,
+    packed_startup: Option<(Box<PackedTaps>, Box<PackedTaps>)>,
+    /// Double-buffered interleaved `[left, right]` history; newest at `pos`
+    /// moving backwards so `history[pos..pos + count]` is newest-to-oldest.
+    history: [[f64; 2]; 2 * MAX_TAPS],
     pos: usize,
     enabled: bool,
     phase: u8,
@@ -148,9 +172,16 @@ pub struct Run {
 
 impl Run {
     pub fn new(params: &Params, fs: f64, channels: usize) -> Self {
+        let packed_main = PackedTaps::from_params(params);
+        let packed_startup = params
+            .startup
+            .as_ref()
+            .map(|s| (Box::new(PackedTaps::from_params(&s.initial)), Box::new(PackedTaps::from_params(&s.restored))));
         Self {
             params: params.clone(),
-            history: [[0.0; MAX_TAPS]; 2],
+            packed_main,
+            packed_startup,
+            history: [[0.0; 2]; 2 * MAX_TAPS],
             pos: 0,
             phase: if params.startup.is_some() { 0 } else { 2 },
             fade_at: 0,
@@ -160,7 +191,7 @@ impl Run {
     }
 
     pub fn reset(&mut self) {
-        self.history = [[0.0; MAX_TAPS]; 2];
+        self.history = [[0.0; 2]; 2 * MAX_TAPS];
         self.pos = 0;
         // Reset realizes the restored controls immediately. A cached FIR
         // still waiting in the queue survives; an already installed one
@@ -206,17 +237,62 @@ impl Run {
             if self.phase == 1 {
                 self.cached_pending = false;
             }
+            if self.params.startup.is_none() || self.phase >= 2 {
+                let packed = if self.phase == 3 {
+                    self.packed_startup.as_ref().map_or(&self.packed_main, |(_, r)| r.as_ref())
+                } else {
+                    &self.packed_main
+                };
+                let len = end - start;
+                let count = packed.count;
+                let tail = MAX_TAPS - 1;
+                let mut xbuf = [[0.0f64; 2]; MAX_TAPS + 512];
+                for j in 0..tail {
+                    xbuf[tail - 1 - j] = self.history[self.pos + j];
+                }
+                for i in 0..len {
+                    let x0 = if left[start + i].is_finite() { left[start + i] as f64 } else { 0.0 };
+                    let x1 = if right[start + i].is_finite() { right[start + i] as f64 } else { 0.0 };
+                    xbuf[tail + i] = [x0, x1];
+                }
+                let total = tail + len;
+                let keep = MAX_TAPS.min(total);
+                self.pos = 0;
+                for j in 0..keep {
+                    let v = xbuf[total - 1 - j];
+                    self.history[j] = v;
+                    self.history[j + MAX_TAPS] = v;
+                }
+                let mut i = 0;
+                while i + 4 <= len {
+                    let ys = Self::convolve4(packed, &xbuf, tail + i, count);
+                    for m in 0..4 {
+                        left[start + i + m] = finite_f32(ys[m][0]);
+                        right[start + i + m] = finite_f32(ys[m][1]);
+                    }
+                    i += 4;
+                }
+                while i < len {
+                    let y = Self::convolve1(packed, &xbuf, tail + i, count);
+                    left[start + i] = finite_f32(y[0]);
+                    right[start + i] = finite_f32(y[1]);
+                    i += 1;
+                }
+                continue;
+            }
             for frame in start..end {
                 let x0 = if left[frame].is_finite() { left[frame] as f64 } else { 0.0 };
                 let x1 = if right[frame].is_finite() { right[frame] as f64 } else { 0.0 };
-                self.history[0][self.pos] = x0;
-                self.history[1][self.pos] = x1;
-                let y = if let Some(startup) = &self.params.startup {
+                let pos = if self.pos == 0 { MAX_TAPS - 1 } else { self.pos - 1 };
+                self.pos = pos;
+                self.history[pos] = [x0, x1];
+                self.history[pos + MAX_TAPS] = [x0, x1];
+                let y = if let (Some(startup), Some((init_t, rest_t))) = (&self.params.startup, &self.packed_startup) {
                     let (from, to) = match self.phase {
-                        0 => (&*startup.initial, &*startup.restored),
-                        1 => (&*startup.restored, &self.params),
-                        3 => (&*startup.restored, &*startup.restored),
-                        _ => (&self.params, &self.params),
+                        0 => (init_t.as_ref(), rest_t.as_ref()),
+                        1 => (rest_t.as_ref(), &self.packed_main),
+                        3 => (rest_t.as_ref(), rest_t.as_ref()),
+                        _ => (&self.packed_main, &self.packed_main),
                     };
                     let a = self.convolve(from);
                     if self.phase < 2 {
@@ -228,23 +304,139 @@ impl Run {
                         a
                     }
                 } else {
-                    self.convolve(&self.params)
+                    self.convolve(&self.packed_main)
                 };
                 left[frame] = finite_f32(y[0]);
                 right[frame] = finite_f32(y[1]);
-                self.pos = (self.pos + 1) % MAX_TAPS;
             }
         }
     }
 
-    fn convolve(&self, params: &Params) -> [f64; 2] {
-        let mut y = [0.0; 2];
-        for k in 0..params.count {
-            let at = (self.pos + MAX_TAPS - k) % MAX_TAPS;
-            y[0] += params.taps[0][k] * self.history[0][at] + params.taps[1][k] * self.history[1][at];
-            y[1] += params.taps[2][k] * self.history[0][at] + params.taps[3][k] * self.history[1][at];
+    #[inline]
+    fn convolve4(packed: &PackedTaps, xbuf: &[[f64; 2]], base: usize, count: usize) -> [[f64; 2]; 4] {
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is mandatory on aarch64; `base >= count - 1` and `base + 3 < xbuf.len()`.
+        unsafe {
+            use core::arch::aarch64::*;
+            let p02 = packed.t02.as_ptr().cast::<f64>();
+            let p13 = packed.t13.as_ptr().cast::<f64>();
+            let px = xbuf.as_ptr().cast::<f64>();
+            let mut a0 = vdupq_n_f64(0.0);
+            let mut a1 = vdupq_n_f64(0.0);
+            let mut a2 = vdupq_n_f64(0.0);
+            let mut a3 = vdupq_n_f64(0.0);
+            for k in 0..count {
+                let c02 = vld1q_f64(p02.add(2 * k));
+                let c13 = vld1q_f64(p13.add(2 * k));
+                let idx = base - k;
+                let h0 = vld1q_f64(px.add(2 * idx));
+                let h1 = vld1q_f64(px.add(2 * (idx + 1)));
+                let h2 = vld1q_f64(px.add(2 * (idx + 2)));
+                let h3 = vld1q_f64(px.add(2 * (idx + 3)));
+                a0 = vaddq_f64(
+                    a0,
+                    vaddq_f64(vmulq_f64(c02, vdupq_laneq_f64::<0>(h0)), vmulq_f64(c13, vdupq_laneq_f64::<1>(h0))),
+                );
+                a1 = vaddq_f64(
+                    a1,
+                    vaddq_f64(vmulq_f64(c02, vdupq_laneq_f64::<0>(h1)), vmulq_f64(c13, vdupq_laneq_f64::<1>(h1))),
+                );
+                a2 = vaddq_f64(
+                    a2,
+                    vaddq_f64(vmulq_f64(c02, vdupq_laneq_f64::<0>(h2)), vmulq_f64(c13, vdupq_laneq_f64::<1>(h2))),
+                );
+                a3 = vaddq_f64(
+                    a3,
+                    vaddq_f64(vmulq_f64(c02, vdupq_laneq_f64::<0>(h3)), vmulq_f64(c13, vdupq_laneq_f64::<1>(h3))),
+                );
+            }
+            let mut ys = [[0.0f64; 2]; 4];
+            vst1q_f64(ys[0].as_mut_ptr(), a0);
+            vst1q_f64(ys[1].as_mut_ptr(), a1);
+            vst1q_f64(ys[2].as_mut_ptr(), a2);
+            vst1q_f64(ys[3].as_mut_ptr(), a3);
+            ys
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let mut ys = [[0.0f64; 2]; 4];
+            for k in 0..count {
+                let c02 = packed.t02[k];
+                let c13 = packed.t13[k];
+                let idx = base - k;
+                for m in 0..4 {
+                    let h = xbuf[idx + m];
+                    ys[m][0] += c02[0] * h[0] + c13[0] * h[1];
+                    ys[m][1] += c02[1] * h[0] + c13[1] * h[1];
+                }
+            }
+            ys
+        }
+    }
+
+    #[inline]
+    fn convolve1(packed: &PackedTaps, xbuf: &[[f64; 2]], base: usize, count: usize) -> [f64; 2] {
+        let mut y = [0.0f64; 2];
+        for k in 0..count {
+            let h = xbuf[base - k];
+            let c02 = packed.t02[k];
+            let c13 = packed.t13[k];
+            y[0] += c02[0] * h[0] + c13[0] * h[1];
+            y[1] += c02[1] * h[0] + c13[1] * h[1];
         }
         y
+    }
+
+    #[inline]
+    fn convolve(&self, packed: &PackedTaps) -> [f64; 2] {
+        let count = packed.count;
+        let hist = &self.history[self.pos..self.pos + count];
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is mandatory on aarch64; `count <= MAX_TAPS` and `hist.len() == count`.
+        unsafe {
+            use core::arch::aarch64::*;
+            let p02 = packed.t02.as_ptr().cast::<f64>();
+            let p13 = packed.t13.as_ptr().cast::<f64>();
+            let ph = hist.as_ptr().cast::<f64>();
+            let mut acc = vdupq_n_f64(0.0);
+            let mut k = 0;
+            while k + 2 <= count {
+                let ha = vld1q_f64(ph.add(2 * k));
+                let hb = vld1q_f64(ph.add(2 * k + 2));
+                let ta = vaddq_f64(
+                    vmulq_f64(vld1q_f64(p02.add(2 * k)), vdupq_laneq_f64::<0>(ha)),
+                    vmulq_f64(vld1q_f64(p13.add(2 * k)), vdupq_laneq_f64::<1>(ha)),
+                );
+                let tb = vaddq_f64(
+                    vmulq_f64(vld1q_f64(p02.add(2 * k + 2)), vdupq_laneq_f64::<0>(hb)),
+                    vmulq_f64(vld1q_f64(p13.add(2 * k + 2)), vdupq_laneq_f64::<1>(hb)),
+                );
+                acc = vaddq_f64(vaddq_f64(acc, ta), tb);
+                k += 2;
+            }
+            if k < count {
+                let h = vld1q_f64(ph.add(2 * k));
+                let t = vaddq_f64(
+                    vmulq_f64(vld1q_f64(p02.add(2 * k)), vdupq_laneq_f64::<0>(h)),
+                    vmulq_f64(vld1q_f64(p13.add(2 * k)), vdupq_laneq_f64::<1>(h)),
+                );
+                acc = vaddq_f64(acc, t);
+            }
+            let mut y = [0.0f64; 2];
+            vst1q_f64(y.as_mut_ptr(), acc);
+            y
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let mut y = [0.0; 2];
+            for (k, &h) in hist.iter().enumerate().take(count) {
+                let c02 = packed.t02[k];
+                let c13 = packed.t13[k];
+                y[0] += c02[0] * h[0] + c13[0] * h[1];
+                y[1] += c02[1] * h[0] + c13[1] * h[1];
+            }
+            y
+        }
     }
 }
 

@@ -889,13 +889,15 @@ impl Run {
         }
         self.lp.run(&mut self.mono[..frames]);
         let mut n = 0;
+        let stride = self.stride;
         for i in 0..frames {
             if self.phase == 0 && n < self.picked.len() {
                 self.picked[n] = self.mono[i];
                 self.at[n] = i;
                 n += 1;
             }
-            self.phase = (self.phase + 1) % self.stride;
+            let next_phase = self.phase + 1;
+            self.phase = if next_phase == stride { 0 } else { next_phase };
         }
         self.selected(n);
         self.mono[..frames].fill(0.0);
