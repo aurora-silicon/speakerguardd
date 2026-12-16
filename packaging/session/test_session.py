@@ -1346,6 +1346,23 @@ class Generated(unittest.TestCase):
                 self.assertNotIn(gen.SPEAKER_LOOP_NAME, mic, m)
                 self.assertNotIn(gen.SPEAKER_LOOP_CLASS, mic, m)
 
+    def test_every_speaker_node_holds_the_amps_quantum_from_the_first_frame(self):
+        # #417: a node held at the PCM rate but not at its quantum lets the
+        # pre-grant driver run at a client's quantum (2048 for pw-cat), and
+        # the handoff to the amps' sink at QUANTUM drops the rest of the
+        # first buffer: the opening of a sound after idle.
+        for m in MACHINES:
+            with open(os.path.join(HERE, "..", "pipewire", f"sgv2-{m}.conf")) as f:
+                conf = f.read()
+            props = re.findall(r"(?:args|capture\.props|playback\.props) = \{(.*?)\n\s*\}", conf, re.S)
+            held = [b for b in props if "node.force-rate" in b]
+            self.assertGreaterEqual(len(held), 3, m)
+            for b in held:
+                name = re.search(r'node\.name\s*=\s*"([^"]+)"', b)
+                q = re.search(r"node\.force-quantum\s*=\s*(\d+)", b)
+                self.assertIsNotNone(q, f"{m}: {name and name.group(1)} forces the rate but not the quantum")
+                self.assertEqual(int(q.group(1)), gen.QUANTUM, m)
+
     def test_generated_files_are_current(self):
         import subprocess
         import sys
