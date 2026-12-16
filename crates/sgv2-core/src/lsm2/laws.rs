@@ -658,8 +658,9 @@ fn waterfill_step(
 /// but a sample whose fixed term (residual, ignored or pinned bands) is
 /// already past its limit can never be fixed, and two such samples whose
 /// bands have opposite signs keep trading tiny cuts towards zero forever
-/// (with `floor == 0` nothing pins). Clean input settles in at most 6
-/// passes on the lsm2 suite; 64 leaves a wide margin and bounds the RT cost.
+/// (with `floor == 0` nothing pins). Input within full scale settles in at
+/// most 7 passes (lsm2 suites, randomized clean cases); float input above
+/// full scale can need more. 64 leaves a wide margin and bounds the RT cost.
 const VELOCITY_SOLVE_PASSES: u32 = 64;
 
 #[allow(clippy::too_many_arguments)]
@@ -673,6 +674,7 @@ fn velocity_band_gains_inner(
     seed: [f32; 5],
     floor: f32,
     min_limit: f32,
+    max_passes: u32,
     limit_at: impl Fn(usize) -> f32,
 ) -> [f32; 5] {
     let mut g = seed;
@@ -708,7 +710,7 @@ fn velocity_band_gains_inner(
         if (0..5).all(|k| !is_active(k) || pinned[k]) {
             break;
         }
-        if passes == VELOCITY_SOLVE_PASSES {
+        if passes == max_passes {
             // Not settled: take the lowest gains the solve could ever reach
             // (active cuts stop at `floor`, or at zero without one), so the
             // bound never protects less than letting the loop run on.
@@ -907,7 +909,7 @@ pub fn velocity_band_gains(
     seed: [f32; 5],
     floor: f32,
 ) -> [f32; 5] {
-    velocity_band_gains_inner(vb, resid, first, None, s, active, seed, floor, vlim, |_| vlim)
+    velocity_band_gains_inner(vb, resid, first, None, s, active, seed, floor, vlim, VELOCITY_SOLVE_PASSES, |_| vlim)
 }
 
 /// Signed velocity allocation against the retained full-band bound. The
@@ -987,7 +989,19 @@ fn velocity_band_gains_with_limits(
     min_limit: f32,
     limit_at: impl Fn(usize) -> f32,
 ) -> [f32; 5] {
-    velocity_band_gains_inner(vb, resid, first, Some(room_floor), s, active, seed, floor, min_limit, limit_at)
+    velocity_band_gains_inner(
+        vb,
+        resid,
+        first,
+        Some(room_floor),
+        s,
+        active,
+        seed,
+        floor,
+        min_limit,
+        VELOCITY_SOLVE_PASSES,
+        limit_at,
+    )
 }
 
 /// A fast band gain (residuals 5.1, decision-local): at every decision the
@@ -2539,6 +2553,36 @@ mod tests {
             assert_eq!(got_win[0], 0.25, "win carry={carry:?}: {got_win:?}");
             assert_eq!(got_win[1], 1.0, "win carry={carry:?}: {got_win:?}");
         }
+    }
+
+    /// At the pass bound the active, unpinned bands take the lowest gain the
+    /// solve could reach: `floor` with one, zero without. Inactive and
+    /// pinned bands keep their gains, and no gain is ever raised.
+    #[test]
+    fn the_velocity_pass_bound_takes_the_floor() {
+        let vb: [Vec<f32>; 5] = core::array::from_fn(|k| vec![0.3 + 0.1 * k as f32, -0.2, 0.5]);
+        let resid = [0.9f32, -0.8, 0.7];
+        let seed = [1.0, 0.8, 0.2, 0.6, 1.0];
+        for (floor, want) in [(0.25f32, [1.0, 0.25, 0.2, 0.25, 1.0]), (0.0, [1.0, 0.0, 0.0, 0.0, 1.0])] {
+            let got = velocity_band_gains_inner(&vb, &resid, 0, Some(0.0), 1.0, (1, 4), seed, floor, 0.1, 0, |_| 0.1);
+            assert_eq!(got, want, "floor {floor}");
+            assert!(got.iter().zip(seed).all(|(g, s)| *g <= s));
+        }
+        // the shipped bound leaves a solve that settles untouched
+        let quiet = velocity_band_gains_inner(
+            &vb,
+            &[],
+            0,
+            Some(0.0),
+            1.0,
+            (1, 4),
+            seed,
+            0.25,
+            10.0,
+            VELOCITY_SOLVE_PASSES,
+            |_| 10.0,
+        );
+        assert_eq!(quiet, seed);
     }
 
     #[test]
