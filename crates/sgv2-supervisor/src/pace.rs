@@ -1,18 +1,18 @@
 //! How fast the supervisor looks while nothing plays.
 //!
-//! With a stream playing, the loop ticks every 10 ms and its two pollers
-//! (the speaker PCM's `/proc` status and the session helper's liveness)
-//! every millisecond, so a fault releases the grant within a poll. With
+//! With a stream playing, the loop ticks every 10 ms, the speaker PCM's
+//! `/proc` poller runs every millisecond (so a fault releases the grant within
+//! a poll), and the session helper's liveness checker runs every 10 ms. With
 //! nothing playing there is no grant to release: the kernel holds the amps
 //! at its floor and refuses every start. Polling at full rate then only
-//! costs power (about 2 x 1000 wakeups a second from the pollers alone),
+//! costs power (over 1,100 wakeups a second from the pollers alone),
 //! while macOS stops its speaker engine shortly after the last client.
 //!
 //! So once the path has been quiet (no grant, no demand in the helper's
 //! report) for [`IDLE_AFTER_NS`], the supervisor goes idle: the pollers run
 //! every [`IDLE_POLL_NS`] and the loop every [`IDLE_TICK_NS`], or at once
 //! when the helper renames a new report into place or the PCM reader sees
-//! a change, and the loop drops its frequency floor. Every check keeps running at that pace (hard amp faults still
+//! a change. Every check keeps running at that pace (hard amp faults still
 //! latch, the kernel-side checks still gate the next grant).
 //!
 //! Leaving idle is the first thing a demand does. The tick that sees a

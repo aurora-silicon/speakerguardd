@@ -463,27 +463,29 @@ fn run_chunk(instance: &mut Instance, page: Option<&page::EnginePage>, off: usiz
     let mut sense = [empty; MAX_SENSE];
     // A missing program port: every connected output gets the 20 dB
     // fail-safe of its own input (silence without one), never a stale
-    // buffer, and the call still reports and beats.
+    // buffer, and the call still reports and beats. Copy every connected
+    // input into private storage before writing any output so in-place
+    // and crossed buffers match distinct buffers at every chunk offset.
     if (0..2 * n).any(|p| instance.ports[p].is_null()) {
         for c in 0..n {
-            let (i, o) = (at(&instance.ports, c, off), at(&instance.ports, n + c, off));
+            let i = at(&instance.ports, c, off);
+            if !i.is_null() {
+                // SAFETY: connected audio ports hold `frames` samples; read before any write.
+                let src = unsafe { core::slice::from_raw_parts(i, frames) };
+                instance.scratch[c][..frames].copy_from_slice(src);
+            }
+        }
+        for c in 0..n {
+            let o = at(&instance.ports, n + c, off);
             if o.is_null() {
                 continue;
             }
-            // Raw pointers only: `i` may be `o` itself (in place, each
-            // sample read before it is written); another channel's input
-            // aliasing this output is muted instead.
-            let cross = (0..n).any(|k| k != c && core::ptr::eq(instance.ports[k], o));
-            for k in 0..frames {
-                // SAFETY: connected audio ports hold `frames` samples.
-                unsafe {
-                    let y = if i.is_null() || cross {
-                        0.0
-                    } else {
-                        sgv2_core::dsp::bound1(*i.add(k)) * sgv2_core::FAILSAFE_GAIN
-                    };
-                    *o.add(k) = y;
-                }
+            let has_in = !instance.ports[c].is_null();
+            for (k, &sample) in instance.scratch[c][..frames].iter().enumerate() {
+                let y = if has_in { sgv2_core::dsp::bound1(sample) * sgv2_core::FAILSAFE_GAIN } else { 0.0 };
+                // SAFETY: connected output ports hold `frames` samples; raw writes
+                // avoid creating aliasing `&mut` references when two outputs share a buffer.
+                unsafe { *o.add(k) = y };
             }
         }
         finish_call(instance, page, frames, Health(Health::FAILSAFE | Health::CHANNEL_MISMATCH));

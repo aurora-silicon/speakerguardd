@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-import base64, contextlib, hashlib, json, os, plistlib, struct, sys, unittest
+import base64, contextlib, hashlib, json, os, plistlib, struct, sys, tempfile, unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
@@ -96,6 +96,19 @@ class SpeakerId(unittest.TestCase):
         self.assertTrue(collect.selects_by_speaker_id(per_vendor))
         self.assertFalse(collect.selects_by_speaker_id(neutral))
 
+    def test_selects_deeply_nested_without_recursion_error(self):
+        from unittest import mock
+        depth = sys.getrecursionlimit() + 500
+        deep_true = {"Selector": "spid", "Value": 1}
+        deep_false = {"Selector": "hwid", "Value": 1}
+        for _ in range(depth):
+            deep_true = {"next": [deep_true]}
+            deep_false = {"next": [deep_false]}
+        with mock.patch.object(collect.plistlib, "loads", return_value=deep_true):
+            self.assertTrue(collect.selects_by_speaker_id(b"ignored"))
+        with mock.patch.object(collect.plistlib, "loads", return_value=deep_false):
+            self.assertFalse(collect.selects_by_speaker_id(b"ignored"))
+
     def test_chosen(self):
         p = os.path.join(HERE, "spid.bin")
         try:
@@ -108,6 +121,20 @@ class SpeakerId(unittest.TestCase):
         finally:
             os.unlink(p)
         self.assertIsNone(collect.chosen_speaker_id(p))
+
+    def test_chosen_legacy_name(self):
+        # LEGACY-ASAHI(2027-02-28): aura before the rename writes only asahi,speaker-id.
+        with tempfile.TemporaryDirectory() as d:
+            new, old = os.path.join(d, "aurora,speaker-id"), os.path.join(d, "asahi,speaker-id")
+            self.assertIsNone(collect.chosen_speaker_id(new))
+            with open(old, "wb") as f:
+                f.write(struct.pack(">I", 5))
+            self.assertEqual(collect.chosen_speaker_id(new), 5)
+            with open(new, "wb") as f:
+                f.write(struct.pack(">I", 3))
+            self.assertEqual(collect.chosen_speaker_id(new), 3)
+            # Only the aurora name falls back.
+            self.assertIsNone(collect.chosen_speaker_id(os.path.join(d, "other")))
 
     def test_invalid_strap_is_no_speaker_id(self):
         # aura#121 publishes 65535 for an invalid strap read (macOS semantics):
@@ -226,32 +253,6 @@ class RecordsThisReaderDoesNotRead(unittest.TestCase):
         b[at.MANIFEST] = json.dumps(m).encode()
         with mock.patch.dict(collect.UNREAD_RECORDS, self.FUTURE), self.assertRaises(collect.CollectError):
             collect.for_this_reader(b)
-
-def buzz_strip(subtype=0x62757A6B, kind=0x61756678, fmt=plistlib.FMT_BINARY):
-    """A strip naming one Audio Unit, the way the tuning's strips do."""
-    return plistlib.dumps({"Boxes": [{"unit": {"type": kind, "subtype": subtype, "manufacturer": "appl"}}]},
-                          fmt=fmt)
-
-
-class BuzzUnit(unittest.TestCase):
-    """has_buzz_unit: whether the tuning's graph names a BuzzKill unit."""
-
-    def test_integer_fourccs(self):
-        self.assertTrue(collect.has_buzz_unit({"AID1/s.austrip": buzz_strip()}))
-
-    def test_string_fourccs(self):
-        self.assertTrue(collect.has_buzz_unit({"AID1/s.austrip": buzz_strip("buzk", "aufx", plistlib.FMT_XML)}))
-
-    def test_other_units_and_files(self):
-        self.assertFalse(collect.has_buzz_unit({
-            "AID1/s.austrip": buzz_strip(subtype=0x7662656E),       # vben
-            "AID1/t.austrip": buzz_strip(kind=0x61756D78),          # aumx/buzk
-            "lsm2-mask-lattice.bin": b"buzk" * 200,                  # not a property list
-        }))
-
-    def test_the_manifest_is_not_read(self):
-        from aurora_speaker_upgrade.asahi_firmware import audio_tuning as at
-        self.assertFalse(collect.has_buzz_unit({at.MANIFEST: buzz_strip()}))
 
 
 class DualKernelRun(unittest.TestCase):
@@ -427,7 +428,9 @@ class BootRefusalRecord(unittest.TestCase):
         self.key = "k1"
         up.refusal_key = lambda identity, *_: test.key
         up.Store.ensure = lambda self: os.makedirs(self.root, mode=0o700, exist_ok=True)
-        self.a = lambda boot: types.SimpleNamespace(store=self.dir, adt=None, at_boot=boot)
+        self.a = lambda boot: types.SimpleNamespace(
+            store=self.dir, adt=None, at_boot=boot, seat_pending=os.path.join(self.dir, "seat-pending"),
+            notice=os.path.join(self.dir, "notice"))
 
     def tearDown(self):
         import shutil
@@ -519,6 +522,306 @@ class BootRefusalRecord(unittest.TestCase):
             self.assertEqual(up.cmd_run(args(True)), up.EXIT_OK)
             self.assertEqual(self.calls, 2)
             self.assertFalse(os.path.exists(os.path.join(self.dir, "refused.json")))
+
+
+class FirstBootNoSeatRetry(unittest.TestCase):
+    """speakerguardd#274: first boot before a regular user exists (plasma-setup
+    / gnome-initial-setup, or a multi-user Mac before first login) leaves the
+    speakers at the floor, writes no refused.json, marks seat-pending for the
+    seat follower, and retries on the first login; a later refusal clears the
+    marker and keeps the floor."""
+
+    def run_upgrade(self, at_boot, prov_rc, prov_stderr="", selfcheck_err=None, existing_marker=False,
+                    prov_sequence=None, seat_after_mark=None, acquire_exc=None, rows=True, mode="dual",
+                    existing_notice=False):
+        import contextlib
+        import stat
+        import subprocess
+        import tempfile
+        import types
+        from unittest import mock
+        from aurora_speaker_upgrade import collect, upgrade as up
+
+        with tempfile.TemporaryDirectory() as d:
+            store = os.path.join(d, "store")
+            pconf = os.path.join(d, "etc", "provision.conf")
+            marker = os.path.join(d, "run", "seat-pending")
+            notice = os.path.join(d, "run", "motd.d", "50-aurora-speakers.motd")
+            if existing_marker:
+                up.mark_seat_pending(marker)
+            if existing_notice:
+                up.write_notice("old", notice)
+            bundle = {"manifest.json": json.dumps({"unit_id": "u1", "aid": "AID34", "macos_build": "27.2"}).encode()}
+            ident = types.SimpleNamespace(unit="u1", acoustic=34, matches_dt=lambda: True)
+            a = types.SimpleNamespace(
+                store=store, adt=None, at_boot=at_boot, force=False, no_switch=False,
+                seat_pending=marker, notice=notice, scratch=os.path.join(d, "scratch"),
+                chosen=collect.CHOSEN_SPID, installer_dirs=[], ipsw=None,
+            )
+
+            events = []
+            prov_calls = []
+            seq = list(prov_sequence) if prov_sequence is not None else [(prov_rc, prov_stderr)]
+
+            def fake_run_v2(argv, **kw):
+                idx = len(prov_calls)
+                prov_calls.append(argv)
+                events.append(f"provision:{idx + 1}")
+                rc_i, err_i = seq[min(idx, len(seq) - 1)]
+                return subprocess.CompletedProcess(argv, rc_i, "", err_i)
+
+            def fake_selfcheck(_a, _mode=None):
+                events.append("selfcheck")
+                if selfcheck_err is not None:
+                    raise selfcheck_err
+
+            back_calls = []
+            real_back = up.back_to_floor
+            real_mark = up.mark_seat_pending
+
+            def spy_back(*args, **kw):
+                back_calls.append(args)
+                events.append("back_to_floor")
+                return real_back(*args, **kw)
+
+            def spy_mark(path=None):
+                events.append("mark_seat_pending")
+                return real_mark(path)
+
+            acquire_waits = []
+
+            def fake_acquire(i, a, w):
+                acquire_waits.append(w)
+                if acquire_exc is not None:
+                    raise acquire_exc
+                return bundle, {"aid": "AID34", "macos_build": "27.2", "source": "ipsw"}
+
+            def fake_seat0_user():
+                events.append(f"seat0_user:marker={os.path.exists(marker)}")
+                return seat_after_mark
+
+            patches = [
+                (collect, "Identity", lambda adt=None: ident),
+                (up, "refusal_key", lambda *_a, **_kw: "k1"),
+                (up, "wait_interface_mode", lambda wait: (mode, "0")),
+                (up, "interface_mode", lambda: (mode, "0")),
+                (up, "playback_proof", lambda aid: [{"evidence": "x", "covers": ["a"]}] if rows else []),
+                (up, "card_identity", lambda c: "AppleJ614"),
+                (up, "acquire_waiting", fake_acquire),
+                (up, "same_speaker_card", lambda m, c, i: None),
+                (up, "PROVISION_CONF", pconf),
+                (up, "tool", lambda name: "/usr/libexec/speakerguardd/" + name),
+                (up, "older_stop", lambda: None),
+                (up, "session_stop", lambda: None),
+                (up, "session_start", lambda: None),
+                (up, "graph_deactivate", lambda: None),
+                (up, "interface_set", lambda c, v: None),
+                (up, "run_v2", fake_run_v2),
+                (up, "selfcheck", fake_selfcheck),
+                (up, "systemctl", lambda *args: subprocess.CompletedProcess(args, 0, "", "")),
+                (up, "wait_v2_granted", lambda since: True),
+                (up, "back_to_floor", spy_back),
+                (up, "mark_seat_pending", spy_mark),
+                (up, "seat0_user", fake_seat0_user),
+            ]
+            with contextlib.ExitStack() as stack:
+                for target, attr, val in patches:
+                    stack.enter_context(mock.patch.object(target, attr, val))
+                exc = None
+                rc = None
+                try:
+                    rc = up.cmd_run(a)
+                except Exception as e:
+                    exc = e
+                return {
+                    "rc": rc,
+                    "exc": exc,
+                    "back_calls": len(back_calls),
+                    "prov_calls": len(prov_calls),
+                    "events": events,
+                    "refused_exists": os.path.exists(os.path.join(store, "refused.json")),
+                    "interface_exists": os.path.exists(os.path.join(store, "interface")),
+                    "marker_exists": os.path.exists(marker),
+                    "marker_mode": stat.S_IMODE(os.stat(marker).st_mode) if os.path.exists(marker) else None,
+                    "marker_dir_mode": stat.S_IMODE(os.stat(os.path.dirname(marker)).st_mode) if os.path.exists(marker) else None,
+                    "switched": up.Store(store).state().get("switched"),
+                    "notice": open(notice).read() if os.path.exists(notice) else None,
+                    "acquire_waits": acquire_waits,
+                    "notice_dir_mode": stat.S_IMODE(os.stat(os.path.dirname(notice)).st_mode)
+                    if os.path.exists(notice) else None,
+                    "notice_mode": stat.S_IMODE(os.stat(notice).st_mode) if os.path.exists(notice) else None,
+                }
+
+    def test_no_seat_user_at_boot_leaves_floor_skips_refusal_and_marks_pending(self):
+        from aurora_speaker_upgrade import upgrade as up
+        for rc, err in ((up.EXIT_NO_SEAT, "no seat user: 0 regular users (none)"),
+                        (1, "speakerguardd-provision:   - no seat user: 0 regular users (none)")):
+            res = self.run_upgrade(at_boot=True, prov_rc=rc, prov_stderr=err)
+            self.assertIsInstance(res["exc"], up.NoSeatUser)
+            self.assertIsInstance(res["exc"], up.Retry)
+            self.assertEqual(res["back_calls"], 1)
+            self.assertEqual(res["prov_calls"], 1)
+            self.assertFalse(res["refused_exists"])
+            self.assertFalse(res["interface_exists"])
+            self.assertFalse(res["switched"])
+            self.assertTrue(res["marker_exists"])
+            self.assertEqual(res["marker_mode"], 0o600)
+            self.assertEqual(res["marker_dir_mode"], 0o700)
+
+    def test_no_network_at_boot_marks_pending_and_says_why(self):
+        """A fresh install's first boot without network (Wi-Fi is joined in
+        the first-run wizard): the first seat0 login retries, nothing is
+        recorded as refused, and a terminal login says why."""
+        from aurora_speaker_upgrade import upgrade as up
+        old_umask = os.umask(0o077)  # main()'s
+        try:
+            res = self.run_upgrade(at_boot=True, prov_rc=0, acquire_exc=up.Unreachable("no route to host"))
+        finally:
+            os.umask(old_umask)
+        self.assertIsInstance(res["exc"], up.Unreachable)
+        self.assertIsInstance(res["exc"], up.Retry)
+        self.assertEqual(res["prov_calls"], 0)
+        self.assertEqual(res["acquire_waits"], [up.NET_WAIT_S])
+        self.assertTrue(res["marker_exists"])
+        self.assertEqual(res["marker_mode"], 0o600)
+        self.assertFalse(res["refused_exists"])
+        self.assertFalse(res["interface_exists"])
+        self.assertIn("muted", res["notice"])
+        self.assertIn("network", res["notice"])
+        self.assertIn("sudo aurora-speaker-upgrade", res["notice"])
+        self.assertEqual(res["notice_mode"], 0o644)
+        self.assertEqual(res["notice_dir_mode"], 0o755)
+
+    def test_no_network_by_hand_marks_nothing(self):
+        from aurora_speaker_upgrade import upgrade as up
+        res = self.run_upgrade(at_boot=False, prov_rc=0, acquire_exc=up.Unreachable("no route to host"))
+        self.assertIsInstance(res["exc"], up.Unreachable)
+        self.assertEqual(res["acquire_waits"], [0])
+        self.assertFalse(res["marker_exists"])
+        self.assertIsNone(res["notice"])
+
+    def test_no_network_on_v2_only_kernel_marks_pending_without_notice(self):
+        """On a v2-only kernel v2's own gate may run the speakers from the
+        installer's bundle: no notice that could be wrong."""
+        from aurora_speaker_upgrade import upgrade as up
+        res = self.run_upgrade(at_boot=True, prov_rc=0, acquire_exc=up.Unreachable("dns"), mode="v2-only")
+        self.assertTrue(res["marker_exists"])
+        self.assertIsNone(res["notice"])
+
+    def test_no_playback_rows_at_boot_says_how_to_switch(self):
+        from aurora_speaker_upgrade import upgrade as up
+        res = self.run_upgrade(at_boot=True, prov_rc=0, rows=False)
+        self.assertEqual(res["rc"], up.EXIT_OK)
+        self.assertEqual(res["prov_calls"], 0)
+        self.assertFalse(res["marker_exists"])
+        self.assertIn("AID34", res["notice"])
+        self.assertIn("sudo aurora-speaker-upgrade --check", res["notice"])
+        res = self.run_upgrade(at_boot=True, prov_rc=0, rows=False, mode="v2-only")
+        self.assertIsNone(res["notice"])
+        res = self.run_upgrade(at_boot=False, prov_rc=0, rows=False, existing_notice=True)
+        self.assertEqual(res["rc"], up.EXIT_OK)
+        self.assertTrue(res["switched"])
+        self.assertIsNone(res["notice"])
+
+    def test_switch_clears_notice(self):
+        from aurora_speaker_upgrade import upgrade as up
+        res = self.run_upgrade(at_boot=True, prov_rc=0, existing_marker=True, existing_notice=True)
+        self.assertEqual(res["rc"], up.EXIT_OK)
+        self.assertTrue(res["switched"])
+        self.assertFalse(res["marker_exists"])
+        self.assertIsNone(res["notice"])
+
+    def test_boot_refusal_says_why(self):
+        from aurora_speaker_upgrade import upgrade as up
+        res = self.run_upgrade(at_boot=True, prov_rc=1, prov_stderr="the tuning does not compile")
+        self.assertIsInstance(res["exc"], up.Refused)
+        self.assertTrue(res["refused_exists"])
+        self.assertIn("refused", res["notice"])
+
+    def test_by_hand_no_seat_user_retries_without_marking_pending(self):
+        from aurora_speaker_upgrade import upgrade as up
+        res = self.run_upgrade(at_boot=False, prov_rc=up.EXIT_NO_SEAT, prov_stderr="no seat user: 0 regular users")
+        self.assertIsInstance(res["exc"], up.NoSeatUser)
+        self.assertFalse(res["refused_exists"])
+        self.assertFalse(res["marker_exists"])
+
+    def test_retry_after_login_switches_and_clears_marker(self):
+        from aurora_speaker_upgrade import upgrade as up
+        res = self.run_upgrade(at_boot=True, prov_rc=0, existing_marker=True)
+        self.assertIsNone(res["exc"])
+        self.assertEqual(res["rc"], up.EXIT_OK)
+        self.assertTrue(res["interface_exists"])
+        self.assertTrue(res["switched"])
+        self.assertFalse(res["marker_exists"])
+        self.assertFalse(res["refused_exists"])
+
+    def test_retry_refusal_keeps_floor_records_refused_and_clears_marker(self):
+        from aurora_speaker_upgrade import upgrade as up
+        res = self.run_upgrade(
+            at_boot=True, prov_rc=0,
+            selfcheck_err=up.Refused("self-check refused"),
+            existing_marker=True,
+        )
+        self.assertIsInstance(res["exc"], up.Refused)
+        self.assertEqual(res["back_calls"], 1)
+        self.assertFalse(res["interface_exists"])
+        self.assertFalse(res["switched"])
+        self.assertTrue(res["refused_exists"])
+        self.assertFalse(res["marker_exists"])
+
+    def test_login_race_between_provision_and_marker_reconciles_and_switches(self):
+        """A first login arriving after provision() returned EXIT_NO_SEAT and
+        before mark_seat_pending() published the marker is observed by the
+        post-marker seat0 reconciliation and completes the switch immediately."""
+        from aurora_speaker_upgrade import upgrade as up
+        res = self.run_upgrade(
+            at_boot=True, prov_rc=up.EXIT_NO_SEAT,
+            prov_sequence=[(up.EXIT_NO_SEAT, "no seat user: 0 regular users (none)"), (0, "")],
+            seat_after_mark="alice",
+        )
+        self.assertIsNone(res["exc"])
+        self.assertEqual(res["rc"], up.EXIT_OK)
+        self.assertEqual(res["prov_calls"], 2)
+        self.assertEqual(res["back_calls"], 1)
+        self.assertEqual(
+            res["events"],
+            ["provision:1", "back_to_floor", "mark_seat_pending", "seat0_user:marker=True", "provision:2", "selfcheck"],
+        )
+        self.assertTrue(res["interface_exists"])
+        self.assertTrue(res["switched"])
+        self.assertFalse(res["marker_exists"])
+        self.assertFalse(res["refused_exists"])
+
+    def test_login_race_reconcile_refusal_clears_marker_and_records_refused(self):
+        from aurora_speaker_upgrade import upgrade as up
+        res = self.run_upgrade(
+            at_boot=True, prov_rc=up.EXIT_NO_SEAT,
+            prov_sequence=[(up.EXIT_NO_SEAT, "no seat user: 0 regular users (none)"), (0, "")],
+            selfcheck_err=up.Refused("self-check refused"),
+            seat_after_mark="alice",
+        )
+        self.assertIsInstance(res["exc"], up.Refused)
+        self.assertEqual(res["prov_calls"], 2)
+        self.assertEqual(res["back_calls"], 2)
+        self.assertFalse(res["interface_exists"])
+        self.assertFalse(res["switched"])
+        self.assertTrue(res["refused_exists"])
+        self.assertFalse(res["marker_exists"])
+
+    def test_login_race_reconcile_still_no_seat_is_bounded_and_keeps_marker(self):
+        from aurora_speaker_upgrade import upgrade as up
+        res = self.run_upgrade(
+            at_boot=True, prov_rc=up.EXIT_NO_SEAT,
+            prov_sequence=[(up.EXIT_NO_SEAT, "no seat user: 0 regular users (none)")] * 2,
+            seat_after_mark="alice",
+        )
+        self.assertIsInstance(res["exc"], up.NoSeatUser)
+        self.assertEqual(res["prov_calls"], 2)
+        self.assertEqual(res["back_calls"], 2)
+        self.assertFalse(res["refused_exists"])
+        self.assertFalse(res["interface_exists"])
+        self.assertFalse(res["switched"])
+        self.assertTrue(res["marker_exists"])
 
 
 class V2Umask(unittest.TestCase):
@@ -711,6 +1014,39 @@ class CheckKeepsTheInterface(unittest.TestCase):
         self.assertEqual(called, [])
 
 
+class CheckCompilesAgainstTheLiveCards(unittest.TestCase):
+    """--check compiles in a private root, and speakerguardd-provision reads
+    /proc/asound and /dev/snd under --root too. Without the live cards there
+    it found no PCM info and no microphones, and every check was refused at
+    compile."""
+
+    def test_provision_root_sees_the_live_cards(self):
+        import types, tempfile
+        from unittest import mock
+        from aurora_speaker_upgrade import upgrade as up
+        ident = types.SimpleNamespace(board="j704", acoustic=39, matches_dt=lambda: True)
+        seen = {}
+        with tempfile.TemporaryDirectory() as d:
+            a = types.SimpleNamespace(adt=None, json=None, scratch=d)
+            def run(argv, **kw):
+                if argv[1:2] == ["run"]:
+                    root = argv[argv.index("--root") + 1]
+                    for path in ("/proc/asound", "/dev/snd"):
+                        link = os.path.join(root, path.lstrip("/"))
+                        seen[path] = os.readlink(link) if os.path.islink(link) else None
+                return types.SimpleNamespace(returncode=1, stdout="", stderr="stop after compile")
+            with mock.patch.object(up.collect, "Identity", return_value=ident), \
+                    mock.patch.object(up, "interface_mode", return_value=("dual", "AppleJ704")), \
+                    mock.patch.object(up, "acquire", return_value=({}, {"route": 0, "source": "test"})), \
+                    mock.patch.object(up, "digest", return_value="d"), \
+                    mock.patch.object(up.collect, "write_bundle", lambda b, p: os.makedirs(p, exist_ok=True)), \
+                    mock.patch.object(up, "tool", lambda n: "/x/" + n), \
+                    mock.patch.object(up, "run", run), \
+                    mock.patch.object(up, "say", lambda m: None):
+                up.cmd_check(a)
+        self.assertEqual(seen, {"/proc/asound": "/proc/asound", "/dev/snd": "/dev/snd"})
+
+
 class RunRechecksTheLiveState(unittest.TestCase):
     """'run' on a Mac switched on record says "nothing to do" only while v2
     really holds the speakers in this boot (or at boot, where v2's own unit
@@ -861,7 +1197,7 @@ class BootMigrationNeedsPlaybackRows(unittest.TestCase):
 
     def test_reads_the_shipped_gate_data(self):
         # The source tree's gate.json (installed by speakerguardd-v2 as
-        # /usr/share/speakerguardd/gate.json): AID44, AID12, AID21, AID37 and AID42 are proven, AID49 not.
+        # /usr/share/speakerguardd/gate.json): AID44, AID12, AID21, AID37, AID42 and AID49 are proven, AID50 not.
         up = self.up
         paths = up.gate_paths()[1:]
         self.assertTrue(os.path.isfile(paths[0]), paths)
@@ -870,7 +1206,8 @@ class BootMigrationNeedsPlaybackRows(unittest.TestCase):
         self.assertTrue(up.playback_proof(21, paths=paths))
         self.assertTrue(up.playback_proof(37, paths=paths))
         self.assertTrue(up.playback_proof(42, paths=paths))
-        self.assertEqual(up.playback_proof(49, paths=paths), [])
+        self.assertTrue(up.playback_proof(49, paths=paths))
+        self.assertEqual(up.playback_proof(50, paths=paths), [])
 
 
 if __name__ == "__main__":

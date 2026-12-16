@@ -54,6 +54,344 @@ pub fn current_coefficients(r: f64, bl: f64, m: f64, d: f64, k: f64, rate: f64) 
     (b, [d1 / d0, d2 / d0])
 }
 
+/// Pair of biquad sections `(b, [a1, a2])` for the current model.
+///
+/// When the LR2 inductive branch is inactive (`le == 0` and either `r2 == 0`
+/// or `l2 == 0`), the second section is `None` and the first section is
+/// bit-identical to [`current_coefficients`].
+pub type CurrentSections = (([f32; 3], [f32; 2]), Option<([f32; 3], [f32; 2])>);
+
+#[derive(Clone, Copy)]
+struct C64(f64, f64);
+
+impl C64 {
+    #[inline]
+    fn add(self, o: Self) -> Self {
+        Self(self.0 + o.0, self.1 + o.1)
+    }
+    #[inline]
+    fn sub(self, o: Self) -> Self {
+        Self(self.0 - o.0, self.1 - o.1)
+    }
+    #[inline]
+    fn mul(self, o: Self) -> Self {
+        Self(self.0 * o.0 - self.1 * o.1, self.0 * o.1 + self.1 * o.0)
+    }
+    #[inline]
+    fn div(self, o: Self) -> Self {
+        let n = o.0 * o.0 + o.1 * o.1;
+        Self((self.0 * o.0 + self.1 * o.1) / n, (self.1 * o.0 - self.0 * o.1) / n)
+    }
+    #[inline]
+    fn norm2(self) -> f64 {
+        self.0 * self.0 + self.1 * self.1
+    }
+    #[inline]
+    fn abs(self) -> f64 {
+        libm::hypot(self.0, self.1)
+    }
+    #[inline]
+    fn exp(self) -> Self {
+        let r = libm::exp(self.0);
+        Self(r * libm::cos(self.1), r * libm::sin(self.1))
+    }
+}
+
+/// Find all roots of a monic real polynomial `sum_{k=0}^{deg} c[k] x^k`
+/// (`deg` in `3..=4`, `c[deg] == 1.0`) via Aberth-Ehrlich iteration.
+fn monic_roots(c: &[f64], deg: usize) -> Option<[C64; 4]> {
+    let mut z = [C64(0.0, 0.0); 4];
+    for k in 0..deg {
+        let th = 2.0 * PI * (k as f64) / (deg as f64) + 0.1234567;
+        z[k] = C64(libm::cos(th), libm::sin(th));
+    }
+    for _ in 0..128 {
+        let mut max_step = 0.0f64;
+        for i in 0..deg {
+            let zi = z[i];
+            // Horner for P(zi) and P'(zi)
+            let mut p = C64(c[deg], 0.0);
+            let mut dp = C64(0.0, 0.0);
+            for k in (0..deg).rev() {
+                dp = dp.mul(zi).add(p);
+                p = p.mul(zi).add(C64(c[k], 0.0));
+            }
+            if p.abs() < 1e-14 {
+                continue;
+            }
+            if dp.norm2() == 0.0 {
+                return None;
+            }
+            let ratio = p.div(dp);
+            let mut sum = C64(0.0, 0.0);
+            for j in 0..deg {
+                if j == i {
+                    continue;
+                }
+                let diff = zi.sub(z[j]);
+                if diff.norm2() == 0.0 {
+                    return None;
+                }
+                sum = sum.add(C64(1.0, 0.0).div(diff));
+            }
+            let denom = C64(1.0, 0.0).sub(ratio.mul(sum));
+            if denom.norm2() == 0.0 {
+                return None;
+            }
+            let step = ratio.div(denom);
+            z[i] = zi.sub(step);
+            max_step = max_step.max(step.abs());
+        }
+        if max_step < 1e-13 {
+            break;
+        }
+    }
+    for zi in z.iter().take(deg) {
+        if !(zi.0.is_finite() && zi.1.is_finite()) {
+            return None;
+        }
+        let mut p = C64(c[deg], 0.0);
+        for k in (0..deg).rev() {
+            p = p.mul(*zi).add(C64(c[k], 0.0));
+        }
+        let scale = 1.0 + libm::pow(zi.abs(), deg as f64);
+        if p.abs() > 1e-7 * scale {
+            return None;
+        }
+    }
+    Some(z)
+}
+
+#[inline]
+fn eval_biquad(b: [f32; 3], a: [f32; 2], w: f64) -> C64 {
+    let z1 = C64(libm::cos(w), -libm::sin(w));
+    let z2 = C64(libm::cos(2.0 * w), -libm::sin(2.0 * w));
+    let num = C64(b[0] as f64, 0.0).add(C64(b[1] as f64, 0.0).mul(z1)).add(C64(b[2] as f64, 0.0).mul(z2));
+    let den = C64(1.0, 0.0).add(C64(a[0] as f64, 0.0).mul(z1)).add(C64(a[1] as f64, 0.0).mul(z2));
+    num.div(den)
+}
+
+#[inline]
+fn biquad_stable(a: [f32; 2]) -> bool {
+    let (a1, a2) = (a[0] as f64, a[1] as f64);
+    a1.is_finite() && a2.is_finite() && a2.abs() < 1.0 && a1.abs() < 1.0 + a2
+}
+
+/// Current-model biquad cascade with an optional passive LR2 inductive branch
+/// `Z_lr2(s) = s Le + (R2 s L2) / (R2 + s L2)` in series with `Rdc` and the
+/// first mechanical resonator.
+///
+/// With `[r2, le, l2]` inactive (`le == 0` and either `r2 == 0` or `l2 == 0`),
+/// returns [`current_coefficients`] as a single section so non-LR2 models stay
+/// bit-identical. With LR2 active, discretizes the continuous-time passive
+/// admittance `Y(s) = 1 / Z(s)` by matched-z (`z = exp(s / rate)`) into two
+/// real biquad sections with exact DC gain `1 / Rdc`, and checks strict pole
+/// stability and passivity (`Re Y(e^{iw}) >= 0` across `[0, pi]`). Returns
+/// `None` if the branch is non-passive or the discrete realization is not
+/// strictly stable and passive.
+#[allow(clippy::too_many_arguments)]
+pub fn lr2_current_sections(
+    r: f64,
+    bl: f64,
+    m: f64,
+    d: f64,
+    k: f64,
+    lr2: [f64; 3],
+    rate: f64,
+) -> Option<CurrentSections> {
+    let [r2, le, l2] = lr2;
+    if ![r, bl, m, d, k, rate, r2, le, l2].iter().all(|v| v.is_finite())
+        || r <= 0.0
+        || m <= 0.0
+        || d <= 0.0
+        || k <= 0.0
+        || rate <= 0.0
+        || r2 < 0.0
+        || le < 0.0
+        || l2 < 0.0
+    {
+        return None;
+    }
+    let has_par = r2 > 0.0 && l2 > 0.0;
+    let has_le = le > 0.0;
+    if !has_le && !has_par {
+        return Some((current_coefficients(r, bl, m, d, k, rate), None));
+    }
+
+    // Mechanical numerator zeros mapped via z = exp(s / rate)
+    let sigma = d / (2.0 * m);
+    let disc = k / m - sigma * sigma;
+    let z1: [f64; 3] = if disc >= 0.0 {
+        let radius = libm::exp(-sigma / rate);
+        [1.0, -2.0 * radius * libm::cos(libm::sqrt(disc) / rate), radius * radius]
+    } else {
+        let root = libm::sqrt(-disc);
+        let (p0, p1) = (libm::exp((-sigma + root) / rate), libm::exp((-sigma - root) / rate));
+        [1.0, -(p0 + p1), p0 * p1]
+    };
+    let z2: [f64; 3] = if has_par { [1.0, -libm::exp(-r2 / (l2 * rate)), 0.0] } else { [1.0, 0.0, 0.0] };
+
+    // Continuous-time denominator D(s) = r N(s) + bl^2 s p_den(s) + p_num(s) p_mech(s)
+    // in ascending powers of s.
+    let (deg, dc) = if has_par {
+        // p_den = r2 + l2 s, p_num = r2 (le + l2) s + le l2 s^2
+        let p_l1 = r2 * (le + l2);
+        let p_l2 = le * l2;
+        let c0 = r * k * r2;
+        let c1 = r * (d * r2 + k * l2) + bl * bl * r2 + p_l1 * k;
+        let c2 = r * (m * r2 + d * l2) + bl * bl * l2 + p_l1 * d + p_l2 * k;
+        let c3 = r * m * l2 + p_l1 * m + p_l2 * d;
+        let c4 = p_l2 * m;
+        if has_le {
+            (4usize, [c0, c1, c2, c3, c4])
+        } else {
+            (3usize, [c0, c1, c2, c3, 0.0])
+        }
+    } else {
+        // has_le only: p_den = 1, p_num = le s
+        let c0 = r * k;
+        let c1 = r * d + bl * bl + le * k;
+        let c2 = r * m + le * d;
+        let c3 = le * m;
+        (3usize, [c0, c1, c2, c3, 0.0])
+    };
+    if !(dc[0] > 0.0 && dc[deg] > 0.0) {
+        return None;
+    }
+
+    // Frequency-scale u = s / s0 so the monic polynomial has |c0| = 1.
+    let s0 = libm::pow(dc[0] / dc[deg], 1.0 / deg as f64);
+    if !(s0.is_finite() && s0 > 0.0) {
+        return None;
+    }
+    let mut monic = [0.0f64; 5];
+    let lead = dc[deg] * libm::pow(s0, deg as f64);
+    for j in 0..deg {
+        monic[j] = dc[j] * libm::pow(s0, j as f64) / lead;
+    }
+    monic[deg] = 1.0;
+
+    let u_roots = monic_roots(&monic, deg)?;
+    let mut s_poles = [C64(0.0, 0.0); 4];
+    for j in 0..deg {
+        let sp = C64(u_roots[j].0 * s0, u_roots[j].1 * s0);
+        if !(sp.0 < 0.0 && sp.0.is_finite() && sp.1.is_finite()) {
+            return None;
+        }
+        s_poles[j] = sp;
+    }
+
+    // Map poles via z = exp(s / rate) and factor into two real quadratics,
+    // pairing a complex-conjugate pair (when present) into stage 1 alongside
+    // the resonant mechanical zeros for numerical conditioning.
+    let mut used = [false; 4];
+    let mut quads: [[f64; 2]; 2] = [[0.0; 2]; 2];
+    let mut nq = 0usize;
+    // Complex conjugate pairs first -> stage 1
+    for i in 0..deg {
+        if used[i] || s_poles[i].1.abs() <= 1e-9 * s_poles[i].abs().max(1.0) {
+            continue;
+        }
+        // Find its conjugate partner
+        let mut best = None;
+        let mut best_err = f64::INFINITY;
+        for j in (i + 1)..deg {
+            if used[j] {
+                continue;
+            }
+            let err = libm::hypot(s_poles[i].0 - s_poles[j].0, s_poles[i].1 + s_poles[j].1);
+            if err < best_err {
+                best_err = err;
+                best = Some(j);
+            }
+        }
+        let j = best?;
+        if best_err > 1e-5 * s_poles[i].abs().max(1.0) {
+            return None;
+        }
+        used[i] = true;
+        used[j] = true;
+        if nq >= 2 {
+            return None;
+        }
+        let zp = C64(0.5 * (s_poles[i].0 + s_poles[j].0) / rate, 0.5 * (s_poles[i].1 - s_poles[j].1) / rate).exp();
+        quads[nq] = [-2.0 * zp.0, zp.norm2()];
+        nq += 1;
+    }
+    // Remaining real poles
+    let mut reals = [0.0f64; 4];
+    let mut nr = 0usize;
+    for i in 0..deg {
+        if !used[i] {
+            reals[nr] = libm::exp(s_poles[i].0 / rate);
+            nr += 1;
+        }
+    }
+    let mut ri = 0usize;
+    while ri < nr {
+        if nq >= 2 {
+            return None;
+        }
+        if ri + 1 < nr {
+            quads[nq] = [-(reals[ri] + reals[ri + 1]), reals[ri] * reals[ri + 1]];
+            ri += 2;
+        } else {
+            quads[nq] = [-reals[ri], 0.0];
+            ri += 1;
+        }
+        nq += 1;
+    }
+    if nq != 2 {
+        return None;
+    }
+
+    // Quantize poles to binary32 first, then match DC gain against the
+    // quantized denominators so 192 kHz pole rounding cannot skew DC gain.
+    let a1 = [r32(quads[0][0]), r32(quads[0][1])];
+    let a2 = [r32(quads[1][0]), r32(quads[1][1])];
+    if !(biquad_stable(a1) && biquad_stable(a2)) {
+        return None;
+    }
+    let dc1_num = z1[0] + z1[1] + z1[2];
+    let dc1_den = 1.0 + a1[0] as f64 + a1[1] as f64;
+    let dc2_num = z2[0] + z2[1] + z2[2];
+    let dc2_den = 1.0 + a2[0] as f64 + a2[1] as f64;
+    if !(dc1_num > 0.0 && dc1_den > 0.0 && dc2_num > 0.0 && dc2_den > 0.0) {
+        return None;
+    }
+    let g1 = (1.0 / r) * (dc1_den / dc1_num);
+    let g2 = dc2_den / dc2_num;
+    let b1 = [r32(z1[0] * g1), r32(z1[1] * g1), r32(z1[2] * g1)];
+    let b2 = [r32(z2[0] * g2), r32(z2[1] * g2), r32(z2[2] * g2)];
+
+    if !b1.iter().chain(&b2).all(|v| v.is_finite()) {
+        return None;
+    }
+
+    // Verify discrete passivity Re(H(e^{iw})) >= 0 on a dense log + linear grid.
+    const LOG_PTS: usize = 128;
+    const LIN_PTS: usize = 128;
+    if rate > 2.0 {
+        for j in 0..LOG_PTS {
+            let f = libm::pow(10.0, (j as f64 / (LOG_PTS - 1) as f64) * libm::log10(rate / 2.0));
+            let w = 2.0 * PI * f / rate;
+            let h = eval_biquad(b1, a1, w).mul(eval_biquad(b2, a2, w));
+            if !(h.0.is_finite() && h.0 >= 0.0) {
+                return None;
+            }
+        }
+    }
+    for j in 0..=LIN_PTS {
+        let w = PI * (j as f64) / (LIN_PTS as f64);
+        let h = eval_biquad(b1, a1, w).mul(eval_biquad(b2, a2, w));
+        if !(h.0.is_finite() && h.0 >= 0.0) {
+            return None;
+        }
+    }
+
+    Some(((b1, a1), Some((b2, a2))))
+}
+
 /// The stable real quadratic `d0 + d1 z^-1 + d2 z^-2` with magnitudes `q`
 /// at `0, pi/3, 2pi/3`, by spectral factorization, every step in binary32.
 /// The four contractions are explicit: native's ARM64 builder uses FMA,
@@ -189,14 +527,241 @@ pub fn velocity_limit(e: f32, k: &[f32; 4], v: &[f32; 3], vmax: f32) -> f32 {
     a + (e - lo) * slope
 }
 
+/// Peak absolute modeled velocity over `first..` for band gains `g` under
+/// slow gain `s` and fixed residual `resid`.
+pub fn modeled_velocity_peak(vb: &[alloc::vec::Vec<f32>; 5], resid: &[f32], first: usize, s: f32, g: &[f32; 5]) -> f32 {
+    let n = vb[0].len();
+    let mut worst = 0.0f32;
+    for i in first..n {
+        let mut y = if resid.is_empty() { 0.0f32 } else { resid[i] };
+        for k in 0..5 {
+            y += (g[k] * s) * vb[k][i];
+        }
+        worst = worst.max(y.abs());
+    }
+    worst
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WaterfillStep {
+    Changed,
+    Stalled,
+    AllPinned,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn waterfill_step(
+    vb: &[alloc::vec::Vec<f32>; 5],
+    resid: &[f32],
+    idx: usize,
+    worst: f32,
+    limit: f32,
+    room_floor: Option<f32>,
+    s: f32,
+    active: (usize, usize),
+    floor: f32,
+    g: &mut [f32; 5],
+) -> WaterfillStep {
+    let is_active = |k: usize| k >= active.0 && k < active.1;
+    let floor_on = floor > 0.0;
+    let sign = if worst >= 0.0 { 1.0f32 } else { -1.0 };
+    let pinned: [bool; 5] = core::array::from_fn(|k| floor_on && g[k] <= floor);
+    let mut fixed = if resid.is_empty() { 0.0f32 } else { resid[idx] };
+    for k in (0..5).filter(|&k| !is_active(k) || pinned[k]) {
+        fixed += (g[k] * s) * vb[k][idx];
+    }
+    let room = match room_floor {
+        Some(rf) => (limit - sign * fixed).max(rf),
+        None => limit - sign * fixed,
+    };
+    let mut share = [0.0f32; 5];
+    let mut sorted = [0.0f32; 5];
+    let mut m = 0;
+    for k in (0..5).filter(|&k| is_active(k) && !pinned[k]) {
+        share[k] = (sign * s) * (g[k] * vb[k][idx]);
+        sorted[m] = share[k];
+        m += 1;
+    }
+    if m == 0 {
+        return WaterfillStep::AllPinned;
+    }
+    let sorted = &mut sorted[..m];
+    sorted.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap_or(core::cmp::Ordering::Equal));
+    let mut remain = room;
+    let mut level = sorted[m - 1];
+    for (j, &v) in sorted.iter().enumerate() {
+        let count = (m - j) as f32;
+        if v * count >= remain {
+            level = remain / count;
+            break;
+        }
+        remain -= v;
+    }
+    let mut changed = false;
+    for k in (0..5).filter(|&k| is_active(k) && !pinned[k]) {
+        if share[k] > level && share[k] > 0.0 {
+            let r = (level / share[k]).clamp(0.0, 1.0);
+            let next = if floor_on { (g[k] * r).max(floor.min(g[k])) } else { g[k] * r };
+            if next != g[k] {
+                g[k] = next;
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        WaterfillStep::Changed
+    } else {
+        WaterfillStep::Stalled
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn velocity_band_gains_inner(
+    vb: &[alloc::vec::Vec<f32>; 5],
+    resid: &[f32],
+    first: usize,
+    room_floor: Option<f32>,
+    s: f32,
+    active: (usize, usize),
+    seed: [f32; 5],
+    floor: f32,
+    limit_at: impl Fn(usize) -> f32,
+) -> [f32; 5] {
+    let mut g = seed;
+    let n = vb[0].len();
+    if first >= n {
+        return g;
+    }
+    let is_active = |k: usize| k >= active.0 && k < active.1;
+    let floor_on = floor > 0.0;
+    let rf = room_floor.unwrap_or(0.0);
+    let sample_has_room = |i: usize, sign: f32, limit: f32, g: &[f32; 5], pinned: &[bool; 5]| -> bool {
+        if !floor_on {
+            return true;
+        }
+        let mut fixed = if resid.is_empty() { 0.0f32 } else { resid[i] };
+        for k in (0..5).filter(|&k| !is_active(k) || pinned[k]) {
+            fixed += (g[k] * s) * vb[k][i];
+        }
+        limit - sign * fixed > 0.0
+    };
+    loop {
+        let pinned: [bool; 5] = core::array::from_fn(|k| floor_on && g[k] <= floor);
+        if (0..5).all(|k| !is_active(k) || pinned[k]) {
+            break;
+        }
+        let (mut idx, mut worst) = (first, 0.0f32);
+        let (mut red_idx, mut red_worst) = (first, 0.0f32);
+        let mut has_reducible = false;
+        for i in first..n {
+            let mut y = if resid.is_empty() { 0.0f32 } else { resid[i] };
+            for k in 0..5 {
+                y += (g[k] * s) * vb[k][i];
+            }
+            if y.is_nan() {
+                return g;
+            }
+            let ay = y.abs();
+            if ay > worst.abs() {
+                worst = y;
+                idx = i;
+            }
+            let l_i = limit_at(i);
+            let thresh = l_i + rf;
+            if ay > thresh {
+                let sign = if y >= 0.0 { 1.0f32 } else { -1.0 };
+                let reducible = sample_has_room(i, sign, l_i, &g, &pinned)
+                    && (0..5).any(|k| is_active(k) && !pinned[k] && (sign * s) * (g[k] * vb[k][i]) > 0.0);
+                if reducible && (!has_reducible || ay > red_worst.abs()) {
+                    has_reducible = true;
+                    red_worst = y;
+                    red_idx = i;
+                }
+            }
+        }
+        if worst.is_nan() {
+            break;
+        }
+        let limit = limit_at(idx);
+        let worst_ok = worst.abs() <= limit + rf;
+        if worst_ok && (!floor_on || !has_reducible) {
+            break;
+        }
+        let step = if worst_ok {
+            WaterfillStep::Stalled
+        } else {
+            waterfill_step(vb, resid, idx, worst, limit, room_floor, s, active, floor, &mut g)
+        };
+        match step {
+            WaterfillStep::Changed => continue,
+            WaterfillStep::AllPinned => break,
+            WaterfillStep::Stalled => {
+                if !has_reducible {
+                    break;
+                }
+                if (worst_ok || red_idx != idx)
+                    && waterfill_step(
+                        vb,
+                        resid,
+                        red_idx,
+                        red_worst,
+                        limit_at(red_idx),
+                        room_floor,
+                        s,
+                        active,
+                        floor,
+                        &mut g,
+                    ) == WaterfillStep::Changed
+                {
+                    continue;
+                }
+                // If 1-ULP binary32 rounding stalled `red_idx`, scan for the
+                // worst violating sample with positive room that updates `g`.
+                let mut best_trial: Option<(f32, [f32; 5])> = None;
+                for i in first..n {
+                    let mut y = if resid.is_empty() { 0.0f32 } else { resid[i] };
+                    for k in 0..5 {
+                        y += (g[k] * s) * vb[k][i];
+                    }
+                    let ay = y.abs();
+                    let l_i = limit_at(i);
+                    if ay > l_i + rf && best_trial.as_ref().is_none_or(|(bw, _)| ay > *bw) {
+                        let sign = if y >= 0.0 { 1.0f32 } else { -1.0 };
+                        if !sample_has_room(i, sign, l_i, &g, &pinned) {
+                            continue;
+                        }
+                        let mut trial = g;
+                        if waterfill_step(vb, resid, i, y, l_i, room_floor, s, active, floor, &mut trial)
+                            == WaterfillStep::Changed
+                        {
+                            best_trial = Some((ay, trial));
+                        }
+                    }
+                }
+                if let Some((_, next_g)) = best_trial {
+                    g = next_g;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    g
+}
+
 /// The velocity allocation (residuals 5): on the signed sum of the five
 /// band velocities `vb[k][n]` over `first..`, under the applied slow gain
 /// `s`, find the worst sample, orient every band's contribution to its sign
 /// and water-fill the active bands (`active`) into the room the ignored
-/// bands leave; repeat until the waveform is within `vlim`. Returns each
-/// band's gain relative to `s` (ignored bands 1), before the floor. The
-/// ordinary solve starts from unity; the post-retarget solve (residuals
-/// 5.2) from a lane-selective `seed`.
+/// bands leave; repeat until the waveform is within `vlim`. When `floor > 0`,
+/// a band at or below `floor` is treated as a fixed term and active cuts stop
+/// at `floor` (never raising a seed already below it). When a worst violating
+/// sample stalls (for example because every contributing active band is
+/// already pinned at `floor`), continue solving remaining reducible violating
+/// samples. Returns each band's gain relative to `s` (ignored bands unchanged
+/// from `seed`). The ordinary solve starts from unity; the post-retarget
+/// solve (residuals 5.2) from a lane-selective `seed`.
+#[allow(clippy::too_many_arguments)]
 pub fn velocity_band_gains(
     vb: &[alloc::vec::Vec<f32>; 5],
     resid: &[f32],
@@ -205,73 +770,9 @@ pub fn velocity_band_gains(
     s: f32,
     active: (usize, usize),
     seed: [f32; 5],
+    floor: f32,
 ) -> [f32; 5] {
-    let mut g = seed;
-    let n = vb[0].len();
-    if first >= n {
-        return g;
-    }
-    let is_active = |k: usize| k >= active.0 && k < active.1;
-    loop {
-        let (mut idx, mut worst) = (first, 0.0f32);
-        for i in first..n {
-            let mut y = if resid.is_empty() { 0.0f32 } else { resid[i] };
-            for k in 0..5 {
-                y += (g[k] * s) * vb[k][i];
-            }
-            if y.abs() > worst.abs() {
-                worst = y;
-                idx = i;
-            }
-        }
-        if worst.abs() <= vlim || worst.is_nan() {
-            break;
-        }
-        let sign = if worst >= 0.0 { 1.0f32 } else { -1.0 };
-        let mut fixed = if resid.is_empty() { 0.0f32 } else { resid[idx] };
-        for k in (0..5).filter(|&k| !is_active(k)) {
-            fixed += (g[k] * s) * vb[k][idx];
-        }
-        let room = vlim - sign * fixed;
-        let mut share = [0.0f32; 5];
-        let mut sorted = [0.0f32; 5];
-        let mut m = 0;
-        for k in (0..5).filter(|&k| is_active(k)) {
-            share[k] = (sign * s) * (g[k] * vb[k][idx]);
-            sorted[m] = share[k];
-            m += 1;
-        }
-        if m == 0 {
-            break;
-        }
-        let sorted = &mut sorted[..m];
-        sorted.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap_or(core::cmp::Ordering::Equal));
-        let mut remain = room;
-        let mut level = sorted[m - 1];
-        for (j, &v) in sorted.iter().enumerate() {
-            let count = (m - j) as f32;
-            if v * count >= remain {
-                level = remain / count;
-                break;
-            }
-            remain -= v;
-        }
-        let mut changed = false;
-        for k in (0..5).filter(|&k| is_active(k)) {
-            if share[k] > level {
-                let r = (level / share[k]).clamp(0.0, 1.0);
-                let next = g[k] * r;
-                if next != g[k] {
-                    g[k] = next;
-                    changed = true;
-                }
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    g
+    velocity_band_gains_inner(vb, resid, first, None, s, active, seed, floor, |_| vlim)
 }
 
 /// Signed velocity allocation against the retained full-band bound. The
@@ -296,7 +797,7 @@ pub fn velocity_band_gains_window(
     seed: [f32; 5],
 ) -> [f32; 5] {
     let n = vb[0].len();
-    velocity_band_gains_with_limits(vb, resid, first, room_floor, s, active, seed, |i| {
+    velocity_band_gains_with_limits(vb, resid, first, room_floor, s, active, seed, 0.0, |i| {
         if i < split {
             old_limit
         } else if new_limit >= old_limit {
@@ -321,9 +822,10 @@ pub fn velocity_band_gains_limit_window(
     s: f32,
     active: (usize, usize),
     seed: [f32; 5],
+    floor: f32,
 ) -> [f32; 5] {
     debug_assert_eq!(limits.len(), vb[0].len());
-    velocity_band_gains_with_limits(vb, resid, first, room_floor, s, active, seed, |i| limits[i])
+    velocity_band_gains_with_limits(vb, resid, first, room_floor, s, active, seed, floor, |i| limits[i])
 }
 
 /// Choose the producer for a newly admitted retained-window segment.
@@ -344,72 +846,10 @@ fn velocity_band_gains_with_limits(
     s: f32,
     active: (usize, usize),
     seed: [f32; 5],
+    floor: f32,
     limit_at: impl Fn(usize) -> f32,
 ) -> [f32; 5] {
-    let mut g = seed;
-    let n = vb[0].len();
-    if first >= n {
-        return g;
-    }
-    let is_active = |k: usize| k >= active.0 && k < active.1;
-    loop {
-        let (mut idx, mut worst) = (first, 0.0f32);
-        for i in first..n {
-            let mut y = if resid.is_empty() { 0.0 } else { resid[i] };
-            for k in 0..5 {
-                y += (g[k] * s) * vb[k][i];
-            }
-            if y.abs() > worst.abs() {
-                worst = y;
-                idx = i;
-            }
-        }
-        let limit = limit_at(idx);
-        if worst.abs() <= limit + room_floor || worst.is_nan() {
-            break;
-        }
-        let sign = if worst >= 0.0 { 1.0 } else { -1.0 };
-        let mut fixed = if resid.is_empty() { 0.0 } else { resid[idx] };
-        for k in (0..5).filter(|&k| !is_active(k)) {
-            fixed += (g[k] * s) * vb[k][idx];
-        }
-        let room = (limit - sign * fixed).max(room_floor);
-        let mut share = [0.0f32; 5];
-        let mut sorted = [0.0f32; 5];
-        let mut m = 0;
-        for k in (0..5).filter(|&k| is_active(k)) {
-            share[k] = (sign * s) * (g[k] * vb[k][idx]);
-            sorted[m] = share[k];
-            m += 1;
-        }
-        if m == 0 {
-            break;
-        }
-        let sorted = &mut sorted[..m];
-        sorted.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap_or(core::cmp::Ordering::Equal));
-        let mut remain = room;
-        let mut level = sorted[m - 1];
-        for (j, &v) in sorted.iter().enumerate() {
-            let count = (m - j) as f32;
-            if v * count >= remain {
-                level = remain / count;
-                break;
-            }
-            remain -= v;
-        }
-        let mut changed = false;
-        for k in (0..5).filter(|&k| is_active(k)) {
-            if share[k] > level {
-                let next = g[k] * (level / share[k]).clamp(0.0, 1.0);
-                changed |= next != g[k];
-                g[k] = next;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    g
+    velocity_band_gains_inner(vb, resid, first, Some(room_floor), s, active, seed, floor, limit_at)
 }
 
 /// A fast band gain (residuals 5.1, decision-local): at every decision the
@@ -851,6 +1291,120 @@ mod tests {
         assert!((velocity_limit(50.0, &k, &v, 2.0) - 3.0).abs() < 1e-6);
     }
 
+    /// A crossover tone: band 2 carries it, band 1 contributes 3 % with the
+    /// opposite sign, and the full-band carry of the earlier, floor-bound
+    /// output is itself over the limit, so the floor binds.
+    /// A band that reaches MaxVelocityAttenuation is a fixed term of the
+    /// water-fill: the opposite-sign neighbour, which lowers the peak, is
+    /// not cut. Flooring after an unbounded solve drove every band to zero
+    /// first and so put the neighbour on the floor too.
+    #[test]
+    fn the_velocity_floor_bounds_the_water_fill_and_spares_an_opposite_neighbour() {
+        let n = 96;
+        let tone = |a: f32, ph: f32| {
+            (0..n).map(|i| a * (core::f32::consts::TAU * i as f32 / 24.0 + ph).sin()).collect::<alloc::vec::Vec<f32>>()
+        };
+        let vb = [vec![0.0; n], tone(0.032, core::f32::consts::PI), tone(1.03, 0.0), tone(0.007, 0.1), vec![0.0; n]];
+        let carry = tone(0.4, 2.0);
+        let floor = 0.501_187_2;
+        let got = velocity_band_gains(&vb, &carry, 0, 0.05, 1.0, (0, 5), [1.0; 5], floor);
+        assert_eq!(got[2], floor);
+        assert_eq!(got[3], floor);
+        assert_eq!(got[1], 1.0, "{got:?}");
+        // the same floor rule holds on the retained-window solver too
+        let limits = vec![0.05f32; n];
+        let got_win = velocity_band_gains_limit_window(&vb, &carry, 0, &limits, 0.0, 1.0, (0, 5), [1.0; 5], floor);
+        assert_eq!(got_win[2], floor);
+        assert_eq!(got_win[1], 1.0, "{got_win:?}");
+        // the former rule: solve unbounded, then floor
+        let old = velocity_band_gains(&vb, &carry, 0, 0.05, 1.0, (0, 5), [1.0; 5], 0.0);
+        assert!(old[1] < floor && old[2] < floor, "old {old:?} new {got:?}");
+        // a floor that does not bind changes nothing
+        let free = velocity_band_gains(&vb, &[], 0, 0.9, 1.0, (0, 5), [1.0; 5], 0.0);
+        assert_eq!(velocity_band_gains(&vb, &[], 0, 0.9, 1.0, (0, 5), [1.0; 5], 0.1), free);
+    }
+
+    #[test]
+    fn zero_crossing_neighbour_is_not_cut_when_pinned_room_is_negative() {
+        let vb = [vec![4.0, 2.4], vec![0.0, -0.3], vec![0.0; 2], vec![0.0; 2], vec![0.0; 2]];
+        let got = velocity_band_gains(&vb, &[], 0, 1.0, 1.0, (0, 5), [1.0; 5], 0.5);
+        assert_eq!(got[0], 0.5);
+        assert_eq!(got[1], 1.0, "{got:?}");
+        assert!(got[0] * 2.4 + got[1] * -0.3 <= 1.0);
+        let got_win = velocity_band_gains_limit_window(&vb, &[], 0, &[1.0, 1.0], 0.0, 1.0, (0, 5), [1.0; 5], 0.5);
+        assert_eq!(got_win[0], 0.5);
+        assert_eq!(got_win[1], 1.0, "{got_win:?}");
+        assert!(got_win[0] * 2.4 + got_win[1] * -0.3 <= 1.0);
+    }
+
+    #[test]
+    fn floor_pinned_worst_sample_does_not_skip_reducible_violations() {
+        // Sample 0 reaches 1.2 m/s while pinned at floor 0.5 (band 1 is zero
+        // there); sample 1 is 1.0 m/s on band 1 and must still be cut to 0.5
+        // against vlim = 0.5.
+        let vb = [vec![2.4, 0.0], vec![0.0, 1.0], vec![0.0; 2], vec![0.0; 2], vec![0.0; 2]];
+        let got = velocity_band_gains(&vb, &[], 0, 0.5, 1.0, (0, 5), [1.0; 5], 0.5);
+        assert_eq!(got[0], 0.5);
+        assert_eq!(got[1], 0.5, "{got:?}");
+        let got_seeded = velocity_band_gains(&vb, &[], 0, 0.5, 1.0, (0, 5), [0.5, 1.0, 1.0, 1.0, 1.0], 0.5);
+        assert_eq!(got_seeded[1], 0.5, "{got_seeded:?}");
+
+        let got_win = velocity_band_gains_limit_window(&vb, &[], 0, &[0.5, 0.5], 0.0, 1.0, (0, 5), [1.0; 5], 0.5);
+        assert_eq!(got_win[0], 0.5);
+        assert_eq!(got_win[1], 0.5, "{got_win:?}");
+        let got_win_seeded = velocity_band_gains_limit_window(
+            &vb,
+            &[],
+            0,
+            &[0.5, 0.5],
+            0.0,
+            1.0,
+            (0, 5),
+            [0.5, 1.0, 1.0, 1.0, 1.0],
+            0.5,
+        );
+        assert_eq!(got_win_seeded[1], 0.5, "{got_win_seeded:?}");
+    }
+
+    #[test]
+    fn unequal_limits_still_solve_reducible_violation_when_largest_sample_passes() {
+        // Sample 0 has the largest magnitude (1.2 <= 1.3), while sample 1
+        // (1.0 > 0.5) remains reducible. Under an active floor, the solver
+        // must still try the reducible violating candidate before stopping.
+        let vb_two = [vec![1.2, 0.0], vec![0.0, 1.0], vec![0.0; 2], vec![0.0; 2], vec![0.0; 2]];
+        let got_two = velocity_band_gains_limit_window(&vb_two, &[], 0, &[1.3, 0.5], 0.0, 1.0, (0, 5), [1.0; 5], 0.25);
+        assert_eq!(got_two[0], 1.0, "{got_two:?}");
+        assert_eq!(got_two[1], 0.5, "{got_two:?}");
+
+        let vb_one = [vec![1.2, 1.0], vec![0.0; 2], vec![0.0; 2], vec![0.0; 2], vec![0.0; 2]];
+        let got_one = velocity_band_gains_limit_window(&vb_one, &[], 0, &[1.3, 0.5], 0.0, 1.0, (0, 5), [1.0; 5], 0.25);
+        assert_eq!(got_one[0], 0.5, "{got_one:?}");
+    }
+
+    #[test]
+    fn unfloored_carry_only_peak_does_not_zero_unrelated_bands() {
+        // Sample 0 is a carry-only peak where both active bands are zero; sample 1
+        // is reducible to 0.25 and sample 2 is already within vlim = 1.0.
+        // Without excluding zero-share cuts when floor == 0.0, sample 0 divides
+        // negative room by zero share and zeroes both active bands instead of
+        // continuing to sample 1.
+        let vb = [vec![0.0, 4.0, 0.0], vec![0.0, 0.0, 0.5], vec![0.0; 3], vec![0.0; 3], vec![0.0; 3]];
+        for carry in [[3.0, 0.0, 0.0], [5.0, 0.0, 0.0]] {
+            let got = velocity_band_gains(&vb, &carry, 0, 1.0, 1.0, (0, 2), [1.0; 5], 0.0);
+            assert_eq!(got[0], 0.25, "carry={carry:?}: {got:?}");
+            assert_eq!(got[1], 1.0, "carry={carry:?}: {got:?}");
+
+            let got_seeded = velocity_band_gains(&vb, &carry, 0, 1.0, 1.0, (0, 2), [0.5, 1.0, 1.0, 1.0, 1.0], 0.0);
+            assert_eq!(got_seeded[0], 0.25, "seeded carry={carry:?}: {got_seeded:?}");
+            assert_eq!(got_seeded[1], 1.0, "seeded carry={carry:?}: {got_seeded:?}");
+
+            let got_win =
+                velocity_band_gains_limit_window(&vb, &carry, 0, &[1.0, 1.0, 1.0], 0.0, 1.0, (0, 2), [1.0; 5], 0.0);
+            assert_eq!(got_win[0], 0.25, "win carry={carry:?}: {got_win:?}");
+            assert_eq!(got_win[1], 1.0, "win carry={carry:?}: {got_win:?}");
+        }
+    }
+
     #[test]
     fn retained_velocity_bounds_switch_at_the_handoff() {
         let vb = [vec![2.0, 2.0], vec![0.0, 0.0], vec![0.0, 0.0], vec![0.0, 0.0], vec![0.0, 0.0]];
@@ -861,7 +1415,7 @@ mod tests {
     #[test]
     fn retained_velocity_uses_the_limit_at_the_selected_window_sample() {
         let vb = [vec![1.0, 2.0, 1.5], vec![0.0; 3], vec![0.0; 3], vec![0.0; 3], vec![0.0; 3]];
-        let got = velocity_band_gains_limit_window(&vb, &[], 0, &[0.2, 1.0, 0.3], 0.0, 1.0, (0, 5), [1.0; 5]);
+        let got = velocity_band_gains_limit_window(&vb, &[], 0, &[0.2, 1.0, 0.3], 0.0, 1.0, (0, 5), [1.0; 5], 0.0);
         assert_eq!(got, [0.5, 1.0, 1.0, 1.0, 1.0]);
     }
 
@@ -944,5 +1498,60 @@ mod tests {
             assert!((got - want).abs() < 1e-5, "om {om} factor {factor}: {got} vs {want}");
         }
         assert!(g < 1.0 && g > 0.0);
+    }
+
+    #[test]
+    fn lr2_inactive_matches_current_coefficients_bit_for_bit() {
+        let base = current_coefficients(4.0, 1.8, 1.0e-3, 1.2, 10_000.0, 48_000.0);
+        for lr2 in [[0.0, 0.0, 0.0], [0.2, 0.0, 0.0], [0.0, 0.0, 1e-4]] {
+            let (s1, s2) = lr2_current_sections(4.0, 1.8, 1.0e-3, 1.2, 10_000.0, lr2, 48_000.0).unwrap();
+            assert!(s2.is_none());
+            assert_eq!(s1.0.map(f32::to_bits), base.0.map(f32::to_bits));
+            assert_eq!(s1.1.map(f32::to_bits), base.1.map(f32::to_bits));
+        }
+    }
+
+    #[test]
+    fn lr2_active_is_stable_passive_and_tracks_continuous_admittance() {
+        // Synthetic woofer and tweeter parameter sets (not taken from any tuning).
+        let cases = [
+            (4.0, 1.8, 1.0e-3, 1.2, 10_000.0, [0.25, 1.0e-4, 6.0e-5]),
+            (4.0, 0.5, 5.0e-5, 0.12, 5_000.0, [0.15, 1.0e-5, 8.0e-6]),
+            (4.0, 1.8, 1.0e-3, 1.2, 10_000.0, [0.0, 1.5e-4, 0.0]),
+            (4.0, 1.8, 1.0e-3, 1.2, 10_000.0, [0.25, 0.0, 8.0e-5]),
+        ];
+        for (r, bl, m, d, k, lr2) in cases {
+            for rate in [44_100.0, 48_000.0, 96_000.0, 192_000.0] {
+                let ((b1, a1), s2) = lr2_current_sections(r, bl, m, d, k, lr2, rate).unwrap();
+                let (b2, a2) = s2.expect("active LR2 produces a second stage");
+                assert!(biquad_stable(a1) && biquad_stable(a2));
+                // DC gain matches 1 / Rdc within f32 quantization tolerance
+                // (at 192 kHz, (2 pi f0 / rate)^2 ~ 1e-4 so 1 ULP on b1 shifts DC by ~2e-4).
+                let h0 = eval_biquad(b1, a1, 0.0).mul(eval_biquad(b2, a2, 0.0));
+                let dc_tol = if rate <= 48_000.0 { 1e-4 } else { 1e-3 };
+                assert!((h0.0 * r - 1.0).abs() < dc_tol, "rate {rate}: dc gain {} vs {}", h0.0, 1.0 / r);
+                // Audio-band real admittance matches continuous Z(iw)^-1 within 1.5%.
+                for f in [50.0, 150.0, 400.0, 1_000.0] {
+                    let w = 2.0 * PI * f;
+                    let z_mot = C64(bl * bl, 0.0).div(C64(d, w * m - k / w));
+                    let z_par = if lr2[0] > 0.0 && lr2[2] > 0.0 {
+                        C64(0.0, lr2[0] * w * lr2[2]).div(C64(lr2[0], w * lr2[2]))
+                    } else {
+                        C64(0.0, 0.0)
+                    };
+                    let z_tot = C64(r, 0.0).add(z_mot).add(C64(0.0, w * lr2[1])).add(z_par);
+                    let y_cont = C64(1.0, 0.0).div(z_tot).0;
+                    let y_disc = eval_biquad(b1, a1, w / rate).mul(eval_biquad(b2, a2, w / rate)).0;
+                    assert!(
+                        (y_disc - y_cont).abs() <= 0.015 * y_cont,
+                        "rate {rate} f {f}: disc {y_disc} vs cont {y_cont}"
+                    );
+                }
+            }
+        }
+        // Non-passive inputs are rejected.
+        assert!(lr2_current_sections(4.0, 1.8, 1.0e-3, 1.2, 10_000.0, [-0.1, 1e-4, 6e-5], 48_000.0).is_none());
+        assert!(lr2_current_sections(4.0, 1.8, 1.0e-3, 1.2, 10_000.0, [0.2, -1e-4, 6e-5], 48_000.0).is_none());
+        assert!(lr2_current_sections(4.0, 1.8, 1.0e-3, 1.2, 10_000.0, [0.2, f64::NAN, 6e-5], 48_000.0).is_none());
     }
 }

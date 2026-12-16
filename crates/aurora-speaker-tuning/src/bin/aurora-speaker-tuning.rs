@@ -6,6 +6,8 @@
 //! ```text
 //! aurora-speaker-tuning dump     [--json] [--speaker-id N] [SOURCE]
 //! aurora-speaker-tuning validate [--json] [--speaker-id N] [SOURCE]
+//! aurora-speaker-tuning mechanisms [--json] [--speaker-id N] [SOURCE]
+//!       (list every protection mechanism the engine payload cannot represent: exit 0 none, 1 refused)
 //! aurora-speaker-tuning compile  [--speaker-id N] [--board B [--unit-id U | --unit-id-file F]] [--development] [--voicing-pre] [--prestage identity|tuning] [SOURCE | --bundle PATH] -o BLOB
 //! aurora-speaker-tuning mic-compile [--board B [--unit-id U | --unit-id-file F]] [--development] [--allow-partial] [--report JSON] [SOURCE | --bundle PATH] -o BLOB
 //!       (the built-in microphone chain, `mic`: exit 0 written, 1 refused)
@@ -26,9 +28,10 @@
 //! exits 0 when there are no errors, 1 when there are, 2 on usage errors.
 //!
 //! The speaker ID is `--speaker-id`, else the manifest's, else the device
-//! tree's `/chosen/asahi,speaker-id`.  `compile` binds the blob to a board:
-//! `--board` (compiling for another Mac), else this Mac's device tree; the
-//! device tree's speaker ID is read only without `--board`.  `compile`
+//! tree's `/chosen/aurora,speaker-id` (or `asahi,speaker-id`).  `compile`
+//! binds the blob to a board: `--board` (compiling for another Mac), else
+//! this Mac's device tree; the device tree's speaker ID is read only without
+//! `--board`.  `compile`
 //! refuses an unverified source (`--tunings-root`) unless `--development`.
 //! The unit is this Mac's device tree's (`serial-number`), or with
 //! `--board` the `--unit-id` given (the bundle's own, to compile offline
@@ -50,6 +53,7 @@
 use aurora_speaker_tuning::bundle::Bundle;
 use aurora_speaker_tuning::compile::{self, Provenance};
 use aurora_speaker_tuning::machine::{self, Machine};
+use aurora_speaker_tuning::mechanisms;
 use aurora_speaker_tuning::tuning::{Options, Tuning};
 use aurora_speaker_tuning::{plist, units, Diagnostics, Severity};
 use std::path::PathBuf;
@@ -79,7 +83,7 @@ struct Args {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: aurora-speaker-tuning {{dump|validate}} [--json] [--speaker-id N] [PATH | --tunings-root DIR --aid N]\n       \
+        "usage: aurora-speaker-tuning {{dump|validate|mechanisms}} [--json] [--speaker-id N] [PATH | --tunings-root DIR --aid N]\n       \
          aurora-speaker-tuning compile [--speaker-id N] [--board B [--unit-id U | --unit-id-file F]] [--development] [--voicing-pre] [--prestage identity|tuning] [--bundle PATH | --tunings-root DIR --aid N] -o BLOB\n       \
          aurora-speaker-tuning mic-compile [--board B [--unit-id U | --unit-id-file F]] [--development] [--allow-partial] [--report JSON] [--bundle PATH | --tunings-root DIR --aid N] -o BLOB\n       \
          aurora-speaker-tuning spatial-compile [--board B [--unit-id U | --unit-id-file F]] [--development] [--rate HZ] [--report JSON] [--bundle PATH | --tunings-root DIR --aid N] -o BLOB\n       \
@@ -98,6 +102,7 @@ fn parse_args() -> Args {
     let cmd = match it.next().as_deref() {
         Some("dump" | "show") => "dump",
         Some("validate" | "verify") => "validate",
+        Some("mechanisms") => "mechanisms",
         Some("units") => "units",
         Some("plist") => "plist",
         Some("compile") => "compile",
@@ -612,7 +617,33 @@ fn main() {
                             if c.calibration { "unit calibration in use" } else { "no unit calibration" }
                         );
                     }
-                    Err(e) => diags.from_error("compile", &e),
+                    Err(e) => {
+                        mechanisms::emit_diagnostics(&t, &mut diags);
+                        diags.from_error("compile", &e);
+                    }
+                }
+            } else if a.cmd == "mechanisms" {
+                match mechanisms::report(&t) {
+                    Ok(r) => {
+                        if a.json {
+                            println!("{}", serde_json::to_string_pretty(&r).unwrap());
+                        } else if r.mechanisms.is_empty() {
+                            println!("supported ({:?}): all requested protection mechanisms are representable", r.unit);
+                        } else {
+                            for m in &r.mechanisms {
+                                println!("unsupported ({:?}): {m}", r.unit);
+                            }
+                        }
+                        if !r.mechanisms.is_empty() {
+                            exit(1);
+                        }
+                    }
+                    Err(e) => {
+                        diags.from_error("mechanisms", &e);
+                        if a.json {
+                            println!("{}", serde_json::to_string_pretty(&diags).unwrap());
+                        }
+                    }
                 }
             } else if a.cmd == "plan" {
                 match aurora_speaker_tuning::voicing::topology::plan(&t) {

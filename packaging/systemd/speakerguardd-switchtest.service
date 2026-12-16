@@ -18,6 +18,9 @@ After=speakerguardd-selfcheck.service systemd-user-sessions.service
 Before=speakerguardd.service
 Requires=speakerguardd-selfcheck.service
 ConditionPathExists=/proc/device-tree/compatible
+# Fast-path skip in PID 1 when no switch test was deferred this boot, avoiding
+# spawning Python for ExecCondition= on every normal boot.
+ConditionPathExists=/run/speakerguardd-graph/selfcheck.deferred
 
 [Service]
 Type=oneshot

@@ -707,9 +707,9 @@ fn compile_lsm2(t: &Tuning, b: &Bound, diags: &mut Diagnostics) -> Result<Compil
         // For a released companion: the mid/high rail, battery and soft-knee
         // amplifier models act only on the power axis, so with ControlPower
         // off they change no gain (the engine's own rule, lsm2::Unit::new);
-        // the tuning bank only selects the pilot block whose amplitude the
-        // peak axis reserves (rig law 6), since the bank's estimator is not
-        // run; the admittance model's inductive branch is checked below.
+        // ChTuning selects the channel's thermal, electro-mechanical model, and
+        // pilot bank (0..=2), whereas ChSpeakerType is the speaker family
+        // selector; the admittance model's inductive branch is checked below.
         let power_axis_only = static_release && !control_power;
         let mut unsupported = Vec::new();
         if get(id::controller(id::C_USE_FAST_PEAK))? != 0.0 {
@@ -730,6 +730,9 @@ fn compile_lsm2(t: &Tuning, b: &Bound, diags: &mut Diagnostics) -> Result<Compil
         let mut selected_amp_model = None;
         for c in 0..n as u32 {
             let bank = whole(id::CH_TUNING + c, "ChTuning")?;
+            if bank > 2 {
+                return Err(bad(format!("Ch{c}Tuning {bank} is not a bank 0..=2")));
+            }
             if bank != 0 && !(static_release && bank <= 2) {
                 unsupported.push(format!("Ch{c}Tuning selects bank {bank} instead of 0"));
             }
@@ -767,8 +770,8 @@ fn compile_lsm2(t: &Tuning, b: &Bound, diags: &mut Diagnostics) -> Result<Compil
                 (id::MANAGER_DISPLACEMENT, "displacement"),
                 (id::MANAGER_VELOCITY, "velocity"),
             ] {
-                if get(id::model(m, ty, id::M_ENABLE_RES1))? == 0.0 {
-                    let feature = format!("type {ty} {manager} model without resonator 1");
+                if get(id::model(m, bank, id::M_ENABLE_RES1))? == 0.0 {
+                    let feature = format!("bank {bank} {manager} model without resonator 1");
                     if !unsupported.contains(&feature) {
                         unsupported.push(feature);
                     }
@@ -781,8 +784,8 @@ fn compile_lsm2(t: &Tuning, b: &Bound, diags: &mut Diagnostics) -> Result<Compil
                     (id::M_PASSIVE_RADIATOR, "passive radiator"),
                 ] {
                     let bounded = static_release && m == id::MANAGER_ADMITTANCE && k == id::M_ENABLE_LR2;
-                    if !bounded && get(id::model(m, ty, k))? != 0.0 {
-                        let feature = format!("type {ty} {manager} {name}");
+                    if !bounded && get(id::model(m, bank, k))? != 0.0 {
+                        let feature = format!("bank {bank} {manager} {name}");
                         if !unsupported.contains(&feature) {
                             unsupported.push(feature);
                         }
@@ -867,18 +870,19 @@ fn compile_lsm2(t: &Tuning, b: &Bound, diags: &mut Diagnostics) -> Result<Compil
     let mut amp_model = None;
     let pressure = pressure_records(guarded, pressure_record_count(t), &lane_sides(t, n));
     for c in 0..n as u32 {
-        if whole(id::CH_TUNING + c, "ChTuning")? > if guarded { 2 } else { 0 } {
+        let bank = whole(id::CH_TUNING + c, "ChTuning")?;
+        if bank > if guarded { 2 } else { 0 } {
             return Err(refuse(&format!("Ch{c}Tuning selects a bank other than 0 (TODO(SPEC) banks)")));
         }
         let ty = whole(id::CH_SPEAKER_TYPE + c, "ChSpeakerType")?;
         if ty > 2 {
             return Err(bad(format!("Ch{c}SpeakerType {ty} is not a type A/B/C")));
         }
-        if get(id::thermal(ty, id::T_ENABLE))? == 0.0 {
-            return Err(bad(format!("channel {c}'s thermal type {ty} is disabled")));
+        if get(id::thermal(bank, id::T_ENABLE))? == 0.0 {
+            return Err(bad(format!("channel {c}'s thermal bank {bank} is disabled")));
         }
         for m in [id::MANAGER_ADMITTANCE, id::MANAGER_DISPLACEMENT, id::MANAGER_VELOCITY] {
-            let f = |k: u32| get(id::model(m, ty, k));
+            let f = |k: u32| get(id::model(m, bank, k));
             if !guarded && f(id::M_ENABLE_RES1)? == 0.0 {
                 return Err(refuse(&format!("channel {c} model without resonator 1")));
             }
@@ -896,14 +900,14 @@ fn compile_lsm2(t: &Tuning, b: &Bound, diags: &mut Diagnostics) -> Result<Compil
         }
         // Spec 15.1: a manager whose UseGenericModelParametersRdc or
         // ...Resonator1 flag is set takes that part from the family row
-        // embedded in the preset, its first mechanical row (the type's
+        // embedded in the preset, its first mechanical row (the bank's
         // impedance block); later writes of the manager's own fields do not
         // move it (rig law 1).
         let row = |m: u32, t: u32| -> Result<[f32; 5]> {
             let f = |k: u32| get(id::model(m, t, k));
             Ok([f(id::M_RDC)?, f(id::M_BL)?, f(id::M_MMS_G)? * 1e-3, f(id::M_RMS)?, f(id::M_KMS)?])
         };
-        let family = row(id::MANAGER_IMPEDANCE, if guarded { ty } else { 0 })?;
+        let family = row(id::MANAGER_IMPEDANCE, bank)?;
         let mut model_generic = 0u32;
         let mut explicit = [[0.0f32; 5]; 3];
         use sgv2_core::lsm2::generic as gen;
@@ -915,15 +919,15 @@ fn compile_lsm2(t: &Tuning, b: &Bound, diags: &mut Diagnostics) -> Result<Compil
         .into_iter()
         .enumerate()
         {
-            explicit[mi] = row(m, ty)?;
-            if get(id::model(m, ty, id::M_USE_GENERIC_RDC))? != 0.0 {
+            explicit[mi] = row(m, bank)?;
+            if get(id::model(m, bank, id::M_USE_GENERIC_RDC))? != 0.0 {
                 model_generic |= rdc_bit;
             }
-            if get(id::model(m, ty, id::M_USE_GENERIC_RES1))? != 0.0 {
+            if get(id::model(m, bank, id::M_USE_GENERIC_RES1))? != 0.0 {
                 model_generic |= res_bit;
             }
         }
-        let th = |k: u32| get(id::thermal(ty, k));
+        let th = |k: u32| get(id::thermal(bank, k));
         let ch = |k: u32| get(id::channel(c, k));
         let model = whole(id::channel(c, id::CH_POWER_AMP_MODEL), "PowerAmpModel")?;
         if model > 2 {
@@ -975,7 +979,7 @@ fn compile_lsm2(t: &Tuning, b: &Bound, diags: &mut Diagnostics) -> Result<Compil
         // transfer cannot represent is refused.
         if get(id::controller(id::C_COMPENSATE_RESONATORS))? != 0.0 {
             let m = id::MANAGER_ACCELERATION;
-            let k = |o: u32| get(id::model(m, ty, o));
+            let k = |o: u32| get(id::model(m, bank, o));
             if k(id::M_USE_COMPENSATION)? != 0.0 {
                 if k(id::M_ENABLE_RES1)? == 0.0 {
                     return Err(refuse(&format!("channel {c} compensation without resonator 1")));
@@ -990,7 +994,7 @@ fn compile_lsm2(t: &Tuning, b: &Bound, diags: &mut Diagnostics) -> Result<Compil
                         return Err(refuse(&format!("channel {c} compensation with {what}")));
                     }
                 }
-                let own = row(m, ty)?;
+                let own = row(m, bank)?;
                 let rdc = if k(id::M_USE_GENERIC_RDC)? != 0.0 { family[0] } else { own[0] };
                 let res1 = if k(id::M_USE_GENERIC_RES1)? != 0.0 { family } else { own };
                 x.compensation = [
@@ -1009,26 +1013,27 @@ fn compile_lsm2(t: &Tuning, b: &Bound, diags: &mut Diagnostics) -> Result<Compil
         }
         // rig law 6: the peak axis reserves the bank's pilot amplitude
         // (PilotToneAmplitude_dB, offset 2 of the bank's pilot block)
-        let bank = whole(id::CH_TUNING + c, "ChTuning")?;
         let pilot_db = get(id::PILOT[bank.min(2) as usize] + id::P_AMPLITUDE_DB)?;
         x.pilot_reserve = libm_pow10(f64::from(pilot_db) / 20.0) as f32;
         x.resolve_models();
-        if static_release && get(id::model(id::MANAGER_ADMITTANCE, ty, id::M_ENABLE_LR2))? != 0.0 {
-            // The current model has no inductive branch: it is scaled so
-            // that leaving the branch out cannot lower the modeled power
-            // (lr2_admittance_bound). A generic flag selects the type's
-            // impedance block's branch, as for the other model parts; the
-            // bound then covers both blocks' branches, so it holds whichever
-            // the native unit reads.
-            let generic = get(id::model(id::MANAGER_ADMITTANCE, ty, id::M_USE_GENERIC_LR2))? != 0.0;
+        if static_release && get(id::model(id::MANAGER_ADMITTANCE, bank, id::M_ENABLE_LR2))? != 0.0 {
+            // A generic flag selects the bank's impedance block's branch as
+            // well as the admittance block's. When all selected blocks agree
+            // and the passive LR2 branch yields a strictly stable, passive
+            // discrete admittance cascade across all supported stream rates,
+            // model the LR2 branch directly in the current filter. Otherwise
+            // fall back to scaling the single-biquad current model by the
+            // conservative worst-case bound (lr2_admittance_bound).
+            let generic = get(id::model(id::MANAGER_ADMITTANCE, bank, id::M_USE_GENERIC_LR2))? != 0.0;
             let blocks: &[u32] =
                 if generic { &[id::MANAGER_ADMITTANCE, id::MANAGER_IMPEDANCE] } else { &[id::MANAGER_ADMITTANCE] };
             let mut bound = 1.0f32;
+            let mut branches = Vec::with_capacity(blocks.len());
             for &src in blocks {
                 let branch = [
-                    get(id::model(src, ty, id::M_LR2_R2))?,
-                    get(id::model(src, ty, id::M_LR2_LE))?,
-                    get(id::model(src, ty, id::M_LR2_L2))?,
+                    get(id::model(src, bank, id::M_LR2_R2))?,
+                    get(id::model(src, bank, id::M_LR2_LE))?,
+                    get(id::model(src, bank, id::M_LR2_L2))?,
                 ];
                 let Some(k) = lr2_admittance_bound(&x, branch) else {
                     return Err(bad(format!(
@@ -1037,23 +1042,55 @@ fn compile_lsm2(t: &Tuning, b: &Bound, diags: &mut Diagnostics) -> Result<Compil
                     )));
                 };
                 bound = bound.max(k);
+                branches.push(branch);
             }
-            x.admittance_bound = bound;
-            if bound == 1.0 {
+            const RATES: [f64; 6] = [44_100.0, 48_000.0, 88_200.0, 96_000.0, 176_400.0, 192_000.0];
+            let first = branches[0];
+            let active = first[1] > 0.0 || (first[0] > 0.0 && first[2] > 0.0);
+            let same = branches.iter().all(|&b| b == first);
+            let modeled = active
+                && same
+                && RATES.iter().all(|&rate| {
+                    lsm2::lr2_current_sections(
+                        f64::from(x.rdc),
+                        f64::from(x.bl),
+                        f64::from(x.mms_kg),
+                        f64::from(x.rms),
+                        f64::from(x.kms),
+                        [f64::from(first[0]), f64::from(first[1]), f64::from(first[2])],
+                        rate,
+                    )
+                    .is_some()
+                });
+            if modeled {
+                x.lr2 = first;
+                x.admittance_bound = 1.0;
                 diags.info(
-                    "lsm2-lr2-bounded",
+                    "lsm2-lr2-modeled",
                     "compile",
-                    format!("channel {c}: the current model leaves out the admittance inductance, which only lowers the power it models"),
+                    format!("channel {c}: modeling the passive LR2 admittance inductance branch directly"),
                 );
             } else {
-                diags.info(
-                    "lsm2-lr2-bounded",
-                    "compile",
-                    format!(
-                        "channel {c}: the current model leaves out the admittance inductance, which would raise the power \
-                         by up to a factor {bound}: the current model is scaled by it, so the modeled power stays at or above"
-                    ),
-                );
+                x.lr2 = [0.0; 3];
+                x.admittance_bound = bound;
+                if bound == 1.0 {
+                    diags.info(
+                        "lsm2-lr2-bounded",
+                        "compile",
+                        format!(
+                            "channel {c}: the current model leaves out the admittance inductance, which only lowers the power it models"
+                        ),
+                    );
+                } else {
+                    diags.info(
+                        "lsm2-lr2-bounded",
+                        "compile",
+                        format!(
+                            "channel {c}: the current model leaves out the admittance inductance, which would raise the power \
+                             by up to a factor {bound}: the current model is scaled by it, so the modeled power stays at or above"
+                        ),
+                    );
+                }
             }
         }
         arr(id::CH_VELOCITY_LIMIT0, &mut x.velocity_limit)?;

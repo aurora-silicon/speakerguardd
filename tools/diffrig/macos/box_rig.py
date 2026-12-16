@@ -9,7 +9,12 @@ compiles the same saved state as provisioning does and runs v2's box.
 Both render the same signals offline: steady sines on a third-octave grid
 at several input levels and pink noise at several levels, identical on
 every box channel. Per case and channel it reports the steady-state RMS of
-each side (second half of the render) and v2 minus macOS in dB.
+each side (second half of the render) and v2 minus macOS in dB. Sines,
+steps and bursts also report the largest (window_diff_db) and smallest
+(window_min_diff_db) window differences, including the onset. Only excess
+is a failure. Sine windows compare the same sample positions, so timing
+differences can affect the score. A channel with no complete window at
+or above the reference floor uses its steady difference.
 
     box_rig.py --tunings DIR --aid N --box NAME --ch C --v2 PATH/voicing-box-render \
         --work DIR [--json OUT] [--levels 0,-6,-12,-24,-40] [--tol 0.05]
@@ -34,6 +39,7 @@ except ModuleNotFoundError:
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FS = 48000
+WINDOWED_CASES = ("sine_", "step_", "burst_")
 FREQS = [25, 31.5, 40, 50, 63, 80, 100, 125, 160, 200, 250, 315, 400, 500, 630, 800, 1000, 1250,
          1600, 2000, 2500, 3150, 4000, 5000, 6300, 8000, 10000, 12500, 16000]
 FACTORY = {"mstk": "AUMeisterStueckFactory", "tmst": "AUToneMeisterFactory", "vben": "AUVirtualBassFactory",
@@ -76,7 +82,7 @@ def split_v2(a):
         mac, v2 = floats(fmac), floats(fv2)
         frames = min(len(mac), len(v2)) // a.ch
         half = frames // 2
-        m, v, window = [], [], []
+        m, v, window, window_min = [], [], [], []
         for channel in range(a.ch):
             def rms(values, begin, end):
                 count = max(1, end - begin)
@@ -84,21 +90,28 @@ def split_v2(a):
             mr, vr = rms(mac, half, frames), rms(v2, half, frames)
             m.append(20 * math.log10(mr + 1e-15))
             v.append(20 * math.log10(vr + 1e-15))
-            wd = -1e9
+            steady = v[-1] - m[-1]
+            if not name.startswith(WINDOWED_CASES):
+                window.append(steady)
+                window_min.append(steady)
+                continue
+            high, low = -math.inf, math.inf
             for at in range(0, frames - window_frames + 1, window_frames):
                 mwr, vwr = rms(mac, at, at + window_frames), rms(v2, at, at + window_frames)
                 if mwr >= 10 ** (a.window_floor_db / 20):
-                    wd = max(wd, 20 * math.log10((vwr + 1e-15) / (mwr + 1e-15)))
-            window.append(wd if name.startswith(("step_", "burst_")) else v[-1] - m[-1])
+                    delta = 20 * math.log10((vwr + 1e-15) / (mwr + 1e-15))
+                    high, low = max(high, delta), min(low, delta)
+            window.append(high if high != -math.inf else steady)
+            window_min.append(low if low != math.inf else steady)
         diff = [vv - mm for vv, mm in zip(v, m)]
         worst = max(worst, max(diff), max(window))
         rows.append({"case": name, "mac_db": m, "v2_db": v, "diff_db": diff,
-                     "window_diff_db": window, "latency_frames": 0})
+                     "window_diff_db": window, "window_min_diff_db": window_min, "latency_frames": 0})
     if os.path.exists(fv2):
         os.unlink(fv2)
     over = [row for row in rows if max(max(row["diff_db"]), max(row["window_diff_db"])) > a.tol]
     summary = {"aid": a.aid, "box": a.box, "slot": a.slot, "cases": len(rows), "worst_over_db": worst,
-               "min_diff_db": min(min(min(row["diff_db"]), min(row["window_diff_db"])) for row in rows),
+               "min_diff_db": min(min(min(row["diff_db"]), min(row["window_min_diff_db"])) for row in rows),
                "over": len(over),
                "worst_cases": sorted(rows, key=lambda row: -max(max(row["diff_db"]),
                                                                   max(row["window_diff_db"])))[:5]}
@@ -123,15 +136,18 @@ def rms_db(y):
     return [float(20 * np.log10(np.sqrt(np.mean(h[:, c] ** 2)) + 1e-15)) for c in range(y.shape[1])]
 
 
-def window_diff_db(v2, mac, frames, floor_db):
-    worst = [-1e9] * mac.shape[1]
+def window_extrema_db(v2, mac, frames, floor_db, steady):
+    high = [-math.inf] * mac.shape[1]
+    low = [math.inf] * mac.shape[1]
     for at in range(0, len(mac) - frames + 1, frames):
         for c in range(mac.shape[1]):
             mr = np.sqrt(np.mean(mac[at:at + frames, c] ** 2)) + 1e-15
             vr = np.sqrt(np.mean(v2[at:at + frames, c] ** 2)) + 1e-15
             if mr >= 10 ** (floor_db / 20):
-                worst[c] = max(worst[c], float(20 * np.log10(vr / mr)))
-    return worst
+                delta = float(20 * np.log10(vr / mr))
+                high[c], low[c] = max(high[c], delta), min(low[c], delta)
+    return ([w if w != -math.inf else d for w, d in zip(high, steady)],
+            [w if w != math.inf else d for w, d in zip(low, steady)])
 
 
 def align_envelopes(v2, mac, hop=48, max_lag_ms=30):
@@ -281,20 +297,24 @@ def main():
         m = rms_db(mac)
         v = rms_db(v2)
         d = [vv - mm for vv, mm in zip(v, m)]
-        window = (window_diff_db(v2, mac, max(1, int(a.window_ms * FS / 1000)), a.window_floor_db)
-                  if name.startswith(("step_", "burst_")) else d.copy())
+        if name.startswith(WINDOWED_CASES):
+            window, window_min = window_extrema_db(v2, mac, max(1, int(a.window_ms * FS / 1000)),
+                                                    a.window_floor_db, d)
+        else:
+            window, window_min = d, d
         worst = max(worst, max(d), max(window))
         rows.append({"case": name, "mac_db": m, "v2_db": v, "diff_db": d, "window_diff_db": window,
-                     "latency_frames": latency})
+                     "window_min_diff_db": window_min, "latency_frames": latency})
     for f in (fin, fmac, fv2):
         if os.path.exists(f):
             os.unlink(f)
     over = [r for r in rows if max(max(r["diff_db"]), max(r["window_diff_db"])) > a.tol]
     summary = {"aid": a.aid, "box": a.box, "slot": a.slot, "cases": len(rows), "worst_over_db": worst,
-               "min_diff_db": min(min(min(r["diff_db"]), min(r["window_diff_db"])) for r in rows), "over": len(over),
+               "min_diff_db": min(min(min(r["diff_db"]), min(r["window_min_diff_db"])) for r in rows), "over": len(over),
                "worst_cases": sorted(rows, key=lambda r: -max(max(r["diff_db"]), max(r["window_diff_db"])))[:5]}
     if a.json:
-        json.dump({"summary": summary, "rows": rows}, open(a.json, "w"), indent=1)
+        with open(a.json, "w") as stream:
+            json.dump({"summary": summary, "rows": rows}, stream, indent=1)
     print(json.dumps({k: summary[k] for k in ("aid", "box", "cases", "worst_over_db", "min_diff_db", "over")}))
     for r in summary["worst_cases"][:3]:
         print("   ", r["case"], "mac", [round(x, 2) for x in r["mac_db"]], "v2-mac", [round(x, 2) for x in r["diff_db"]],

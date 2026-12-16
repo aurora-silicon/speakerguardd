@@ -27,7 +27,10 @@ pub struct Binding {
 impl Binding {
     pub fn machine(&self) -> Option<&str> {
         let end = self.machine.iter().position(|&b| b == 0).unwrap_or(MACHINE_LEN);
-        (end > 0).then(|| core::str::from_utf8(&self.machine[..end]).ok()).flatten()
+        if end == 0 || self.machine[end..].iter().any(|&b| b != 0) {
+            return None;
+        }
+        core::str::from_utf8(&self.machine[..end]).ok()
     }
     pub fn unit_bound(&self) -> bool {
         self.unit.iter().any(|&b| b != 0)

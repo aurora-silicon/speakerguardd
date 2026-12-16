@@ -23,6 +23,7 @@ const SKIP: &[&str] = &[
     "aurora-speaker-tuning/src/lsid.rs",
     "aurora-speaker-tuning/src/lattice.rs",
     "aurora-speaker-tuning/src/machine.rs",
+    "aurora-speaker-tuning/src/mechanisms.rs",
     "aurora-speaker-tuning/src/mic.rs",
     "aurora-speaker-tuning/src/spatial.rs",
     "aurora-speaker-tuning/src/units.rs",
@@ -46,6 +47,7 @@ const SKIP: &[&str] = &[
 /// root, relative to `crates/`) is left out of the hash too: companion chains
 /// (microphone, spatial audio) that share the crates without rendering voicing.
 const SKIP_DECLARATIONS: &[(&str, &str)] = &[
+    ("aurora-speaker-tuning/src/lib.rs", "pub mod mechanisms;"),
     ("aurora-speaker-tuning/src/lib.rs", "pub mod mic;"),
     ("aurora-speaker-tuning/src/lib.rs", "pub mod spatial;"),
     ("sgv2-core/src/lib.rs", "pub mod mic;"),

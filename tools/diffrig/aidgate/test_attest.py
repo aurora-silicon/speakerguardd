@@ -107,6 +107,51 @@ class Verdicts(unittest.TestCase):
         self.assertEqual(v["verdict"], "pass", v)
         self.assertNotIn("chaotic_cells", v)
 
+    def test_chaotic_tone_cell_is_held_to_its_program_tone(self):
+        # (delta dB, macOS RMS, (tone dB, macOS tone RMS, v2 RMS)); synthetic numbers only
+        peak = 0.5                          # -6 dBFS lane peak
+        deep = 10 ** (-67 / 20)             # the cell: -67 dBFS, mostly residue
+        tone = 10 ** (-79 / 20)             # its program tone: 73 dB under the peak, resolved
+        lost = 10 ** (-140 / 20)            # a tone 134 dB under the peak: residue itself
+        ok = {"seg": "pink_-30", "lane": 0, "louder": 0.01, "quieter": -0.01, "floor_quieter": None,
+              "chaotic": None}
+        # residue 2.3 dB louder, outside a 1.9 dB spread, but the tone matches: passes, reported
+        c = attest.cell("tone_4000_0", 0, [(2.30, deep, (0.02, tone, deep * 1.3))], peak, 1.9)
+        v = attest.verdict([ok, c])
+        self.assertEqual(v["verdict"], "pass", v)
+        self.assertEqual(v["tone_cells"], 1)
+        self.assertIsNone(c["chaotic"])
+        # the tone itself off by more than the ordinary tolerance: refused, louder or quieter
+        for t in (0.30, -1.20):
+            v = attest.verdict([ok, attest.cell("tone_4000_0", 0, [(0.10, deep, (t, tone, deep))], peak, 1.9)])
+            self.assertEqual(v["verdict"], "refused", (t, v))
+        # v2's whole level climbs out of the chaotic depth: the whole measurement, ordinary tolerance
+        loud = 10 ** (-55 / 20)
+        v = attest.verdict([ok, attest.cell("tone_4000_0", 0, [(12.0, deep, (0.0, tone, loud))], peak, 1.9)])
+        self.assertEqual(v["verdict"], "refused", v)
+        # a tone too deep to resolve keeps the spread rule
+        v = attest.verdict([ok, attest.cell("tone_4000_0", 0, [(2.30, deep, (0.0, lost, deep))], peak, 1.9)])
+        self.assertEqual(v["verdict"], "refused", v)
+        v = attest.verdict([ok, attest.cell("tone_4000_0", 0, [(1.80, deep, (9.0, lost, deep))], peak, 1.9)])
+        self.assertEqual(v["verdict"], "pass", v)
+        # a main-band cell is unaffected by its tone
+        main = 10 ** (-20 / 20)
+        v = attest.verdict([ok, attest.cell("tone_4000_0", 0, [(0.30, main, (0.0, main, main))], peak, None)])
+        self.assertEqual(v["verdict"], "refused", v)
+
+    def test_tone_part_measures_the_segment_frequency(self):
+        import numpy as np
+        t = np.arange(24000) / attest.FS
+        x = 0.01 * np.sin(2 * np.pi * 4000 * t) + 0.05 * np.sin(2 * np.pi * 60 * t)
+        y = 0.0102 * np.sin(2 * np.pi * 4000 * t + 0.3) + 0.08 * np.sin(2 * np.pi * 61 * t)
+        db, tx, ry = attest.tone_part(x, y, 4000.0, np)
+        self.assertAlmostEqual(db, 20 * np.log10(1.02), places=3)
+        self.assertAlmostEqual(tx, 0.01 / np.sqrt(2), places=5)
+        self.assertGreater(ry, 0.05)
+        self.assertEqual(attest.tone_hz({"name": "tone_31.5_-12", "kind": "steady"}), 31.5)
+        self.assertIsNone(attest.tone_hz({"name": "pink_-30", "kind": "steady"}))
+        self.assertIsNone(attest.tone_hz({"name": "step_down_2000", "kind": "dynamic"}))
+
     def test_nothing_measured_is_refused(self):
         self.assertEqual(attest.verdict([])["verdict"], "refused")
 
@@ -161,6 +206,121 @@ class Sliders(unittest.TestCase):
                 if e["verdict"] == "pass":
                     self.assertEqual(set(got), {round(s, 6) for s in attest.SLIDERS}, (r["build"], e["aid"]))
                     self.assertTrue(all(v == "pass" for v in got.values()), (r["build"], e["aid"], got))
+
+
+FAKE_TUNING = """#!/usr/bin/env python3
+import json, os, sys
+a = sys.argv[1:]
+aid = a[a.index("--aid") + 1]
+print(json.dumps({"key": "k" + aid, "law": os.environ["FAKE_LAW"], "aid": int(aid),
+                  "steps": [{"name": "compiler-gaps", "result": "pass", "detail": ""}]}))
+"""
+FAKE_RENDER = """#!/usr/bin/env python3
+import os, sys
+a = sys.argv[1:]
+if os.environ.get("FAKE_RENDER_FAILS"):
+    sys.exit(3)
+mvsc = a[a.index("--mvsc") + 1]
+if a[a.index("--mvol") + 1] == "auto":
+    print(f"mvol auto: {mvsc} -> {-10.0 * (1 - float(mvsc)):.3f} dB", file=sys.stderr)
+    sys.exit(0)
+out = a[a.index("--out") + 1]
+open(out, "w").write(f"{a[a.index('--aid') + 1]} {mvsc} {os.environ.get('FAKE_SKEW', '')}")
+"""
+
+
+class Relaw(unittest.TestCase):
+    """attest.py relaw carries parity.json to new code only when every tuning gates identically."""
+
+    def setUp(self):
+        import json, tempfile
+        self.tmp = tempfile.TemporaryDirectory()
+        d = self.d = self.tmp.name
+        self.bins = {}
+        for name, law in (("old", "L1"), ("new", "L2")):
+            b = os.path.join(d, name)
+            os.makedirs(b)
+            for tool, src in (("aurora-speaker-tuning", FAKE_TUNING), ("voicing-render", FAKE_RENDER)):
+                f = os.path.join(b, tool)
+                with open(f, "w") as fh:
+                    fh.write(src)
+                os.chmod(f, 0o755)
+            self.bins[name] = (b, law)
+        open(os.path.join(d, "prog.f32"), "wb").close()
+        self.parity = os.path.join(d, "parity.json")
+        entry = lambda aid: {"key": f"k{aid}", "aid": aid, "verdict": "pass"}
+        json.dump({"format": 2, "law": "L1", "tolerance": {}, "releases": [
+            {"build": "25G83", "entries": [entry(3), entry(4)]},
+            {"build": "26B8125", "entries": [entry(49)]}]}, open(self.parity, "w"))
+        self.variants = {}
+        for build, aids in (("25G83", (3, 4)), ("26B8125", (49,))):
+            p = os.path.join(d, f"v-{build}.json")
+            json.dump({"build": build, "variants": [{"aid": x, "speaker_id": None, "tree": d, "key": f"k{x}"}
+                                                    for x in aids]}, open(p, "w"))
+            self.variants[build] = p
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_relaw(self, builds=("25G83", "26B8125"), **env):
+        import types
+        from unittest import mock
+        out = os.path.join(self.d, "out.json")
+        a = types.SimpleNamespace(parity=self.parity, old_bin=self.bins["old"][0], new_bin=self.bins["new"][0],
+                                  prog=os.path.join(self.d, "prog"), out=out, work=os.path.join(self.d, "w"),
+                                  jobs=2, variants=[f"{b}={self.variants[b]}" for b in builds])
+        real = attest.relaw_side
+
+        def side(bin_dir, *rest):
+            law = "L1" if bin_dir == self.bins["old"][0] else "L2"
+            extra = {k: v for k, v in env.items() if k != "FAKE_SKEW" or bin_dir == self.bins["new"][0]}
+            with mock.patch.dict(os.environ, {"FAKE_LAW": law, **extra}):
+                return real(bin_dir, *rest)
+
+        def law_env(cmd):
+            law = "L1" if cmd[0].startswith(self.bins["old"][0]) else "L2"
+            with mock.patch.dict(os.environ, {"FAKE_LAW": law}):
+                return real_run_json(cmd)
+        real_run_json = attest.run_json
+        with mock.patch.object(attest, "relaw_side", side), mock.patch.object(attest, "run_json", law_env):
+            try:
+                attest.relaw(a)
+            except SystemExit as e:
+                return None, str(e)
+        import json
+        return json.load(open(out)), None
+
+    def test_identical_rendering_carries_only_the_law(self):
+        import json
+        doc, err = self.run_relaw()
+        self.assertIsNone(err)
+        before = json.load(open(self.parity))
+        self.assertEqual(doc["law"], "L2")
+        self.assertEqual({**doc, "law": "L1"}, before)
+
+    def test_a_render_difference_refuses(self):
+        doc, err = self.run_relaw(FAKE_SKEW="1")
+        self.assertIsNone(doc)
+        self.assertIn("render or check differently", err)
+
+    def test_renders_failing_on_both_sides_are_no_evidence(self):
+        doc, err = self.run_relaw(FAKE_RENDER_FAILS="1")
+        self.assertIsNone(doc)
+        self.assertIn("render or check differently", err)
+
+    def test_every_release_block_needs_its_variants(self):
+        doc, err = self.run_relaw(builds=("25G83",))
+        self.assertIsNone(doc)
+        self.assertIn("every release block", err)
+
+    def test_the_old_build_must_be_the_files_law(self):
+        import json
+        doc = json.load(open(self.parity))
+        doc["law"] = "L0"
+        json.dump(doc, open(self.parity, "w"))
+        doc, err = self.run_relaw()
+        self.assertIsNone(doc)
+        self.assertIn("relaw only carries a file from the code that produced it", err)
 
 
 if __name__ == "__main__":

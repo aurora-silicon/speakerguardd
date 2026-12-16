@@ -1066,6 +1066,109 @@ fn static_lsid_lanes_may_use_their_tuning_bank() {
 }
 
 #[test]
+fn static_lsid_lanes_resolve_thermal_and_models_from_tuning_bank() {
+    use sgv2_core::{Io, ProtectionUnit};
+    // Assign ChTuning and ChSpeakerType differently per lane:
+    //   lane 0: ChTuning = 0, ChSpeakerType = 1
+    //   lane 1: ChTuning = 1, ChSpeakerType = 0
+    //   lane 2: ChTuning = 2, ChSpeakerType = 1
+    //   lane 3: ChTuning = 1, ChSpeakerType = 1
+    // Synthetic parameters per bank (0, 1, 2):
+    let bank_thermal = [
+        (25.0f32, 3.0f32, 40.0f32, 100.0f32, 42.0f32),
+        (35.0f32, 4.0f32, 50.0f32, 120.0f32, 44.0f32),
+        (80.0f32, 0.5f32, 60.0f32, 80.0f32, 46.0f32),
+    ];
+    let bank_model = [
+        (4.0f32, 1.5f32, 1.0f32, 1.2f32, 8000.0f32),
+        (6.0f32, 1.8f32, 1.4f32, 1.6f32, 9500.0f32),
+        (3.5f32, 0.6f32, 0.2f32, 0.3f32, 5000.0f32),
+    ];
+    let bank_lr2 = [(0.2f32, 60e-6f32, 35e-6f32), (0.3f32, 80e-6f32, 45e-6f32), (1e-5f32, 1e-6f32, 0.2f32)];
+    let tunings = [0u32, 1, 2, 1];
+    let spk_types = [1u32, 0, 1, 1];
+
+    let (_, guarded) = static_case("c-lsid-bank-resolve", |m| {
+        m.insert(id::PILOT[1] + id::P_AMPLITUDE_DB, -40.0);
+        m.insert(id::PILOT[2] + id::P_AMPLITUDE_DB, -40.0);
+        for c in 0..4 {
+            m.insert(id::CH_TUNING + c as u32, tunings[c] as f32);
+            m.insert(id::CH_SPEAKER_TYPE + c as u32, spk_types[c] as f32);
+        }
+        for b in 0..3 {
+            let tb = b as u32;
+            let (rv, tv, rm, tm, amb) = bank_thermal[b];
+            m.insert(id::thermal(tb, id::T_RTH_VC), rv);
+            m.insert(id::thermal(tb, id::T_TAU_VC), tv);
+            m.insert(id::thermal(tb, id::T_RTH_MG), rm);
+            m.insert(id::thermal(tb, id::T_TAU_MG), tm);
+            m.insert(id::thermal(tb, id::T_AMBIENT), amb);
+            let (rdc, bl, mms_g, rms, kms) = bank_model[b];
+            for mgr in [id::MANAGER_IMPEDANCE, id::MANAGER_ADMITTANCE, id::MANAGER_DISPLACEMENT, id::MANAGER_VELOCITY] {
+                m.insert(id::model(mgr, tb, id::M_USE_GENERIC_RDC), 0.0);
+                m.insert(id::model(mgr, tb, id::M_USE_GENERIC_RES1), 0.0);
+                m.insert(id::model(mgr, tb, id::M_RDC), rdc);
+                m.insert(id::model(mgr, tb, id::M_BL), bl);
+                m.insert(id::model(mgr, tb, id::M_MMS_G), mms_g);
+                m.insert(id::model(mgr, tb, id::M_RMS), rms);
+                m.insert(id::model(mgr, tb, id::M_KMS), kms);
+            }
+            let (r2, le, l2) = bank_lr2[b];
+            m.insert(id::model(id::MANAGER_ADMITTANCE, tb, id::M_ENABLE_LR2), if b == 2 { 1.0 } else { 0.0 });
+            m.insert(id::model(id::MANAGER_ADMITTANCE, tb, id::M_USE_GENERIC_LR2), 0.0);
+            m.insert(id::model(id::MANAGER_ADMITTANCE, tb, id::M_LR2_R2), r2);
+            m.insert(id::model(id::MANAGER_ADMITTANCE, tb, id::M_LR2_LE), le);
+            m.insert(id::model(id::MANAGER_ADMITTANCE, tb, id::M_LR2_L2), l2);
+        }
+    });
+
+    let (mut unit, _) = released(&guarded);
+    let params = *unit.params();
+    for (c, &bank) in tunings.iter().enumerate() {
+        let b = bank as usize;
+        let cp = params.ch[c];
+        let (rv, tv, rm, tm, amb) = bank_thermal[b];
+        let (rdc, bl, mms_g, rms, kms) = bank_model[b];
+        assert_eq!(cp.rth_vc, rv, "ch{c} rth_vc");
+        assert_eq!(cp.tau_vc, tv, "ch{c} tau_vc");
+        assert_eq!(cp.rth_mag, rm, "ch{c} rth_mag");
+        assert_eq!(cp.tau_mag, tm, "ch{c} tau_mag");
+        assert_eq!(cp.ambient, amb, "ch{c} ambient");
+        assert_eq!(cp.rdc, rdc, "ch{c} rdc");
+        assert_eq!(cp.bl, bl, "ch{c} bl");
+        assert_eq!(cp.mms_kg, mms_g * 1e-3, "ch{c} mms_kg");
+        assert_eq!(cp.rms, rms, "ch{c} rms");
+        assert_eq!(cp.kms, kms, "ch{c} kms");
+        if b == 2 {
+            // Bank 2's extreme L2/R2 pole rounds to the unit circle in f32 at
+            // 192 kHz, so it falls back to the conservative scalar bound.
+            assert_eq!(cp.lr2, [0.0; 3], "bank 2 LR2 fallback");
+            assert!(cp.admittance_bound > 1.0, "bank 2 LR2 bound should exceed 1.0");
+        } else {
+            assert_eq!(cp.lr2, [0.0; 3], "bank {b} LR2 off");
+            assert_eq!(cp.admittance_bound, 1.0, "bank {b} LR2 bound");
+        }
+    }
+
+    // Drive a short loud synthetic 60 Hz burst: lane 2 (bank 2: high Rth_vc, short tau_vc)
+    // heats and requests temperature limiting promptly, unlike bank 1.
+    let frames = 4800usize;
+    let input: Vec<f32> = (0..frames).map(|i| (2.0 * std::f32::consts::PI * 60.0 * i as f32 / 48000.0).sin()).collect();
+    let mut storage = vec![vec![0.0f32; frames]; 4];
+    let mut output: Vec<_> = storage.iter_mut().map(|s| s.as_mut_slice()).collect();
+    let h = unit.process(Io { input: &[&input[..]; 4], output: &mut output, sense: &[], frames });
+    assert!(!h.is_failsafe(), "{h:?}");
+    let mut telem = sgv2_core::Telemetry::new();
+    unit.telemetry(&mut telem);
+    assert!(
+        telem.channels[2].axis_gain[4] < 0.9,
+        "lane 2 bank-2 temp axis should bite: {:?}",
+        telem.channels[2].axis_gain
+    );
+    assert_eq!(telem.channels[1].axis_gain[4], 1.0, "lane 1 bank-1 should stay unattenuated");
+}
+
+#[test]
 fn static_lsid_admittance_inductance_never_lowers_the_modeled_power() {
     let branch = |r2: f32, le: f32, l2: f32| {
         move |m: &mut BTreeMap<u32, f32>| {
@@ -1080,21 +1183,43 @@ fn static_lsid_admittance_inductance_never_lowers_the_modeled_power() {
             }
         }
     };
-    // A resistive-inductive branch only adds impedance at every frequency:
-    // the current model runs as it stands.
+    // A passive resistive-inductive branch is modeled directly by the two-stage
+    // current filter, with admittance_bound = 1.0.
     let (plain, guarded) = static_case("c-lsid-lr2", branch(0.2, 60e-6, 35e-6));
     let (unit, d) = released(&guarded);
-    assert!(d.items.iter().any(|i| i.code == "lsm2-lr2-bounded"));
-    assert!(unit.params().ch[..4].iter().all(|c| c.admittance_bound == 1.0));
+    assert!(d.items.iter().any(|i| i.code == "lsm2-lr2-modeled"));
+    assert!(unit.params().ch[..4].iter().all(|c| c.lr2 == [0.2, 60e-6, 35e-6] && c.admittance_bound == 1.0));
     assert!(refusal(&plain).contains("LR2 inductance"));
-    // A large L2 behind a tiny R2 lowers |Z| just above the resonance, where
-    // the motional part is capacitive: the model without it would under-read,
-    // so the current model is scaled until it no longer does.
+    // A large L2 behind a tiny R2 has a 20,000 s pole that rounds onto the
+    // unit circle in binary32 at 192 kHz, so it cleanly falls back to the
+    // conservative scalar bound (admittance_bound > 1.0).
     let (_, guarded) = static_case("c-lsid-lr2-up", branch(1e-5, 1e-6, 0.2));
-    let (unit, _) = released(&guarded);
+    let (unit, d) = released(&guarded);
+    assert!(d.items.iter().any(|i| i.code == "lsm2-lr2-bounded"));
     let c = unit.params().ch[0];
+    assert_eq!(c.lr2, [0.0; 3]);
     assert!(c.admittance_bound > 1.0, "{}", c.admittance_bound);
-    // the bound holds against the full model on a dense grid
+    // Differing generic blocks also fall back to the conservative scalar bound.
+    let (_, guarded_diff) = static_case("c-lsid-lr2-diff", |m| {
+        for ty in 0..3 {
+            m.insert(id::model(id::MANAGER_ADMITTANCE, ty, id::M_RMS), 1.0);
+            m.insert(id::model(id::MANAGER_ADMITTANCE, ty, id::M_BL), 0.5);
+            m.insert(id::model(id::MANAGER_ADMITTANCE, ty, id::M_ENABLE_LR2), 1.0);
+            m.insert(id::model(id::MANAGER_ADMITTANCE, ty, id::M_USE_GENERIC_LR2), 1.0);
+            m.insert(id::model(id::MANAGER_ADMITTANCE, ty, id::M_LR2_R2), 0.2);
+            m.insert(id::model(id::MANAGER_ADMITTANCE, ty, id::M_LR2_LE), 60e-6);
+            m.insert(id::model(id::MANAGER_ADMITTANCE, ty, id::M_LR2_L2), 35e-6);
+            m.insert(id::model(id::MANAGER_IMPEDANCE, ty, id::M_LR2_R2), 1e-5);
+            m.insert(id::model(id::MANAGER_IMPEDANCE, ty, id::M_LR2_LE), 1e-6);
+            m.insert(id::model(id::MANAGER_IMPEDANCE, ty, id::M_LR2_L2), 0.2);
+        }
+    });
+    let (unit_diff, d_diff) = released(&guarded_diff);
+    assert!(d_diff.items.iter().any(|i| i.code == "lsm2-lr2-bounded"));
+    let c = unit_diff.params().ch[0];
+    assert_eq!(c.lr2, [0.0; 3]);
+    assert!(c.admittance_bound > 1.0, "{}", c.admittance_bound);
+    // the fallback bound holds against the full model on a dense grid
     let (rdc, bl, m, rms, k) = (c.rdc as f64, c.bl as f64, c.mms_kg as f64, c.rms as f64, c.kms as f64);
     let (r2, le, l2) = (1e-5f32 as f64, 1e-6f32 as f64, 0.2f32 as f64);
     for j in 0..20_000 {

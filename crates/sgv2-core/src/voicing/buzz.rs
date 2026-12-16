@@ -651,7 +651,7 @@ impl Run {
         // the earlier one takes its multiplier when it is deeper.
         // Fixed storage: the decision runs on the audio thread and never allocates.
         let mut cell_updates = [1.0f32; FFT / 2 + 1];
-        let mut pending = [Candidate::default(); TRACKS];
+        let mut pending = [Candidate::default(); FFT / 2];
         let mut count = 0usize;
         for bin in 1..=max_bin {
             let threshold = self.cell_thresholds[bin];
@@ -672,7 +672,7 @@ impl Run {
             if !(frequency_hz as f64 > MIN_HZ && (frequency_hz as f64) < self.maximum_hz) {
                 continue;
             }
-            if count < TRACKS {
+            if count < pending.len() {
                 pending[count] = Candidate {
                     frequency_hz,
                     multiplier,
@@ -698,7 +698,7 @@ impl Run {
             snap_gain[i] = self.tracks[i].gain;
         }
         let mut used = [false; TRACKS];
-        for c in &pending[..lines] {
+        for c in &pending[..lines.min(TRACKS)] {
             self.update_track(
                 c.frequency_hz as f64,
                 c.multiplier as f64,
@@ -1107,5 +1107,57 @@ mod tests {
         let constant = decay(rejection(2000.0, NOTCH_QUALITY, 48_000.0), 48_000.0);
         let ratio = decay(audio_rejection(2000.0, 48_000.0), 48_000.0) / constant;
         assert!((ratio - 1.1935).abs() < 0.001, "{ratio}");
+    }
+
+    #[test]
+    fn candidate_cap_does_not_drop_deep_high_frequency_line_before_merge() {
+        // An impulse centered in the analysis history puts energy across every
+        // bin 1..=105 (> TRACKS), with refined frequency at each bin center.
+        // A deep high-frequency cell past index TRACKS must still sort first
+        // and receive a track rather than being truncated before sort/merge.
+        let p = Params { threshold_db: -100.0, ..Default::default() };
+        let mut r = Run::new(&p, 48_000.0, 1);
+        r.history[FFT / 2] = 1.0;
+        r.history_len = FFT;
+        let hi_bin = 90usize;
+        let hi_hz = (hi_bin as f64 * ANALYSIS_RATE / FFT as f64) as f32;
+        r.bin_gains[hi_bin] = 0.25;
+        r.analyse();
+        let hi_track = r.tracks.iter().find(|t| (t.frequency_hz - hi_hz).abs() < 30.0);
+        assert!(
+            hi_track.is_some_and(|t| t.gain < 0.5),
+            "expected deep high-frequency line near {hi_hz} Hz to get a cutting track"
+        );
+    }
+
+    #[test]
+    fn precomputed_cell_thresholds_match_threshold_curve() {
+        let mut p = Params { threshold_db: -24.0, ..Default::default() };
+        p.bands[0] = Band { enabled: true, frequency_hz: 220.0, gain_db: -10.0, quality: 1.5 };
+        p.bands[1] = Band { enabled: true, frequency_hz: 1200.0, gain_db: -18.0, quality: 4.0 };
+        p.bands[2] = Band { enabled: true, frequency_hz: 2250.0, gain_db: -6.0, quality: 2.5 };
+        let r = Run::new(&p, 48_000.0, 2);
+        for bin in 0..=FFT / 2 {
+            assert_eq!(r.cell_thresholds[bin], r.cell_threshold(bin) as f32, "bin {bin}");
+        }
+    }
+
+    #[test]
+    fn between_cells_line_is_deeply_attenuated() {
+        // Midway between bin 42 (984.375 Hz) and bin 43 (1007.8125 Hz):
+        // verify the settled notch achieves substantial cut depth, not just a
+        // single active track.
+        let p = Params { threshold_db: -20.0, ..Default::default() };
+        let mut r = Run::new(&p, 48_000.0, 1);
+        let freq_hz = 42.5 * ANALYSIS_RATE / FFT as f64;
+        let amp = 0.7;
+        let frames = 96_000;
+        let mut x = line(freq_hz, amp, frames);
+        r.process(&mut [&mut x], frames);
+        let tail = &x[frames - 12_000..];
+        let out_rms = libm::sqrt(tail.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>() / tail.len() as f64);
+        let in_rms = amp / core::f64::consts::SQRT_2;
+        let cut_db = 20.0 * libm::log10((in_rms / out_rms.max(1.0e-12)).max(1.0e-12));
+        assert!(cut_db > 12.0, "expected >12 dB cut on between-cells line, got {cut_db:.2} dB");
     }
 }

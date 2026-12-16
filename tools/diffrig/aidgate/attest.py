@@ -81,6 +81,15 @@ CHAOTIC_UNDER_PEAK_DB = 40.0
 # A main-band measurement may also differ by macOS's own spread for that cell, but never by more
 # than MAIN_SPREAD_CAP_DB (louder or quieter); beyond that the ordinary tolerance decides.
 MAIN_SPREAD_CAP_DB = 0.25
+# In a stepped-sine segment an arithmetic-chaotic measurement holds two things: the program's own
+# tone (what the chain does to the input) and Float32 residue the units make themselves (what
+# macOS does not reproduce run to run). Where macOS's tone sits no more than
+# TONE_RESOLVED_UNDER_PEAK_DB under its lane's peak, its level is stable across macOS's own
+# perturbed renders (README.md, "Tone component"), so the measurement is held to that tone at the
+# ordinary tolerance instead of to the spread of the residue, as long as v2's whole level in it
+# stays as deep as the chaotic rule requires of macOS's. A deeper tone is residue itself and keeps
+# the spread rule.
+TONE_RESOLVED_UNDER_PEAK_DB = 80.0
 SPREAD_FORMAT = 1
 FORMAT = 2
 # Volume slider positions (the user scalar, graph `mvsc`) every tuning is gated at besides full
@@ -189,9 +198,35 @@ def rms_of(np):
     return rms
 
 
+def tone_hz(seg):
+    """The frequency of a steady stepped-sine segment (`tone_<Hz>_<dBFS>`), else None."""
+    if seg["kind"] != "steady" or not seg["name"].startswith("tone_"):
+        return None
+    try:
+        return float(seg["name"].split("_")[1])
+    except (IndexError, ValueError):
+        return None
+
+
+def tone_part(x, y, f0, np):
+    """The program tone in a settled measurement: (v2's tone vs macOS's in dB, macOS's tone RMS,
+    v2's whole RMS). The tone is the least-squares sine at the segment's own frequency."""
+    t = np.arange(len(x)) / FS
+    basis = np.stack([np.cos(2 * np.pi * f0 * t), np.sin(2 * np.pi * f0 * t)], 1)
+    def level(z):
+        c, *_ = np.linalg.lstsq(basis, np.asarray(z, dtype=np.float64), rcond=None)
+        return float(np.sqrt(np.mean(np.square(basis @ c))))
+    tx, ty = level(x), level(y)
+    if tx <= 0.0:
+        return None
+    return (float(20 * np.log10(max(ty, 1e-15) / tx)), tx,
+            float(np.sqrt(np.mean(np.square(np.asarray(y, dtype=np.float64))))))
+
+
 def measure(mac, v2, segs, np, stopband=True):
     """Every measurement of the gate program, per segment x lane: (seg, lane, [(delta dB,
-    macOS RMS)]) with the lanes' own peaks. `stopband=False` measures crossover stop bands too
+    macOS RMS, tone)]) with the lanes' own peaks; `tone` is `tone_part` for the settled half of a
+    stepped-sine segment, else None. `stopband=False` measures crossover stop bands too
     (down to FLOOR), for macOS's own spread at a slider."""
     rms = rms_of(np)
 
@@ -209,12 +244,16 @@ def measure(mac, v2, segs, np, stopband=True):
         s, n = sg["start"], sg["frames"]
         top = max(rms(mac[s + n // 2:s + n, c]) for c in range(mac.shape[1]))
         floor = max(FLOOR, top * 10 ** (-STOPBAND / 20)) if stopband else FLOOR
+        f0 = tone_hz(sg)
         for c in range(mac.shape[1]):
             x, y = mac[s:s + n, c], v2[s:s + n, c]
             d = [ddb(x[n // 2:], y[n // 2:], floor)]
+            if d[0] is not None:
+                d[0] += (tone_part(x[n // 2:], y[n // 2:], f0, np) if f0 else None,)
             if sg["kind"] == "dynamic":
                 for at in range(0, n - 479, 480):
-                    d.append(ddb(x[at:at + 480], y[at:at + 480], max(FLOOR, floor)))
+                    v = ddb(x[at:at + 480], y[at:at + 480], max(FLOOR, floor))
+                    d.append(None if v is None else v + (None,))
             d = [v for v in d if v is not None]
             if d:
                 out.append((sg["name"], c, d))
@@ -298,13 +337,28 @@ def is_chaotic(mac_level, lane_peak, spread):
 
 def cell(seg, lane, meas, lane_peak, spread=None):
     """One measured cell from its (delta dB, macOS RMS) measurements."""
-    res = [db for db, lv in meas if is_floor_residue(db, lv, lane_peak)]
-    rest = [(db, lv) for db, lv in meas if not is_floor_residue(db, lv, lane_peak)]
-    ch = [db for db, lv in rest if is_chaotic(lv, lane_peak, spread)]
-    main = [db for db, lv in rest if not is_chaotic(lv, lane_peak, spread)]
-    return {"seg": seg, "lane": lane, "louder": max(main) if main else 0.0,
-            "quieter": min(main) if main else 0.0, "floor_quieter": min(res) if res else None,
-            "chaotic": [max(ch), min(ch), spread] if ch else None, "spread": spread}
+    meas = [(m[0], m[1], m[2] if len(m) > 2 else None) for m in meas]
+    res = [db for db, lv, _ in meas if is_floor_residue(db, lv, lane_peak)]
+    rest = [(db, lv, tn) for db, lv, tn in meas if not is_floor_residue(db, lv, lane_peak)]
+    main, ch, tones = [], [], []
+    for db, lv, tn in rest:
+        if not is_chaotic(lv, lane_peak, spread):
+            main.append(db)
+        elif tn is None or tn[1] < lane_peak * 10 ** (-TONE_RESOLVED_UNDER_PEAK_DB / 20):
+            ch.append(db)
+        elif is_chaotic(tn[2], lane_peak, spread):
+            # the program tone at the ordinary tolerance; the residue around it is reported
+            main.append(tn[0])
+            tones.append([round(tn[0], 4), round(db, 3)])
+        else:
+            # v2's level rose out of the chaotic depth: the whole measurement, ordinary tolerance
+            main.append(db)
+    out = {"seg": seg, "lane": lane, "louder": max(main) if main else 0.0,
+           "quieter": min(main) if main else 0.0, "floor_quieter": min(res) if res else None,
+           "chaotic": [max(ch), min(ch), spread] if ch else None, "spread": spread}
+    if tones:
+        out["tone"] = tones[0]
+    return out
 
 
 def verdict(rows):
@@ -351,6 +405,14 @@ def verdict(rows):
         out["reason"] += (f"; {len(held)} arithmetic-chaotic cell(s) beyond the ordinary tolerance, worst "
                           f"{out['worst_chaotic_db']:+.2f} dB within macOS's own {w['chaotic'][2]:.2f} dB spread "
                           f"(lane {w['lane']}, {w['seg']})" if not bad else "")
+    tn = [r for r in rows if r.get("tone")]
+    if tn:
+        w = max(tn, key=lambda r: abs(r["tone"][1]))
+        out["tone_cells"] = len(tn)
+        out["worst_tone_residue_db"] = round(w["tone"][1], 3)
+        out["reason"] += (f"; {len(tn)} arithmetic-chaotic tone cell(s) held to the program tone, residue "
+                          f"around it worst {w['tone'][1]:+.2f} dB (tone {w['tone'][0]:+.3f} dB, lane {w['lane']}, "
+                          f"{w['seg']}): reported")
     if fl:
         w = min(fl, key=lambda r: r["floor_quieter"])
         out["floor_residue_cells"] = len(fl)
@@ -493,7 +555,7 @@ def spread(a):
                 cells, _ = measure(settled_view(base, steady, np), settled_view(r, steady, np), steady, np,
                                    stopband=False)
             for seg, c, d in cells:
-                m = max(abs(db) for db, _ in d)
+                m = max(abs(x[0]) for x in d)
                 worst[(seg, c)] = max(worst.get((seg, c), 0.0), m)
         # record only what can matter: above the smallest gate tolerance (0.05 dB), rounded up
         keep = sorted(([k[0], k[1], float(np.ceil(m * 1000) / 1000)] for k, m in worst.items() if m > 0.05),
@@ -518,7 +580,7 @@ def spread_id(path):
     import hashlib
     return {"sha256": hashlib.sha256(open(path, "rb").read()).hexdigest(),
             "chaotic_max_dbfs": CHAOTIC_MAX_DBFS, "chaotic_under_peak_db": CHAOTIC_UNDER_PEAK_DB,
-            "main_spread_cap_db": MAIN_SPREAD_CAP_DB}
+            "main_spread_cap_db": MAIN_SPREAD_CAP_DB, "tone_resolved_under_peak_db": TONE_RESOLVED_UNDER_PEAK_DB}
 
 
 def gate(a):
@@ -590,6 +652,120 @@ def merge(path, law, release):
     return doc
 
 
+def relaw_side(bin_dir, v, build, prog, work, tag, mx):
+    """What attest.py gate reads from one build for variant v: the voicing-check result (law
+    field removed), the volume law at every slider, and sha256 of every voicing-render output
+    (full volume, then each slider point)."""
+    import hashlib
+    env = {**os.environ, "SGV2_MACOS_BUILD": build}
+    if mx:
+        env["SGV2_BUZZKILL_MATRIX"] = mx[1]
+    root = ["--tunings-root", v["tree"], "--aid", str(v["aid"])]
+    extra = [] if v["speaker_id"] is None else ["--speaker-id", str(v["speaker_id"])]
+
+    def nolaw(o):
+        if isinstance(o, dict):
+            return {k: nolaw(x) for k, x in o.items() if k != "law"}
+        return [nolaw(x) for x in o] if isinstance(o, list) else o
+
+    r = subprocess.run([tool(bin_dir, "aurora-speaker-tuning"), "voicing-check", "--json"] + mx + root + extra,
+                       capture_output=True, text=True, timeout=900, env=env)
+    try:
+        chk = nolaw(json.loads(r.stdout))
+    except ValueError:
+        chk = {"error": (r.stderr or r.stdout)[-300:]}
+    out = {"check_rc": r.returncode, "check": chk, "volume": [], "renders": {}, "failed": []}
+    z = os.path.join(work, "silence-512.f32")
+    for sl in SLIDERS:
+        r = subprocess.run([tool(bin_dir, "voicing-render")] + root + extra + ["--in", z, "--out", os.devnull,
+                           "--mvsc", repr(sl), "--mvol", "auto"], capture_output=True, text=True, timeout=300, env=env)
+        db = next((ln.split("->")[1].split()[0] for ln in r.stderr.splitlines()
+                   if ln.startswith("mvol auto:") and "->" in ln), None)
+        out["volume"].append([sl, db])
+        if r.returncode or db is None:
+            out["failed"].append(f"volume law at {sl}")
+    for mvsc, mvol in [(1.0, "0.0")] + [(sl, db) for sl, db in out["volume"] if db is not None]:
+        o = os.path.join(work, f"{tag}.{mvsc!r}.f32")
+        r = subprocess.run([tool(bin_dir, "voicing-render")] + root + extra +
+                           ["--in", prog + ".f32", "--out", o, "--mvsc", repr(mvsc), "--mvol", str(mvol)],
+                           capture_output=True, text=True, timeout=900, env=env)
+        if r.returncode:
+            out["failed"].append(f"render at {mvsc}")
+            continue
+        out["renders"][repr(mvsc)] = hashlib.sha256(open(o, "rb").read()).hexdigest()
+        os.unlink(o)
+    return out
+
+
+def relaw(a):
+    """Carry every release block over to new rendering code that renders every variant
+    byte-identically (see README, "Law changes that render nothing differently")."""
+    from concurrent.futures import ThreadPoolExecutor
+    doc = json.load(open(a.parity))
+    sets = {}
+    for x in a.variants:
+        build, rest = x.split("=", 1)
+        path, _, matrix = rest.partition(":")
+        vs = json.load(open(path))
+        if vs["build"] != build:
+            raise SystemExit(f"{path}: variants of {vs['build']}, not {build}")
+        sets[build] = (vs, matrix or None)
+    blocks = {r["build"]: r for r in doc["releases"]}
+    if set(sets) != set(blocks):
+        raise SystemExit(f"relaw needs the variants of every release block and no other: file has {sorted(blocks)}, "
+                         f"given {sorted(sets)}")
+    for build, (vs, _) in sets.items():
+        want = {e["key"] for e in blocks[build]["entries"] if e.get("key")}
+        have = {v["key"] for v in vs["variants"] if v.get("key")}
+        if want != have:
+            raise SystemExit(f"{build}: the variants' tuning keys differ from the block's "
+                             f"({len(want - have)} missing, {len(have - want)} extra)")
+    tasks = [(b, v, m) for b, (vs, m) in sorted(sets.items()) for v in vs["variants"] if v.get("key")]
+    os.makedirs(a.work, exist_ok=True)
+    z = os.path.join(a.work, "silence-512.f32")
+    if not os.path.exists(z):
+        open(z, "wb").write(bytes(8 * 512))
+    def law(bin_dir):
+        b, v, m = tasks[0]
+        rc, k = run_json([tool(bin_dir, "aurora-speaker-tuning"), "voicing-check", "--key-only"] +
+                         (["--buzzkill-matrix", m] if m else []) + ["--tunings-root", v["tree"], "--aid", str(v["aid"])])
+        return k.get("law")
+    old_law, new_law = law(a.old_bin), law(a.new_bin)
+    if old_law != doc["law"]:
+        raise SystemExit(f"the old build is law {old_law}, but {a.parity} attests {doc['law']}: "
+                         "relaw only carries a file from the code that produced it")
+    if new_law is None or new_law == old_law:
+        raise SystemExit(f"the new build's law is {new_law}: nothing to carry")
+
+    def one(t):
+        build, v, matrix = t
+        name = f"{build}-" + ref_name(v)
+        mx = ["--buzzkill-matrix", matrix] if matrix else []
+        A = relaw_side(a.old_bin, v, build, a.prog, a.work, name + ".old", mx)
+        B = relaw_side(a.new_bin, v, build, a.prog, a.work, name + ".new", mx)
+        if A["failed"] or B["failed"]:
+            return name, f"no evidence: {A['failed'] or B['failed']}"
+        if A["check"].get("key") != v["key"]:
+            return name, "the old build's tuning key differs from the variants file"
+        diff = [k for k in ("check_rc", "check", "volume", "renders") if A[k] != B[k]]
+        return name, ("differs: " + ", ".join(diff)) if diff else None
+
+    bad = []
+    with ThreadPoolExecutor(a.jobs) as ex:
+        for name, why in ex.map(one, tasks):
+            print(f"{'ok  ' if not why else 'FAIL'} {name}{': ' + why if why else ''}", flush=True)
+            if why:
+                bad.append(name)
+    if bad:
+        raise SystemExit(f"{len(bad)}/{len(tasks)} tunings render or check differently: re-gate them (attest.py gate)")
+    doc["law"] = new_law
+    with open(a.out, "w") as f:
+        json.dump(doc, f, indent=1)
+        f.write("\n")
+    print(f"relaw: {len(tasks)} tunings in {len(blocks)} release blocks identical; law {old_law} -> {new_law}")
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -616,7 +792,16 @@ def main():
         sp.add_argument("--" + k, required=True)
     sp.add_argument("--perturbed", nargs="+", required=True)
     sp.add_argument("--slider", type=float, help="the references are at this volume slider: settled cells only")
+    rl = sub.add_parser("relaw", help="carry parity.json to new code that renders every tuning identically")
+    for k in ("parity", "old_bin", "new_bin", "prog", "out"):
+        rl.add_argument("--" + k.replace("_", "-"), dest=k, required=True)
+    rl.add_argument("--variants", action="append", required=True,
+                    help="BUILD=VARIANTS.json[:BUZZKILL_MATRIX], once per release block in --parity")
+    rl.add_argument("--work", default="/tmp/attest-relaw")
+    rl.add_argument("--jobs", type=int, default=8)
     a = ap.parse_args()
+    if a.cmd == "relaw":
+        return relaw(a)
     if a.cmd == "spread" and len(a.perturbed) < 4:
         raise SystemExit("spread needs at least four perturbed reference sets")
     if a.cmd == "variants":

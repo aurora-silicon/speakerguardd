@@ -61,10 +61,10 @@ pub struct Binding {
 }
 
 impl Binding {
-    /// The board, if the field holds one.
+    /// The board, if the field holds one (NUL-padded UTF-8 with no trailing garbage).
     pub fn machine(&self) -> Option<&str> {
         let end = self.machine.iter().position(|&b| b == 0).unwrap_or(MACHINE_LEN);
-        if end == 0 {
+        if end == 0 || self.machine[end..].iter().any(|&b| b != 0) {
             return None;
         }
         core::str::from_utf8(&self.machine[..end]).ok()
@@ -544,6 +544,9 @@ fn get_payload(r: &mut Reader<'_>, h: &Header) -> Result<Params> {
 
 /// A checked, bound blob. Refuses parameters the engine would refuse.
 pub fn encode(p: &Params, binding: &Binding) -> Result<Vec<u8>> {
+    if binding.machine().is_none() {
+        return Err(BlobError::Length);
+    }
     let graphs = p.pre.iter().chain(&p.post).filter_map(|st| if let Stage::Graph(g) = st { Some(g) } else { None });
     if !p.valid() || !graphs.into_iter().all(graph_encodable) {
         return Err(BlobError::Unstable);
@@ -606,15 +609,11 @@ pub fn header(bytes: &[u8]) -> Result<Header> {
     if r.0.len() != payload_len as usize {
         return Err(BlobError::Length);
     }
-    Ok(Header {
-        version,
-        flags,
-        sample_rate,
-        mics,
-        latency,
-        binding: Binding { machine, acoustic_id, unit },
-        payload_len,
-    })
+    let binding = Binding { machine, acoustic_id, unit };
+    if binding.machine().is_none() {
+        return Err(BlobError::Length);
+    }
+    Ok(Header { version, flags, sample_rate, mics, latency, binding, payload_len })
 }
 
 /// The whole blob: header, CRC, payload, and the parameters' validity.
@@ -798,5 +797,23 @@ mod tests {
         let mut p = params();
         p.partial = false;
         assert_eq!(encode(&p, &binding()), Err(BlobError::Unstable));
+    }
+
+    #[test]
+    fn binding_requires_strict_nul_padded_machine_field() {
+        let p = params();
+        for bad_machine in [[0u8; MACHINE_LEN], *b"j000\0BAD", [0xffu8; MACHINE_LEN]] {
+            let b = Binding { machine: bad_machine, acoustic_id: 99, unit: [7; UNIT_LEN] };
+            assert_eq!(b.machine(), None, "machine {bad_machine:?}");
+            assert_eq!(encode(&p, &b), Err(BlobError::Length), "encode {bad_machine:?}");
+        }
+        // A valid blob patched with trailing non-NUL bytes and re-CRCed must be refused.
+        let mut raw = encode(&p, &binding()).unwrap();
+        raw[28..36].copy_from_slice(b"j000\0BAD");
+        let len = raw.len();
+        let crc = crc32(&raw[..len - 4]);
+        raw[len - 4..].copy_from_slice(&crc.to_le_bytes());
+        assert_eq!(header(&raw), Err(BlobError::Length));
+        assert_eq!(decode(&raw), Err(BlobError::Length));
     }
 }

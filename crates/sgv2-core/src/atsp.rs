@@ -82,14 +82,15 @@ const DEZIPPER_HZ: f64 = 20.0;
 /// frames after the unmute.
 pub const DEZIPPER_PEAK: f32 = 1.04;
 
-/// The most the dezipper can put out for targets in `[0, 1]` at `rate`:
+/// Estimate the dezipper peak for targets in `[0, 1]` at `rate`:
 /// the sum of the positive part of its Float32-coefficient impulse
 /// response (1.0298 at 48 kHz, 1.0472 at 96 kHz; the rounding of the
 /// coefficients sets it), scaled by the Float32 filter's settled drift
 /// above its linear DC gain, with a 3 % margin for the filter's own
 /// rounding (its fixed point moves with the level at high rates).
-/// The reference does not cap it. The engine's output stays held to full
-/// scale.
+/// This is not a ceiling. At high rates, rounding in the mono block and
+/// single-frame paths can exceed the estimate during startup.
+/// The engine independently holds its output to full scale.
 pub fn dezipper_peak(rate: f64) -> f32 {
     let d = Dezipper::new(rate);
     let (b0, b1, a1, a2) = (d.b0 as f64, d.b1 as f64, d.a1 as f64, d.a2 as f64);
@@ -876,7 +877,7 @@ impl Unit {
     pub fn dezipper_gain(&self) -> f32 {
         self.run.as_ref().map_or(0.0, |r| r.dez_now)
     }
-    /// The most this unit's gain can be ([`dezipper_peak`] at its rate).
+    /// Estimated peak gain (see the limitations of [`dezipper_peak`]).
     pub fn gain_peak(&self) -> f32 {
         dezipper_peak(self.params.sample_rate as f64)
     }
@@ -1259,9 +1260,14 @@ impl ProtectionUnit for Unit {
 }
 
 #[cfg(test)]
+#[path = "../tests/atsp_reference/mod.rs"]
+mod atsp_reference;
+
+#[cfg(test)]
 mod mono_tests {
     //! The one-channel dezipper path against SPEC-ATSP 11.4's call rules.
     extern crate std;
+    use super::atsp_reference;
     use super::Dezipper;
     use alloc::vec::Vec;
     use proptest::prelude::*;
@@ -1279,71 +1285,6 @@ mod mono_tests {
             k += 1;
         }
         buf.iter().map(|v| v.to_bits()).collect()
-    }
-
-    /// An independent reading of the law, written as the spec states it:
-    /// one call's frames as groups of eight, then four, then one.
-    fn reference(rate: f64, x: &[f32], sizes: &[usize]) -> Vec<u32> {
-        let d = Dezipper::new(rate);
-        let (b0, b1, a1, a2) = (d.b0, d.b1, d.a1, d.a2);
-        let hh = |i: isize| if (0..8).contains(&i) { d.nh[i as usize] } else { 0.0 };
-        let gg = |i: isize| if (0..8).contains(&i) { d.pg[i as usize] } else { 0.0 };
-        let fma = libm::fmaf;
-        let (mut s1, mut s2) = (0.0f32, 0.0f32);
-        let mut out = Vec::new();
-        let (mut i, mut k) = (0, 0);
-        while i < x.len() {
-            let m = sizes[k % sizes.len()].min(x.len() - i);
-            let call = &x[i..i + m];
-            let mut j = 0;
-            while j < m {
-                let group = if m - j >= 8 {
-                    8
-                } else if m - j >= 4 {
-                    4
-                } else {
-                    1
-                };
-                let xs = &call[j..j + group];
-                let mut y = [0.0f32; 8];
-                if group == 1 {
-                    let yy = fma(b0, xs[0], s1);
-                    let n1 = fma(-a1, yy, fma(b1, xs[0], s2));
-                    let n2 = fma(b0, xs[0], -a2 * yy);
-                    (s1, s2) = (n1, n2);
-                    out.push(yy.to_bits());
-                    j += 1;
-                    continue;
-                }
-                for (kk, yk) in y.iter_mut().enumerate().take(group) {
-                    let kk = kk as isize;
-                    let mut lo = hh(kk) * xs[0];
-                    for t in 1..4 {
-                        lo = fma(hh(kk - t), xs[t as usize], lo);
-                    }
-                    lo = fma(gg(kk), s1, lo);
-                    *yk = if kk < 4 {
-                        fma(gg(kk - 1), s2, lo)
-                    } else {
-                        let mut hi = hh(kk - 4) * xs[4];
-                        hi = fma(gg(kk - 1), s2, hi);
-                        for t in 5..8 {
-                            hi = fma(hh(kk - t), xs[t as usize], hi);
-                        }
-                        lo + hi
-                    };
-                }
-                let (p, q) = (group - 2, group - 1);
-                let n1 = fma(-a1, y[q], fma(-a2, y[p], fma(b1, xs[q], b0 * xs[p])));
-                let n2 = fma(-a2, y[q], fma(0.0, y[p], fma(b0, xs[q], 0.0 * xs[p])));
-                (s1, s2) = (n1, n2);
-                out.extend(y[..group].iter().map(|v| v.to_bits()));
-                j += group;
-            }
-            i += m;
-            k += 1;
-        }
-        out
     }
 
     fn program(seed: u64, len: usize) -> Vec<f32> {
@@ -1378,7 +1319,8 @@ mod mono_tests {
             rate in prop_oneof![Just(48_000.0f64), Just(44_100.0), Just(96_000.0)],
         ) {
             let x = program(seed, len);
-            prop_assert_eq!(run(rate, &x, &sizes), reference(rate, &x, &sizes));
+            let expected = atsp_reference::mono(rate, &x, &sizes);
+            prop_assert_eq!(run(rate, &x, &sizes), expected.into_iter().map(f32::to_bits).collect::<Vec<_>>());
         }
 
         /// A call of `m` frames is calls of eight, then one call of the rest:
@@ -1422,6 +1364,7 @@ mod mono_tests {
         }
         let mut t = Dezipper::new(48_000.0);
         let want: Vec<f32> = x.iter().map(|&v| t.step(v)).collect();
+        assert_eq!(want, atsp_reference::multichannel(48_000.0, &x, &[512]));
         for (k, (a, b)) in buf.iter().zip(&want).enumerate().skip(4800) {
             assert!((a - b).abs() < 0.01 * 0.5, "{k}: {a} vs {b}");
         }

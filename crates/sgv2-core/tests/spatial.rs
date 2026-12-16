@@ -145,3 +145,18 @@ fn artifact_roundtrip_and_corruption_checks() {
     assert!(artifact::encode(&bad_params, &b).is_none());
     assert!(Engine::new(bad_params).is_none());
 }
+
+#[test]
+fn binding_rejects_trailing_non_nul_machine_bytes() {
+    let p = Params::standard(48_000);
+    let bad = Binding { machine: *b"j000\0BAD", acoustic_id: 99, unit: [0xAB; artifact::UNIT_LEN] };
+    assert_eq!(bad.machine(), None);
+    assert!(artifact::encode(&p, &bad).is_none());
+
+    let good = Binding { machine: machine_field("j000").unwrap(), acoustic_id: 99, unit: [0xAB; artifact::UNIT_LEN] };
+    let mut raw = artifact::encode(&p, &good).unwrap();
+    raw[24..32].copy_from_slice(b"j000\0BAD");
+    let crc = sgv2_core::blob::crc32(&raw[..artifact::TOTAL_LEN - 4]);
+    raw[artifact::TOTAL_LEN - 4..].copy_from_slice(&crc.to_le_bytes());
+    assert_eq!(artifact::decode(&raw), Err(BlobError::Length));
+}

@@ -136,9 +136,11 @@ impl Window {
                 if q < 1.0 {
                     h(q)
                 } else if q < 2.0 {
-                    libm::sqrt((1.0 - h(2.0 - q).powi(2)).max(0.0))
+                    let v = h(2.0 - q);
+                    libm::sqrt((1.0 - v * v).max(0.0))
                 } else if q < 3.0 {
-                    libm::sqrt((1.0 - h(q - 2.0).powi(2)).max(0.0))
+                    let v = h(q - 2.0);
+                    libm::sqrt((1.0 - v * v).max(0.0))
                 } else {
                     h(4.0 - q)
                 }

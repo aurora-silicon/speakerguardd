@@ -78,13 +78,13 @@ class Verify(unittest.TestCase):
 
     def bind(self, result="pass"):
         rec = {"schema": 1, "version": sgsc.VERSION, "result": result, "board": "j414s", "kernel": KERNEL,
-               "params_sha256": sgsc.sha256(self.params), "wiring": "w1", "card": "c", "amps": 6, "sense": 12,
+               "params_sha256": sgsc.sha256(self.params), "wiring": "w1", "card": "c", "speaker_dev": 1, "sense_dev": 2, "amps": 6, "sense": 12,
                "family": "sn012776", "key": "j414", "method": "derived",
                "reasons": [] if result == "pass" else ["sense channel 3 stayed live"]}
         with open(os.path.join(self.state, "selfcheck.bind"), "w") as f:
             f.write(sgsc.bind_lines(rec))
         with open(os.path.join(self.state, "selfcheck.json"), "w") as f:
-            json.dump({"record": rec}, f)
+            json.dump({"record": rec, "machine": rec}, f)
 
     def graph_conf(self, quantum=512, lock=True):
         with open(os.path.join(self.graph, "pipewire", "sgv2-j414.conf"), "w") as f:

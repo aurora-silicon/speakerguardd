@@ -134,3 +134,47 @@ fn in_place_and_crossed_ports_render_like_distinct_buffers() {
     assert_eq!(run([Some(0), Some(1)]), distinct, "in place");
     assert_eq!(run([Some(1), Some(0)]), distinct, "crossed");
 }
+
+#[test]
+fn missing_port_failsafe_handles_crossed_ports_across_chunks() {
+    let lock = common::lock();
+    let _env = common::TestEnv::new(&lock);
+    let (_, channels, sense, _) = VARIANTS[2];
+    assert_eq!((channels, sense), (4, 0), "variant 2 is the 4-channel, no-sense one");
+    let d = lv2_descriptor(2);
+    let n = sgv2_lv2::SCRATCH_FRAMES + 16;
+    let mut in0 = vec![0.8f32; n];
+    let mut in1 = vec![0.4f32; n];
+    let mut in2 = vec![0.2f32; n];
+    let mut out1 = vec![9.0f32; n];
+    let mut out2 = vec![9.0f32; n];
+    let mut out3 = vec![9.0f32; n];
+    let mut ctl = [0.0f32; 3];
+    unsafe {
+        let h = ((*d).instantiate)(d, 48_000.0, core::ptr::null(), core::ptr::null());
+        assert!(!h.is_null());
+        // Program inputs: ch 3 missing (null) triggers the missing-port fail-safe path.
+        ((*d).connect_port)(h, 0, in0.as_mut_ptr().cast());
+        ((*d).connect_port)(h, 1, in1.as_mut_ptr().cast());
+        ((*d).connect_port)(h, 2, in2.as_mut_ptr().cast());
+        ((*d).connect_port)(h, 3, core::ptr::null_mut());
+        // Outputs: out0 aliases in1 (crossed in-place), others distinct.
+        ((*d).connect_port)(h, 4, in1.as_mut_ptr().cast());
+        ((*d).connect_port)(h, 5, out1.as_mut_ptr().cast());
+        ((*d).connect_port)(h, 6, out2.as_mut_ptr().cast());
+        ((*d).connect_port)(h, 7, out3.as_mut_ptr().cast());
+        for k in 0..3 {
+            ((*d).connect_port)(h, 8 + k as u32, ctl.as_mut_ptr().add(k).cast());
+        }
+        ((*d).activate.unwrap())(h);
+        ((*d).run)(h, n as u32);
+        ((*d).cleanup)(h);
+    }
+    let g = sgv2_core::FAILSAFE_GAIN;
+    for at in [0usize, 15, sgv2_lv2::SCRATCH_FRAMES, n - 1] {
+        assert!((in1[at] - 0.8 * g).abs() < 1e-6, "out0[{at}]={} want {}", in1[at], 0.8 * g);
+        assert!((out1[at] - 0.4 * g).abs() < 1e-6, "out1[{at}]={} want {}", out1[at], 0.4 * g);
+        assert!((out2[at] - 0.2 * g).abs() < 1e-6, "out2[{at}]={} want {}", out2[at], 0.2 * g);
+        assert_eq!(out3[at], 0.0, "out3[{at}] (null input) must be muted");
+    }
+}

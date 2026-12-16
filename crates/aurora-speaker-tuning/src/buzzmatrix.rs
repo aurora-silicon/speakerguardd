@@ -24,12 +24,37 @@ pub const FORMAT: &str = "f32le-sos4-output-major";
 /// Four second-order sections `[b0, b1, b2, a1, a2]`, output-major.
 pub const SECTIONS: usize = 4;
 pub const SIZE: usize = SECTIONS * 5 * 4;
+/// Bounded peak magnitude of the amplitude-record cascade (`m[2]` then `m[3]`)
+/// across the analysis band: refuses a zero/near-zero numerator that would
+/// blind the detector as well as a corrupt runaway numerator.
+const CASCADE_GAIN_MIN: f64 = 1.0e-3;
+const CASCADE_GAIN_MAX: f64 = 1.0e3;
+const GAIN_GRID_POINTS: usize = 64;
 
 /// The matrix: output 0 sections 0 and 1, then output 1 sections 0 and 1.
 pub type Matrix = [[f32; 5]; SECTIONS];
 
 fn stable(s: &[f32; 5]) -> bool {
     sgv2_core::voicing::buzz::stable_section(s)
+}
+
+fn section(s: &[f32; 5]) -> sgv2_core::prestage::Section {
+    sgv2_core::prestage::Section { b0: s[0] as f64, b1: s[1] as f64, b2: s[2] as f64, a1: s[3] as f64, a2: s[4] as f64 }
+}
+
+fn cascade_peak_gain(m: &Matrix) -> f64 {
+    let s2 = section(&m[2]);
+    let s3 = section(&m[3]);
+    let mut peak = 0.0f64;
+    for k in 0..=GAIN_GRID_POINTS {
+        let f = 0.5 * (k as f64) / (GAIN_GRID_POINTS as f64);
+        let gain = s2.magnitude(f, 1.0) * s3.magnitude(f, 1.0);
+        if !gain.is_finite() {
+            return f64::NAN;
+        }
+        peak = peak.max(gain);
+    }
+    peak
 }
 
 fn pattern(s: &[f32; 5], unit: bool, b0_is_a2: bool, b1_is_a1: bool) -> bool {
@@ -57,6 +82,15 @@ pub fn parse(bytes: &[u8]) -> Result<Matrix> {
         && pattern(&m[3], false, false, false);
     if !shaped {
         return Err(Error::format(NAME, "the sections do not have the matrix's structure"));
+    }
+    let peak = cascade_peak_gain(&m);
+    if !(CASCADE_GAIN_MIN..=CASCADE_GAIN_MAX).contains(&peak) {
+        return Err(Error::format(
+            NAME,
+            format!(
+                "amplitude-record cascade peak gain {peak:.3e} is outside [{CASCADE_GAIN_MIN:.0e}, {CASCADE_GAIN_MAX:.0e}]"
+            ),
+        ));
     }
     Ok(m)
 }
@@ -121,5 +155,30 @@ mod tests {
         let mut m = synthetic();
         m[0][2] = f32::NAN;
         assert!(parse(&bytes(&m)).is_err());
+    }
+
+    #[test]
+    fn cascade_gain_bound_refuses_blind_and_runaway_numerators() {
+        // An all-zero numerator on section 3 satisfies stability and the section
+        // equality pattern, but would blind the detector completely.
+        let mut zero = synthetic();
+        zero[3][0] = 0.0;
+        zero[3][1] = 0.0;
+        zero[3][2] = 0.0;
+        assert!(parse(&bytes(&zero)).is_err());
+
+        // Near-zero numerator below the detector gain floor is also refused.
+        let mut tiny = synthetic();
+        tiny[3][0] = 1.0e-6;
+        tiny[3][1] = 0.0;
+        tiny[3][2] = 0.0;
+        assert!(parse(&bytes(&tiny)).is_err());
+
+        // Runaway numerator above the gain ceiling is refused.
+        let mut huge = synthetic();
+        huge[3][0] = 1.0e4;
+        huge[3][1] = 0.0;
+        huge[3][2] = 0.0;
+        assert!(parse(&bytes(&huge)).is_err());
     }
 }

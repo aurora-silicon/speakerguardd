@@ -185,7 +185,8 @@ def inputs_key(args, signal, runtime_file, cfprops):
 def cached(d, key):
     """True when d holds a finished trace made from exactly these inputs."""
     try:
-        meta = json.load(open(os.path.join(d, "run.meta.json")))
+        with open(os.path.join(d, "run.meta.json")) as f:
+            meta = json.load(f)
     except (OSError, ValueError):
         return False
     return meta.get("inputs_sha256") == key and (os.path.exists(os.path.join(d, "trace.jsonl")) or
@@ -377,19 +378,35 @@ def write_trace(d, c, meta):
     import numpy as np
     import lsm2logs
 
-    unit, q = c["unit"], meta["quantum"]
-    rows = list(csv.DictReader(open(os.path.join(d, "run.state.csv"))))
+    unit, q, nchan = c["unit"], meta["quantum"], meta["channels"]
+    if unit == "lsm2" and c.get("ch", nchan) != nchan:
+        raise ValueError(f"{c['name']}: LSM2 case and host disagree on channel count")
+    with open(os.path.join(d, "run.state.csv")) as f:
+        rows = list(csv.DictReader(f))
     lat = int(round(meta["latency_s"] * meta["sr"]))
     lsm = lsm2logs.load_dir(os.path.join(d, "logs")) if unit == "lsm2" else None
+    if lsm is not None and lsm["overwrites"]:
+        raise ValueError(f"{c['name']}: overwritten LSM2 controller logs")
     if lsm is not None and "ControllerThermalLog" in lsm:
-        cf = lsm["ControllerFrameLog"]
+        thermal = lsm["ControllerThermalLog"]
+        cf = lsm.get("ControllerFrameLog")
+        # The trace pairs both logs by record index. Check the stream width
+        # and every record boundary before opening an existing trace for write.
+        if cf is None or not cf["data"] or not np.array_equal(cf["n"], thermal["n"]):
+            raise ValueError(f"{c['name']}: mismatched LSM2 frame and thermal records")
+        if cf["nch"] != nchan or thermal["nch"] != nchan:
+            raise ValueError(f"{c['name']}: LSM2 controller logs disagree with {nchan}-channel stream")
         cframe_end = np.cumsum(cf["n"])
-        th = np.stack(lsm["ControllerThermalLog"]["data"]).reshape(-1, lsm["ControllerThermalLog"]["nch"], 5)
+        th = np.stack(thermal["data"]).reshape(-1, nchan, 5)
         ctl = np.stack(cf["data"])
+        # ControllerFrameLog fields in order (SPEC-LSM2 section 10).
+        peak, disp, vel, vlim, power, linked, temp = np.split(
+            ctl, [nchan, 2 * nchan, 3 * nchan, 4 * nchan, 4 * nchan + 4, 4 * nchan + 5], axis=1)
     # applied broadband gain measured from the audio itself (aligned by the reported latency)
-    nchan = meta["channels"]
     x = np.fromfile(os.path.join(SIG, f"{c['signal']}.{nchan}ch.f32"), np.float32).reshape(-1, nchan)
     y = np.fromfile(os.path.join(d, "run.out.f32"), np.float32).reshape(-1, nchan)
+    if unit == "lsm2" and (len(y) != meta["frames"] or len(x) < len(y)):
+        raise ValueError(f"{c['name']}: LSM2 audio length disagrees with host frame count")
     x = np.concatenate([np.zeros((lat, nchan), np.float32), x])[:len(y)]
 
     def audio_gain(a, b):
@@ -425,22 +442,19 @@ def write_trace(d, c, meta):
                 k = None
                 if lsm is not None and "ControllerThermalLog" in lsm:
                     k = int(np.searchsorted(cframe_end, end, side="right")) - 1
-                for ch in range(2):
+                for ch in range(nchan):
                     s = {}
                     if k is not None and k >= 0:
                         # thermal record (SPEC-LSM2 §10): theta_vc, theta_mag, ambient, Tvc, Tcontrol
                         t = th[k, ch]
-                        # ControllerFrameLog (SPEC-LSM2 section 10): peak[2] displacement[2]
-                        # velocity[2] velocity_limit[2] power_limit[4] linked_power temperature[2]
-                        f = ctl[k]
                         s.update(coil_temp_c=float(t[3]), magnet_temp_c=float(t[2] + t[1]),
-                                 control_temp_c=float(t[4]), velocity_limit_m_s=float(f[6 + ch]),
-                                 axis_gain=[float(f[ch]), float(f[2 + ch]), float(f[4 + ch]),
-                                            float(f[12]), float(f[13 + ch])])
+                                 control_temp_c=float(t[4]), velocity_limit_m_s=float(vlim[k, ch]),
+                                 axis_gain=[float(peak[k, ch]), float(disp[k, ch]), float(vel[k, ch]),
+                                            float(linked[k, 0]), float(temp[k, ch])])
                     chans.append(s)
                 if k is not None and k >= 0:
-                    rec["global"]["power_hard_limit_w"] = [float(x) for x in ctl[k][8:12]]
-                    rec["global"]["power_gain"] = float(ctl[k][12])
+                    rec["global"]["power_hard_limit_w"] = power[k].tolist()
+                    rec["global"]["power_gain"] = float(linked[k, 0])
             ag = [audio_gain(x[end - n:end, ch], y[end - n:end, ch]) for ch in range(nchan)]
             for ch, s in enumerate(chans):
                 s["audio_gain"] = ag[ch]

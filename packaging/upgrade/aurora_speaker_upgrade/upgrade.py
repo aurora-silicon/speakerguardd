@@ -39,6 +39,7 @@ import hashlib
 import json
 import logging
 import os
+import pwd
 import re
 import shlex
 import shutil
@@ -56,6 +57,12 @@ log = logging.getLogger("aurora-speaker-upgrade")
 
 STORE = "/var/lib/aurora-speaker-upgrade"
 LOCK = "/run/aurora-speaker-upgrade.lock"
+SEAT_PENDING = "/run/aurora-speaker-upgrade/seat-pending"
+# What the boot unit tells a person who logs in on a terminal (pam_motd reads
+# /run/motd.d) while it leaves the speakers at the kernel's floor: why, and
+# what to do. Gone after a switch, and with every reboot (/run).
+NOTICE = "/run/motd.d/50-aurora-speakers.motd"
+EXIT_NO_SEAT = 2
 PROVISION_CONF = "/etc/speakerguardd/provision.conf"
 PARAMS = "/var/lib/speakerguardd/params.bin"
 V2_CONF = "/etc/speakerguardd/speakerguardd.conf"
@@ -106,6 +113,13 @@ class Retry(Exception):
 class Unreachable(Retry):
     """The pinned restore image could not be read now (no network yet, DNS,
     a timeout, a server error): a boot run waits a while for it."""
+
+
+class NoSeatUser(Retry):
+    """No regular user exists or has logged in on seat0 yet (first-run setup
+    wizard or a multi-user Mac before the first login). The boot unit leaves
+    the speakers at the floor without writing refused.json and retries on the
+    first seat0 login."""
 
 
 def say(msg):
@@ -391,12 +405,124 @@ def playback_proof(acoustic, paths=None):
     return []
 
 
+def mark_seat_pending(path=None):
+    """Record that this boot's upgrade deferred until the first seat0 login.
+    Lives in /run (root-only 0700/0600) so it clears automatically on reboot."""
+    path = path or SEAT_PENDING
+    d = os.path.dirname(path)
+    if d:
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        os.chmod(d, 0o700)
+    tmp = path + ".new"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(time.strftime("%Y-%m-%dT%H:%M:%S%z") + "\n")
+    os.rename(tmp, path)
+
+
+def write_notice(text, path=None):
+    """The login notice (world-readable, never fatal: a notice that cannot be
+    written changes nothing about the speakers)."""
+    path = path or NOTICE
+    with contextlib.suppress(OSError):
+        d = os.path.dirname(path)
+        if not os.path.isdir(d):
+            # The tool's umask is 077; pam_motd's readers need 0755.
+            os.makedirs(d, exist_ok=True)
+            os.chmod(d, 0o755)
+        tmp = path + ".new"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
+        with os.fdopen(fd, "w") as f:
+            f.write(text.rstrip("\n") + "\n")
+        os.chmod(tmp, 0o644)
+        os.rename(tmp, path)
+
+
+def clear_notice(path=None):
+    with contextlib.suppress(OSError):
+        os.unlink(path or NOTICE)
+
+
+def floor_notice(a, mode, why, next_step):
+    """The login notice for a boot run that leaves the speakers at the floor.
+    Only on a dual kernel: there nothing but this switch puts them on v2. On a
+    v2-only kernel v2's own gate may still run them from the installer's
+    bundle, so a notice could be wrong."""
+    if not getattr(a, "at_boot", False) or mode != "dual":
+        return
+    write_notice(f"Built-in speakers are muted: {why}\n  {next_step}\n"
+                 "  Details: sudo aurora-speaker-upgrade status; journalctl -b -u aurora-speaker-upgrade",
+                 getattr(a, "notice", None))
+
+
+def boot_mode():
+    """interface_mode()'s answer for a notice; None when it cannot tell."""
+    try:
+        return interface_mode()[0]
+    except Exception:  # noqa: BLE001 - a notice never fails the run
+        return None
+
+
+def clear_seat_pending(path=None):
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(path or SEAT_PENDING)
+
+
+def _uid_range(path="/etc/login.defs"):
+    lo, hi = 1000, 60000
+    try:
+        with open(path) as f:
+            for line in f:
+                p = line.split()
+                if len(p) >= 2 and p[0] in ("UID_MIN", "UID_MAX") and p[1].isdigit():
+                    if p[0] == "UID_MIN":
+                        lo = int(p[1])
+                    else:
+                        hi = int(p[1])
+    except OSError:
+        pass
+    return lo, hi
+
+
+def seat0_user(etc="/etc"):
+    """The regular user of seat0's active session, or None (no session, a
+    greeter, no logind). Matches speakerguardd-provision's seat0_user()."""
+    try:
+        sid = subprocess.run(
+            ["loginctl", "show-seat", "seat0", "--property=ActiveSession", "--value"],
+            capture_output=True, text=True, timeout=10,
+        ).stdout.strip()
+        if not sid:
+            return None
+        out = subprocess.run(
+            ["loginctl", "show-session", sid, "--property=Name", "--property=Class"],
+            capture_output=True, text=True, timeout=10,
+        ).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    props = dict(l.split("=", 1) for l in out.splitlines() if "=" in l)
+    if props.get("Class") != "user":
+        return None
+    try:
+        pw = pwd.getpwnam(props.get("Name", ""))
+    except (KeyError, TypeError):
+        return None
+    lo, hi = _uid_range(os.path.join(etc, "login.defs"))
+    if not (lo <= pw.pw_uid <= hi) or os.path.basename(pw.pw_shell or "") in ("nologin", "false"):
+        return None
+    return pw.pw_name
+
+
 def provision(store, a):
     p = tool("speakerguardd-provision")
     if not p:
         raise Refused("speakerguardd v2 is not installed (no speakerguardd-provision)")
     r = run_v2([p, "run"] + (["--force"] if a.force else []))
     sys.stderr.write(r.stderr[-2000:])
+    if r.returncode == EXIT_NO_SEAT or (r.returncode != 0 and "no seat user:" in r.stderr):
+        raise NoSeatUser(
+            "no seat user yet (the first login on seat0 retries this switch): "
+            "the speakers stay at the kernel's floor until then")
     if r.returncode != 0:
         raise Refused(f"speakerguardd v2 could not compile this Mac's tuning (exit {r.returncode})")
 
@@ -682,6 +808,17 @@ def locked():
         os.close(fd)
 
 
+def live_sound_into(root):
+    """speakerguardd-provision's --root moves its reads of /proc/asound and
+    /dev/snd along with its writes (its tests fake the cards there). A dry
+    run compiles against this Mac's live cards, so the test root links them
+    in."""
+    for path in ("/proc/asound", "/dev/snd"):
+        link = os.path.join(root, path.lstrip("/"))
+        os.makedirs(os.path.dirname(link), exist_ok=True)
+        os.symlink(path, link)
+
+
 def cmd_check(a):
     """A dry run: collect, compile and self-check this Mac's tuning in the
     /run scratch only. Nothing is stored and no configuration is written.
@@ -733,6 +870,7 @@ def cmd_check(a):
             step("compile", "cannot-run", "speakerguardd v2 is not installed")
             return finish("cannot-run", EXIT_RETRY, "speakerguardd v2 is not installed: only the bundle was checked")
         root = os.path.join(work, "root")
+        live_sound_into(root)
         r = run([prov_tool, "run", "--force", "--bundle", bdir, "--root", root])
         params = os.path.join(root, PARAMS.lstrip("/"))
         if r.returncode != 0 or not os.path.isfile(params):
@@ -849,6 +987,7 @@ def _cmd_run(a):
                 and (getattr(a, "at_boot", False) or v2_owns_speakers(mode, card)):
             say(f"nothing to do: speakerguardd v2 owns the speakers with {m.get('aid')} from macOS "
                 f"{m.get('macos_build')} ({state.get('source')})")
+            clear_notice(getattr(a, "notice", None))
             return EXIT_OK
         if not getattr(a, "at_boot", False):
             # Switched on record, but v2 does not hold the speakers in this
@@ -863,11 +1002,28 @@ def _cmd_run(a):
         say(f"AID{identity.acoustic}: no protected playback row (loud step, thermal ramp) is on record "
             "for this speaker yet, so the boot unit leaves the speakers as they are "
             "('aurora-speaker-upgrade run' switches by hand)")
+        floor_notice(a, mode,
+                     f"no protected playback row is on record for this Mac's speakers (AID{identity.acoustic}) yet, "
+                     "so speaker protection is not switched on automatically.",
+                     "To switch it on by hand: sudo aurora-speaker-upgrade --check (a dry run), "
+                     "then sudo aurora-speaker-upgrade.")
         return EXIT_OK
     ident = card_identity(card)
     if not ident:
         raise Retry(f"cannot read the speaker card's ALSA id (card {card}): nothing changed, try again")
-    b, prov = acquire_waiting(identity, a, NET_WAIT_S if getattr(a, "at_boot", False) else 0)
+    try:
+        b, prov = acquire_waiting(identity, a, NET_WAIT_S if getattr(a, "at_boot", False) else 0)
+    except Unreachable:
+        if getattr(a, "at_boot", False):
+            # A fresh install's first boot often has no network yet (Wi-Fi
+            # is joined in the first-run wizard). The next regular login on
+            # seat0 retries (speakerguardd-seat), as for a missing seat user.
+            mark_seat_pending(getattr(a, "seat_pending", None))
+            floor_notice(a, mode,
+                         "speaker protection needs the network once to read this Mac's speaker tuning, and it "
+                         "was not reachable at boot.",
+                         "It is tried again at the next login and the next boot, or now: sudo aurora-speaker-upgrade.")
+        raise
     same_speaker_card(mode, card, ident)
     store.ensure()
     if not have or digest(have) != digest(b):
@@ -883,28 +1039,43 @@ def _cmd_run(a):
     if mode == "legacy-only":
         raise Refused("this kernel has no v2 speaker interface, so no switch is possible: no speaker daemon runs "
                       "and the kernel's own limit holds the speakers (the bundle is stored; run again on a newer kernel)")
-    write_file(PROVISION_CONF, provision_conf_with(read_text(PROVISION_CONF), store.bundle))
-    since = time.strftime("%Y-%m-%d %H:%M:%S")
-    try:
-        if mode == "dual":
-            older_stop()
-        provision(store, a)
-        if mode == "dual":
-            # No session may run across the switch: it would keep starting
-            # the speaker PCM the lease refuses. It starts again on v2's
-            # graph once the self-check made it (selfcheck), or on the
-            # distribution's when the switch does not go through (back_to_floor).
-            session_stop()
-            # The self-check takes a v2 lease itself: v2 must own the
-            # interface while it runs; the kernel falls back to its volume
-            # lock (from the floor) 30 s after the last owner closes, and
-            # speakerguardd's ExecStartPre switches it again when the
-            # supervisor starts.
-            interface_set(card, IF_V2)
-        selfcheck(a, mode)
-    except (Refused, Retry):
-        back_to_floor(store, state, mode, card)
-        raise
+    for attempt in range(2):
+        write_file(PROVISION_CONF, provision_conf_with(read_text(PROVISION_CONF), store.bundle))
+        since = time.strftime("%Y-%m-%d %H:%M:%S")
+        try:
+            if mode == "dual":
+                older_stop()
+            provision(store, a)
+            if mode == "dual":
+                # No session may run across the switch: it would keep starting
+                # the speaker PCM the lease refuses. It starts again on v2's
+                # graph once the self-check made it (selfcheck), or on the
+                # distribution's when the switch does not go through (back_to_floor).
+                session_stop()
+                # The self-check takes a v2 lease itself: v2 must own the
+                # interface while it runs; the kernel falls back to its volume
+                # lock (from the floor) 30 s after the last owner closes, and
+                # speakerguardd's ExecStartPre switches it again when the
+                # supervisor starts.
+                interface_set(card, IF_V2)
+            selfcheck(a, mode)
+            break
+        except NoSeatUser:
+            back_to_floor(store, state, mode, card)
+            if getattr(a, "at_boot", False):
+                mark_seat_pending(getattr(a, "seat_pending", None))
+                # Reconcile after publishing seat-pending: a first login that
+                # landed between provision() and mark_seat_pending() may have
+                # already fired speakerguardd-seat.service before the marker
+                # existed, so check active seat0 once and retry immediately.
+                if attempt == 0 and seat0_user():
+                    say("seat0 user logged in while deferring; retrying now")
+                    continue
+            raise
+        except (Refused, Retry):
+            back_to_floor(store, state, mode, card)
+            clear_seat_pending(getattr(a, "seat_pending", None))
+            raise
     write_file(store.interface, "v2\n", 0o600)
     state["switched"] = True
     store.save(state)
@@ -913,7 +1084,10 @@ def _cmd_run(a):
     r = systemctl("restart", v2_unit())
     if r.returncode != 0 or not wait_v2_granted(since):
         back_to_floor(store, state, mode, card)
+        clear_seat_pending(getattr(a, "seat_pending", None))
         raise Refused(f"speakerguardd v2 did not take the speakers within {GRANT_WAIT_S} s: {NO_SWITCH}")
+    clear_seat_pending(getattr(a, "seat_pending", None))
+    clear_notice(getattr(a, "notice", None))
     say(f"done: speakerguardd v2 owns the speakers ({prov.get('aid')}, macOS {prov.get('macos_build')}, "
         f"{prov.get('source')})")
     return EXIT_OK
@@ -971,10 +1145,13 @@ def cmd_run(a):
         if old.get("key") == key:
             say(f"refused before for this kernel and this speakerguardd ({old.get('when')}): {old.get('reason')}; "
                 "nothing switched (run 'aurora-speaker-upgrade run' to try again)")
+            floor_notice(a, boot_mode(), f"speaker protection refused this Mac: {old.get('reason')}",
+                         "Nothing is retried until an update; to try again: sudo aurora-speaker-upgrade.")
             return EXIT_OK
     try:
         code = _cmd_run(a)
     except (Refused, collect.CollectError) as e:
+        clear_seat_pending(getattr(a, "seat_pending", None))
         with contextlib.suppress(Exception):
             store.ensure()
             fd = os.open(record, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
@@ -982,8 +1159,12 @@ def cmd_run(a):
                 json.dump({"key": key, "reason": str(e).splitlines()[0],
                            "when": time.strftime("%Y-%m-%dT%H:%M:%S%z")}, f, indent=2, sort_keys=True)
                 f.write("\n")
+        if getattr(a, "at_boot", False):
+            floor_notice(a, boot_mode(), f"speaker protection refused this Mac: {str(e).splitlines()[0]}",
+                         "Nothing is retried until an update; to try again: sudo aurora-speaker-upgrade.")
         raise
     if code == EXIT_OK:
+        clear_seat_pending(getattr(a, "seat_pending", None))
         with contextlib.suppress(FileNotFoundError):
             os.unlink(record)
     return code
@@ -1103,6 +1284,7 @@ def main(argv=None):
     ap.add_argument("--installer-dir", action="append", dest="installer_dirs")
     ap.add_argument("--chosen", default=collect.CHOSEN_SPID)
     ap.add_argument("--scratch", default=None)
+    ap.add_argument("--seat-pending", default=SEAT_PENDING, help=argparse.SUPPRESS)
     ap.add_argument("-v", "--verbose", action="store_true")
     ap.add_argument(ACK_FLAG, dest="i_understand_preview", action="store_true",
                     help=argparse.SUPPRESS)
