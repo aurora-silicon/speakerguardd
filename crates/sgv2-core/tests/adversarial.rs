@@ -841,6 +841,51 @@ fn atsp_multichannel_one_frame_startup() {
     check_atsp_render(p, 1, 12_000, 0.01, Hostility::Clean, &[1]);
 }
 
+#[allow(clippy::too_many_arguments)]
+fn check_lsm2_render(seed: u64, n: usize, rate: u32, hot: bool, len: usize, amp: f32, h: Hostility, sl: u64) {
+    let p = lsm2_params(seed, n, rate, hot);
+    let mut u = lsm2::Unit::new(p);
+    assert!(!u.is_failsafe());
+    let lat = u.latency_frames() as usize;
+    let x = signal(seed ^ 1, n, len, amp, h);
+    let rr = render(&mut u, &x, None, &slices(sl), &mut no_sense, false);
+    check_bound(&x, &rr.out, lat, 1.0, "lsm2");
+    check_state_finite(&rr.tele[0].1, n, "lsm2");
+}
+
+// lsm2_bounded_finite_no_alloc hung for 50+ min in alarm-aurora run
+// 49748650298 and on the buildbox: a decision's first sample carried a
+// displacement residual past the retained bound while every band term there
+// was ~1e-9, so the velocity solve traded tiny cuts with another such sample
+// for millions of passes. Both cases used to run forever.
+#[test]
+fn lsm2_unfixable_residual_ends_the_solve_large() {
+    check_lsm2_render(
+        9_583_554_477_496_033_108,
+        8,
+        48_000,
+        false,
+        27_125,
+        3.260_914,
+        Hostility::Large,
+        2_030_945_151_564_687_016,
+    );
+}
+
+#[test]
+fn lsm2_unfixable_residual_ends_the_solve_specials() {
+    check_lsm2_render(
+        15_765_759_170_866_430_754,
+        8,
+        101_668,
+        true,
+        14_687,
+        0.367_205_86,
+        Hostility::Specials,
+        12_770_095_207_088_885_462,
+    );
+}
+
 proptest! {
     #![proptest_config(cfg(48))]
 
@@ -874,14 +919,7 @@ proptest! {
         seed in any::<u64>(), n in 1usize..=8, rate in rate(), hot in any::<bool>(),
         len in 1usize..30_000, amp in 0.01f32..4.0, h in hostility(), sl in any::<u64>(),
     ) {
-        let p = lsm2_params(seed, n, rate, hot);
-        let mut u = lsm2::Unit::new(p);
-        prop_assert!(!u.is_failsafe());
-        let lat = u.latency_frames() as usize;
-        let x = signal(seed ^ 1, n, len, amp, h);
-        let rr = render(&mut u, &x, None, &slices(sl), &mut no_sense, false);
-        check_bound(&x, &rr.out, lat, 1.0, "lsm2");
-        check_state_finite(&rr.tele[0].1, n, "lsm2");
+        check_lsm2_render(seed, n, rate, hot, len, amp, h, sl);
     }
 
     /// Geometry the parameters do not describe (wrong channel counts, short

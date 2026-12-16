@@ -654,6 +654,14 @@ fn waterfill_step(
     }
 }
 
+/// Most passes one velocity solve may take. Every pass only lowers gains,
+/// but a sample whose fixed term (residual, ignored or pinned bands) is
+/// already past its limit can never be fixed, and two such samples whose
+/// bands have opposite signs keep trading tiny cuts towards zero forever
+/// (with `floor == 0` nothing pins). Clean input settles in at most 6
+/// passes on the lsm2 suite; 64 leaves a wide margin and bounds the RT cost.
+const VELOCITY_SOLVE_PASSES: u32 = 64;
+
 #[allow(clippy::too_many_arguments)]
 fn velocity_band_gains_inner(
     vb: &[alloc::vec::Vec<f32>; 5],
@@ -694,11 +702,24 @@ fn velocity_band_gains_inner(
     if has_resid {
         assert!(resid.len() >= n);
     }
+    let mut passes = 0;
     loop {
         let pinned: [bool; 5] = core::array::from_fn(|k| floor_on && g[k] <= floor);
         if (0..5).all(|k| !is_active(k) || pinned[k]) {
             break;
         }
+        if passes == VELOCITY_SOLVE_PASSES {
+            // Not settled: take the lowest gains the solve could ever reach
+            // (active cuts stop at `floor`, or at zero without one), so the
+            // bound never protects less than letting the loop run on.
+            for (k, gk) in g.iter_mut().enumerate() {
+                if is_active(k) && !pinned[k] {
+                    *gk = if floor_on { floor.min(*gk) } else { 0.0 };
+                }
+            }
+            break;
+        }
+        passes += 1;
         let (mut idx, mut worst) = (first, 0.0f32);
         let mut worst_abs = 0.0f32;
         let (mut red_idx, mut red_worst) = (first, 0.0f32);
