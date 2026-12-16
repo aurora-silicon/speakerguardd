@@ -379,6 +379,13 @@ def voicing_conf(m, c, w, spatial=False):
                # takes a playing client's rate (44.1 kHz), and the amps can
                # then never start (resampling is off).
                node.force-rate = {c['rate']}
+               # And at the speaker PCM's quantum: before the grant this
+               # chain runs on another driver, whose quantum a client's
+               # latency sets (pw-cat asks 100 ms, clamped to 2048 frames).
+               # When the amps' sink takes over at {QUANTUM}, the buffer
+               # already queued at 2048 is cut to its first {QUANTUM} frames
+               # and the rest (32 ms) of the opening is dropped (#417).
+               node.force-quantum = {QUANTUM}
                audio.channels = {channels}
                audio.position = {positions}
                # PipeWire's filter-graph omits softMute/softVolumes when a Props
@@ -633,6 +640,8 @@ context.objects = [
             # and the stage stops with the last stream.
             audio.rate             = {c['rate']}
             node.force-rate        = {c['rate']}
+            # at the amps' quantum from the first frame (see the voicing sink)
+            node.force-quantum     = {QUANTUM}
             audio.channels         = {amps}
             audio.position         = {aux(amps)}
             node.loop.name         = "{SPEAKER_LOOP_NAME}"
@@ -672,6 +681,8 @@ context.modules = [
                 media.class        = "Audio/Sink/Internal"
                 audio.rate         = {c['rate']}
                 node.force-rate    = {c['rate']}
+                # at the amps' quantum from the first frame (see the voicing sink)
+                node.force-quantum = {QUANTUM}
                 audio.channels     = {amps + sense}
                 audio.position     = {aux(amps + sense)}
                 priority.session   = 0
