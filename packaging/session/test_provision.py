@@ -2060,6 +2060,43 @@ class SessionStopStart(unittest.TestCase):
         self.assertEqual(starts[1][:2], ("start", "--no-block"))
         self.assertNotIn("try-restart", m.verbs())
 
+    def test_pending_switch_test_queues_the_start(self):
+        # A move at login while the switch test is pending holds the host
+        # lock; the graph unit waits for the switch test, which ends only
+        # after its activate takes that lock. A blocking start here held
+        # both until the switch test timed out (J413, 120 s, speakers off).
+        m = FakeUserManager(active=self.ALL)
+        with self.manager(m):
+            prov.session_stop(self.p, "u")
+            os.makedirs(self.p.graph, exist_ok=True)
+            prov.write_atomic(self.p.deferred, "")
+            t0 = m.now
+            self.assertEqual(prov.session_start(self.p, "speakerguardd-graph.service", wait=3.0), [])
+            self.assertLess(m.now - t0, 0.5)
+        starts = [c[1] for c in m.calls if c[1][0] == "start"]
+        self.assertEqual(len(starts), 1)
+        self.assertEqual(starts[0][:3], ("start", "--no-block", "speakerguardd-graph.service"))
+        self.assertEqual(set(starts[0][3:]), set(self.ALL))
+        self.assertFalse(os.path.exists(self.p.session_stopped))
+
+    def test_pending_switch_test_failed_queue_keeps_the_record(self):
+        m = FakeUserManager(active=self.ALL)
+        real = m.__call__
+
+        def mgr(user, *a, timeout=60):
+            if a[0] == "start":
+                m.calls.append((m.now, a))
+                return types.SimpleNamespace(returncode=1, stdout="", stderr="no user bus")
+            return real(user, *a, timeout=timeout)
+        mgr.monotonic, mgr.sleep = m.monotonic, m.sleep
+        with self.manager(mgr):
+            prov.session_stop(self.p, "u")
+            os.makedirs(self.p.graph, exist_ok=True)
+            prov.write_atomic(self.p.deferred, "")
+            down = prov.session_start(self.p, "g.service")
+        self.assertEqual(down[0], "g.service")
+        self.assertEqual(prov.read_session_record(self.p)[0], "u")
+
     def test_session_start_resets_failed_session_helper(self):
         self.assertEqual(prov.session_helper_unit("speakerguardd-graph.service"), "speakerguardd-session.service")
         self.assertEqual(prov.session_helper_unit("speakerguardd-v2-graph.service"), "speakerguardd-v2-session.service")

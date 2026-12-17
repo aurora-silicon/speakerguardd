@@ -1476,8 +1476,22 @@ def session_start(p, graph_unit, wait=START_WAIT_S):
     if not units:
         unlink(p.session_stopped)
         return []
-    r = user_systemctl(user, "start", graph_unit, timeout=200)
     order = [u for u in SESSION_SOCKETS[::-1] + SESSION_SERVICES[::-1] if u in units]
+    if os.path.exists(p.deferred):
+        # The switch test is pending: the graph unit waits for it to end, and
+        # only speakerguardd-switchtest's activate ends it, after it takes the
+        # host lock. A move holds that lock while it gets here, so waiting
+        # for the graph unit would hold both until the switch test timed out.
+        # Queue the start instead: PipeWire is ordered after the graph unit
+        # and checks the graph again before it starts.
+        r = user_systemctl(user, "start", "--no-block", graph_unit, *order, timeout=20)
+        if r.returncode != 0:
+            log(f"{user}: systemctl --user start failed: {(r.stderr or '').strip()[-200:]}")
+            return [graph_unit] + order
+        unlink(p.session_stopped)
+        log(f"{user}'s audio session starts when the switch test ends ({', '.join([graph_unit] + order)} queued)")
+        return []
+    r = user_systemctl(user, "start", graph_unit, timeout=200)
     if r.returncode != 0:
         log(f"{user}: systemctl --user start {graph_unit} failed; refusing to start audio session: {(r.stderr or '').strip()[-200:]}")
         return [graph_unit] + order
