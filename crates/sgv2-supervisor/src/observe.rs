@@ -98,7 +98,13 @@
 //! - For [`GRANT_GRACE_WINDOW_NS`] after each grant, in any of those states,
 //!   the grace is [`GRANT_GRACE_NS`]. Each grant is followed by the helper's
 //!   re-link and the driver switch, and lane B2 saw the heartbeat pause there
-//!   more than once in the first 200 ms after a re-grant. The PCM checks
+//!   more than once in the first 200 ms after a re-grant. While the PCM is
+//!   still Closed in that window the grace is the window itself: after an
+//!   idle start the helper re-links the amps before the sink's open begins,
+//!   and on the J473 that pause (the last beat on the dummy driver to the
+//!   open) runs past [`GRANT_GRACE_NS`] on every idle start (#425). A Closed
+//!   PCM plays nothing, the window still ends the grace, and once the PCM
+//!   leaves Closed only that state's own bound applies. The PCM checks
 //!   (owner, a paused or suspended stream, an XRUN past the strict bound)
 //!   are never relaxed by these graces, and with the heartbeat they floor a
 //!   stopped or killed engine (B2: 19.6-31.0 ms).
@@ -734,7 +740,11 @@ impl Observer {
             PcmState::Running { .. } if self.grace_until.is_some_and(|t| now_ns < t) => START_GRACE_NS,
             _ => 0,
         };
+        // While the PCM is still Closed the re-link and driver switch have
+        // not reached the sink's open yet and nothing can play: the whole
+        // window applies. Every state out of Closed has its own bound.
         let grant_grace = match self.granted_at {
+            Some(t) if now_ns.saturating_sub(t) < GRANT_GRACE_WINDOW_NS && closed => GRANT_GRACE_WINDOW_NS,
             Some(t) if now_ns.saturating_sub(t) < GRANT_GRACE_WINDOW_NS => GRANT_GRACE_NS,
             _ => {
                 self.granted_at = None;
@@ -2326,6 +2336,56 @@ mod tests {
         assert!(stale - t <= RESUME_GRACE_NS + stale_ns(512, 48_000, TICK) + TICK, "the window is bounded");
     }
 
+    /// An idle start (J473, #425): granted while the engine beats on the
+    /// dummy driver, then no beat while the helper re-links the amps and
+    /// the PCM is still Closed (~150-190 ms on the J473), then the open.
+    /// Fresh through the pause; with no open the window still ends it, and
+    /// a Closed PCM never outlives the window.
+    #[test]
+    fn an_idle_start_relink_pause_holds_while_closed() {
+        let mut o = Observer::new(7, 48_000, TICK);
+        let (seq, t) = steady(&mut o, PcmState::Closed);
+        o.note_grant(t);
+        let pause = 190_000_000;
+        assert_eq!(silent_run(&mut o, t + TICK, t + pause, seq, t, PcmState::Closed), None);
+        let t2 = t + pause + TICK;
+        assert!(
+            o.observe(&mut || t2, &mut E(beat(seq, 512, t)), &mut P(PcmState::Opening), &mut S(session(t2)))
+                .heartbeat_fresh
+        );
+        let (seq, t3) = (seq + 1, t2 + TICK);
+        let open = PcmState::Open { owner: PID };
+        assert!(o.observe(&mut || t3, &mut E(beat(seq, 512, t3)), &mut P(open), &mut S(session(t3))).heartbeat_fresh);
+
+        // the same pause with no open at all: stale once the window ends
+        let mut o = Observer::new(7, 48_000, TICK);
+        let (seq, t) = steady(&mut o, PcmState::Closed);
+        o.note_grant(t);
+        let stale = silent_run(&mut o, t + TICK, t + 2_000_000_000, seq, t, PcmState::Closed).unwrap();
+        assert!(
+            stale - t > GRANT_GRACE_NS + stale_ns(512, 48_000, TICK) + TICK,
+            "released after {} ms",
+            (stale - t) / 1_000_000
+        );
+        assert!(stale - t <= GRANT_GRACE_WINDOW_NS + TICK, "released after {} ms", (stale - t) / 1_000_000);
+    }
+
+    /// The Closed window never carries into a playing state: a PCM seen
+    /// RUNNING (or open) late in the window gets only its own bound.
+    #[test]
+    fn the_closed_grant_window_never_covers_a_running_pcm() {
+        for p in [PcmState::Running { owner: PID }, PcmState::Open { owner: PID }] {
+            let mut o = Observer::new(7, 48_000, TICK);
+            let (seq, t) = steady(&mut o, PcmState::Closed);
+            o.note_grant(t);
+            let late = t + 200_000_000;
+            assert_eq!(silent_run(&mut o, t + TICK, late - TICK, seq, t, PcmState::Closed), None);
+            let fresh =
+                o.observe(&mut || late, &mut E(beat(seq, 512, t)), &mut P(p), &mut S(session(late))).heartbeat_fresh;
+            assert!(!fresh, "{p:?}: a 200 ms old beat outside Closed");
+        }
+    }
+
     /// The same pause with no sleep before the grant keeps the boot-time bound.
     #[test]
     fn without_a_sleep_the_grant_grace_is_unchanged() {
@@ -2348,7 +2408,9 @@ mod tests {
             let (seq, t) = settle(&mut o, seq, t);
             o.note_grant(t);
             let stale = silent_run(&mut o, t + TICK, t + 2_000_000_000, seq, t, p).unwrap();
-            assert!(stale - t <= GRANT_GRACE_NS + START_GRACE_NS + stale_ns(512, 48_000, TICK) + TICK, "{p:?}");
+            // a Closed PCM keeps the plain grant window (not the resume one)
+            let grace = if p == PcmState::Closed { GRANT_GRACE_WINDOW_NS } else { GRANT_GRACE_NS + START_GRACE_NS };
+            assert!(stale - t <= grace + stale_ns(512, 48_000, TICK) + TICK, "{p:?}");
         }
     }
 
