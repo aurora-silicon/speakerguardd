@@ -882,6 +882,7 @@ impl Observer {
             carrier_ok: session_fresh && s.carrier_ok,
             pcm_owner_ok,
             pcm_state_ok,
+            pcm_closed: closed,
             // the supervisor fills these from the kernel
             route_ok: false,
             amps_ok: false,
@@ -2052,6 +2053,7 @@ mod tests {
             carrier_ok: true,
             pcm_owner_ok: true,
             pcm_state_ok: true,
+            pcm_closed: false,
             route_ok: false,
             amps_ok: false,
             demand: true,
@@ -2435,6 +2437,7 @@ mod tests {
             carrier_ok: true,
             pcm_owner_ok: true,
             pcm_state_ok: true,
+            pcm_closed: false,
             route_ok: true,
             amps_ok: true,
             demand: true,
@@ -2751,6 +2754,130 @@ mod tests {
                 );
             }
             assert!(o.graph_settling());
+        }
+    }
+
+    /// Issue #416: when a short stream ends at a 512-frame quantum, PipeWire
+    /// can close the speaker PCM and stop driving the engine right before the
+    /// session helper reports `demand = false`, so the last beat's `mono_ns`
+    /// crosses the 31.33 ms staleness bound on the close tick. With `!demand`,
+    /// `PcmState::Closed`, and every other check holding, the supervisor must
+    /// withdraw immediately as `Event::Idle` (no `graph_settle`, no short-grant
+    /// backoff) while still resetting `clean_run` so the next stream needs two
+    /// fresh ticks. Any non-closed PCM state, active demand, or failed check
+    /// still takes `Event::Released`.
+    #[test]
+    fn stale_heartbeat_when_stream_closes_idle_is_not_a_fault_release() {
+        use crate::kernel::Recorder;
+        use crate::lease::Regrant;
+        use crate::supervise::{Event, Expect, Supervisor};
+
+        let run = PcmState::Running { owner: PID };
+        let setup_granted = || {
+            let mut o = Observer::new(7, 48_000, TICK);
+            let mut k = Recorder::healthy(6);
+            let mut s = Supervisor::new(Expect::new(&SN6, vec![11_890; 6], "Secondary"));
+            let mut r = Regrant::default();
+            let mut seq = 0u64;
+            let mut t = 0u64;
+            for _ in 0..10 {
+                t += TICK;
+                seq += 1;
+                let e = beat(seq, 512, t - 4_143_978);
+                let obs = o.observe(&mut || t, &mut E(e), &mut P(run), &mut S(session(t)));
+                if matches!(s.tick(obs, &mut k).unwrap(), Event::Granted) {
+                    o.note_grant(t);
+                    r.granted(t);
+                }
+            }
+            // advance past GRANT_GRACE_WINDOW_NS so only the strict 31.33 ms bound applies
+            for _ in 0..30 {
+                t += TICK;
+                seq += 1;
+                let e = beat(seq, 512, t - 4_143_978);
+                let obs = o.observe(&mut || t, &mut E(e), &mut P(run), &mut S(session(t)));
+                assert_eq!(s.tick(obs, &mut k).unwrap(), Event::Renewed);
+            }
+            assert!(k.held);
+            (o, k, s, r, seq, t)
+        };
+
+        // Hold the last beat across 10 ms and 20 ms while demand is still true,
+        // then close the PCM and drop demand at +29.069 ms (header age 33.213 ms > 31.333 ms).
+        {
+            let (mut o, mut k, mut s, mut r, seq, last) = setup_granted();
+            let held_beat = beat(seq, 512, last - 4_143_978);
+            for dt in [10_000_000u64, 20_000_000] {
+                let t = last + dt;
+                let obs = o.observe(&mut || t, &mut E(held_beat), &mut P(run), &mut S(session(t)));
+                assert_eq!(s.tick(obs, &mut k).unwrap(), Event::Renewed);
+            }
+            let close_t = last + 29_069_000;
+            let idle_s = SessionReport { demand: false, ..session(close_t) };
+            let obs = o.observe(&mut || close_t, &mut E(held_beat), &mut P(PcmState::Closed), &mut S(idle_s));
+            assert!(!obs.heartbeat_fresh, "beat age 33.213 ms exceeds strict 31.333 ms bound");
+            assert!(obs.pcm_closed);
+            assert_eq!(s.tick(obs, &mut k).unwrap(), Event::Idle);
+            assert!(!k.held, "kernel lease must be withdrawn immediately");
+            assert!(!o.graph_settling());
+            r.released(close_t, false);
+            r.idle();
+            assert!(!r.holding(close_t));
+
+            // Next stream arrives on the following ticks: needs 2 clean ticks (20 ms), not 320 ms.
+            let t1 = close_t + TICK;
+            let obs1 = o.observe(&mut || t1, &mut E(beat(seq + 1, 512, t1 - 1)), &mut P(run), &mut S(session(t1)));
+            assert_eq!(s.tick(obs1, &mut k).unwrap(), Event::StayedReleased);
+            let t2 = t1 + TICK;
+            let obs2 = o.observe(&mut || t2, &mut E(beat(seq + 2, 512, t2 - 1)), &mut P(run), &mut S(session(t2)));
+            assert_eq!(s.tick(obs2, &mut k).unwrap(), Event::Granted);
+            assert!(k.held);
+        }
+
+        // Negative controls: non-closed PCM states (even with demand=false),
+        // active demand on a closed PCM, and any failed session/plugin/kernel check
+        // all still take Event::Released and arm graph_settle.
+        let non_closed = [
+            PcmState::Running { owner: PID },
+            PcmState::Open { owner: PID },
+            PcmState::Setup { owner: PID },
+            PcmState::Opening,
+            PcmState::Xrun { owner: PID },
+            PcmState::Stopped { owner: PID },
+            PcmState::Unknown,
+        ];
+        for pcm in non_closed {
+            let (mut o, mut k, mut s, _, seq, last) = setup_granted();
+            let held_beat = beat(seq, 512, last - 4_143_978);
+            // age far enough past any opening/prepare/start grace too
+            let t = last + 600_000_000;
+            let idle_s = SessionReport { demand: false, ..session(t) };
+            let obs = o.observe(&mut || t, &mut E(held_beat), &mut P(pcm), &mut S(idle_s));
+            assert!(!obs.pcm_closed);
+            let ev = s.tick(obs, &mut k).unwrap();
+            assert!(matches!(ev, Event::Released { .. }), "{pcm:?} -> {ev:?}");
+            assert!(!k.held);
+        }
+        // demand still true with Closed PCM -> fault release
+        {
+            let (mut o, mut k, mut s, _, seq, last) = setup_granted();
+            let held_beat = beat(seq, 512, last - 4_143_978);
+            let t = last + 29_069_000;
+            let obs = o.observe(&mut || t, &mut E(held_beat), &mut P(PcmState::Closed), &mut S(session(t)));
+            let ev = s.tick(obs, &mut k).unwrap();
+            assert!(matches!(ev, Event::Released { .. }), "demand=true -> {ev:?}");
+            assert!(!k.held);
+        }
+        // links_ok false with Closed PCM and demand false -> fault release
+        {
+            let (mut o, mut k, mut s, _, seq, last) = setup_granted();
+            let held_beat = beat(seq, 512, last - 4_143_978);
+            let t = last + 29_069_000;
+            let bad_s = SessionReport { demand: false, links_ok: false, ..session(t) };
+            let obs = o.observe(&mut || t, &mut E(held_beat), &mut P(PcmState::Closed), &mut S(bad_s));
+            let ev = s.tick(obs, &mut k).unwrap();
+            assert!(matches!(ev, Event::Released { .. }), "links_ok=false -> {ev:?}");
+            assert!(!k.held);
         }
     }
 }

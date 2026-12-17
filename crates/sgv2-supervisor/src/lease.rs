@@ -29,6 +29,11 @@ pub struct Observation {
     /// an XRUN the sink is recovering from (no longer than the heartbeat
     /// bound). Stopped (paused, suspended), a longer XRUN or unknown is not.
     pub pcm_state_ok: bool,
+    /// The speaker PCM is closed (`PcmState::Closed`). When nothing plays
+    /// (`!demand`) and every check besides the heartbeat holds, a stale
+    /// heartbeat on a closed PCM is the stopped graph releasing to idle rather
+    /// than a fault.
+    pub pcm_closed: bool,
     /// The speaker mux selects the watched PCM (from the kernel).
     pub route_ok: bool,
     /// Every expected amp reports faults, and the amps sit at the operating
@@ -42,6 +47,21 @@ pub struct Observation {
 impl Observation {
     pub fn clean(&self) -> bool {
         self.heartbeat_fresh
+            && self.plugin_ok
+            && self.links_ok
+            && self.carrier_ok
+            && self.pcm_owner_ok
+            && self.pcm_state_ok
+            && self.route_ok
+            && self.amps_ok
+    }
+
+    /// Nothing plays and the speaker PCM is closed, while every check besides
+    /// the heartbeat still holds: a stale heartbeat here is the graph having
+    /// stopped with the last stream, not a fault.
+    pub fn idle_closed(&self) -> bool {
+        !self.demand
+            && self.pcm_closed
             && self.plugin_ok
             && self.links_ok
             && self.carrier_ok
@@ -82,7 +102,15 @@ impl Lease {
             self.clean_run = 0;
             let was = self.held;
             self.held = false;
-            return if was { Action::Release } else { Action::StayReleased };
+            return if was {
+                if obs.idle_closed() {
+                    Action::Idle
+                } else {
+                    Action::Release
+                }
+            } else {
+                Action::StayReleased
+            };
         }
         self.clean_run = self.clean_run.saturating_add(1);
         if !obs.demand {
@@ -276,6 +304,7 @@ mod tests {
         carrier_ok: true,
         pcm_owner_ok: true,
         pcm_state_ok: true,
+        pcm_closed: false,
         route_ok: true,
         amps_ok: true,
         demand: true,
@@ -342,6 +371,42 @@ mod tests {
             assert_eq!(l.tick(Observation { carrier_ok: false, ..CLEAN }), Action::StayReleased);
         }
         assert!(!l.held());
+    }
+
+    #[test]
+    fn stale_heartbeat_on_idle_closed_pcm_releases_as_idle_and_resets_clean_run() {
+        let idle_closed = Observation { heartbeat_fresh: false, demand: false, pcm_closed: true, ..CLEAN };
+        let mut l = Lease::default();
+        assert_eq!(l.tick(CLEAN), Action::StayReleased);
+        assert_eq!(l.tick(CLEAN), Action::Renew);
+        assert!(l.held());
+        // stream closed and demand fell after the last beat aged past the bound:
+        // withdraws as Idle (not a fault) and resets clean_run to 0
+        assert_eq!(l.tick(idle_closed), Action::Idle);
+        assert!(!l.held());
+        assert_eq!(l.tick(idle_closed), Action::StayReleased);
+        // next stream still requires CLEAN_TICKS_TO_LOCK consecutive clean ticks
+        assert_eq!(l.tick(CLEAN), Action::StayReleased);
+        assert_eq!(l.tick(CLEAN), Action::Renew);
+        assert!(l.held());
+        // still a fault if the PCM is not closed, demand is still true, or any
+        // other check fails alongside !heartbeat_fresh
+        for fault in [
+            Observation { pcm_closed: false, ..idle_closed },
+            Observation { demand: true, ..idle_closed },
+            Observation { plugin_ok: false, ..idle_closed },
+            Observation { links_ok: false, ..idle_closed },
+            Observation { carrier_ok: false, ..idle_closed },
+            Observation { pcm_owner_ok: false, ..idle_closed },
+            Observation { pcm_state_ok: false, ..idle_closed },
+            Observation { route_ok: false, ..idle_closed },
+            Observation { amps_ok: false, ..idle_closed },
+        ] {
+            assert_eq!(l.tick(fault), Action::Release, "{fault:?}");
+            assert!(!l.held());
+            assert_eq!(l.tick(CLEAN), Action::StayReleased);
+            assert_eq!(l.tick(CLEAN), Action::Renew);
+        }
     }
 
     #[test]

@@ -31,6 +31,7 @@ const CLEAN: Observation = Observation {
     carrier_ok: true,
     pcm_owner_ok: true,
     pcm_state_ok: true,
+    pcm_closed: false,
     route_ok: false,
     amps_ok: false,
     demand: true,
