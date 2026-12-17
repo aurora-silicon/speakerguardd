@@ -128,6 +128,7 @@ fn run(u: &mut Unstructured) -> Result<()> {
         if o.pcm_state_ok {
             assert!(!matches!(p, PcmState::Stopped { .. } | PcmState::Unknown));
         }
+        assert_eq!(o.pcm_closed, matches!(p, PcmState::Closed));
         if o.links_ok || o.carrier_ok || o.demand {
             assert!(fresh, "a session check passed on a report that is not fresh: {s:?}");
         }
@@ -153,12 +154,12 @@ fn run(u: &mut Unstructured) -> Result<()> {
                 }
             }
             Action::Release => {
-                assert!(was && !o.clean());
+                assert!(was && !o.clean() && !o.idle_closed());
                 obs.note_fault_release(&o);
                 regrant.released(now, true);
             }
             Action::Idle => {
-                assert!(was && o.clean() && !o.demand);
+                assert!(was && !o.demand && (o.clean() || o.idle_closed()));
                 regrant.released(now, false);
                 regrant.idle();
             }
