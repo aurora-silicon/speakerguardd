@@ -404,6 +404,7 @@ def voicing_conf(m, c, w, spatial=False):
                # a device sink; a saved volume still wins.
                state.default-volume = 0.064
                priority.session = 1000
+               node.group = "sgv2.pregrant.{m}"
                node.loop.name = "{SPEAKER_LOOP_NAME}"
                node.loop.class = "{SPEAKER_LOOP_CLASS}"
                sgv2.stage = "voicing-pre"
@@ -416,6 +417,7 @@ def voicing_conf(m, c, w, spatial=False):
                audio.rate = {c['rate']}
                audio.channels = {amps}
                audio.position = {aux(amps)}
+               node.group = "sgv2.pregrant.{m}"
                node.loop.name = "{SPEAKER_LOOP_NAME}"
                node.loop.class = "{SPEAKER_LOOP_CLASS}"
                node.passive = true
@@ -435,6 +437,8 @@ def names(m):
         "speaker": f"sgv2.speaker.{m}",
         "sense": f"sgv2.sense.{m}",
         "group": f"sgv2.speakers.{m}",
+        "pregrant_group": f"sgv2.pregrant.{m}",
+        "clock": f"sgv2.clock.{m}",
         "hold": f"sgv2.hold.{m}",
     }
 
@@ -625,6 +629,30 @@ context.objects = [
             monitor.channel-volumes = false
         }}
     }}{sense_obj}
+    {{   factory = spa-node-factory
+        flags = [ nofail ]
+        args = {{
+            factory.name           = support.node.driver
+            node.name              = "{n['clock']}"
+            node.description       = "{c['name']} speaker pre-grant clock (no device)"
+            # Dedicated timer driver for the speaker chain while the amps are
+            # unlinked (pre-grant and post-withdrawal hold): keeps its forced
+            # {QUANTUM}-frame quantum off unrelated hardware drivers such as
+            # the built-in microphone array (#431). Outside the amps' group so
+            # it never wakes the amps before the grant, and at the lowest
+            # positive driver priority (1, below the mic's {MIC_RAW_PRIORITY}
+            # and the amps' 2000) so unrelated graphs ignore it and the amps
+            # take over on grant.
+            node.group             = "{n['pregrant_group']}"
+            node.loop.name         = "{SPEAKER_LOOP_NAME}"
+            node.loop.class        = "{SPEAKER_LOOP_CLASS}"
+            priority.driver        = 1
+            priority.session       = 0
+            node.force-rate        = {c['rate']}
+            node.force-quantum     = {QUANTUM}
+            node.lock-quantum      = true
+        }}
+    }}
     {{   factory = adapter
         flags = [ nofail ]
         args = {{
@@ -633,10 +661,11 @@ context.objects = [
             node.description       = "{c['name']} speaker protection hold (no device)"
             media.class            = "Audio/Sink/Internal"
             # No device and no clock of its own (not a driver), outside the
-            # amps' group. The session helper links the protect stage's
-            # output here while the speakers are wanted, so the stage keeps
-            # running between a stream's end and the grant's end (the amps
-            # may not be linked yet); with nothing playing it is unlinked
+            # amps' group (scheduled on {n['clock']} via {n['pregrant_group']}
+            # until the amps link). The session helper links the protect
+            # stage's output here while the speakers are wanted, so the stage
+            # keeps running between a stream's end and the grant's end (the
+            # amps may not be linked yet); with nothing playing it is unlinked
             # and the stage stops with the last stream.
             audio.rate             = {c['rate']}
             node.force-rate        = {c['rate']}
@@ -644,6 +673,7 @@ context.objects = [
             node.force-quantum     = {QUANTUM}
             audio.channels         = {amps}
             audio.position         = {aux(amps)}
+            node.group             = "{n['pregrant_group']}"
             node.loop.name         = "{SPEAKER_LOOP_NAME}"
             node.loop.class        = "{SPEAKER_LOOP_CLASS}"
             node.driver            = false
@@ -687,6 +717,7 @@ context.modules = [
                 audio.position     = {aux(amps + sense)}
                 priority.session   = 0
                 priority.driver    = 0
+                node.group         = "{n['pregrant_group']}"
                 node.loop.name     = "{SPEAKER_LOOP_NAME}"
                 node.loop.class    = "{SPEAKER_LOOP_CLASS}"
                 node.lock-quantum  = true
@@ -714,6 +745,7 @@ context.modules = [
                 audio.rate         = {c['rate']}
                 audio.channels     = {amps}
                 audio.position     = {aux(amps)}
+                node.group         = "{n['pregrant_group']}"
                 node.loop.name     = "{SPEAKER_LOOP_NAME}"
                 node.loop.class    = "{SPEAKER_LOOP_CLASS}"
                 node.autoconnect   = false
