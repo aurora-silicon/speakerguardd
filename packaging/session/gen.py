@@ -438,7 +438,6 @@ def names(m):
         "sense": f"sgv2.sense.{m}",
         "group": f"sgv2.speakers.{m}",
         "pregrant_group": f"sgv2.pregrant.{m}",
-        "clock": f"sgv2.clock.{m}",
         "hold": f"sgv2.hold.{m}",
     }
 
@@ -629,30 +628,6 @@ context.objects = [
             monitor.channel-volumes = false
         }}
     }}{sense_obj}
-    {{   factory = spa-node-factory
-        flags = [ nofail ]
-        args = {{
-            factory.name           = support.node.driver
-            node.name              = "{n['clock']}"
-            node.description       = "{c['name']} speaker pre-grant clock (no device)"
-            # Dedicated timer driver for the speaker chain while the amps are
-            # unlinked (pre-grant and post-withdrawal hold): keeps its forced
-            # {QUANTUM}-frame quantum off unrelated hardware drivers such as
-            # the built-in microphone array (#431). Outside the amps' group so
-            # it never wakes the amps before the grant, and at the lowest
-            # positive driver priority (1, below the mic's {MIC_RAW_PRIORITY}
-            # and the amps' 2000) so unrelated graphs ignore it and the amps
-            # take over on grant.
-            node.group             = "{n['pregrant_group']}"
-            node.loop.name         = "{SPEAKER_LOOP_NAME}"
-            node.loop.class        = "{SPEAKER_LOOP_CLASS}"
-            priority.driver        = 1
-            priority.session       = 0
-            node.force-rate        = {c['rate']}
-            node.force-quantum     = {QUANTUM}
-            node.lock-quantum      = true
-        }}
-    }}
     {{   factory = adapter
         flags = [ nofail ]
         args = {{
@@ -660,23 +635,28 @@ context.objects = [
             node.name              = "{n['hold']}"
             node.description       = "{c['name']} speaker protection hold (no device)"
             media.class            = "Audio/Sink/Internal"
-            # No device and no clock of its own (not a driver), outside the
-            # amps' group (scheduled on {n['clock']} via {n['pregrant_group']}
-            # until the amps link). The session helper links the protect
-            # stage's output here while the speakers are wanted, so the stage
-            # keeps running between a stream's end and the grant's end (the
-            # amps may not be linked yet); with nothing playing it is unlinked
-            # and the stage stops with the last stream.
+            # No device, outside the amps' group, acting as the priority-0
+            # timer driver for {n['pregrant_group']} while the amps are
+            # unlinked (pre-grant and post-withdrawal hold). Keeps the speaker
+            # chain's forced {QUANTUM}-frame quantum off unrelated hardware
+            # drivers such as the built-in microphone array (#431) without
+            # waking the amps before the grant, and avoids support.node.driver's
+            # upstream withdrawal catch-up burst (stale last_time when yielding
+            # to a higher-priority driver). The session helper also links the
+            # protect stage's output here while the speakers are wanted so the
+            # stage keeps running between a stream's end and the grant's end;
+            # with nothing playing and unlinked it pauses at 0 cycles.
             audio.rate             = {c['rate']}
             node.force-rate        = {c['rate']}
             # at the amps' quantum from the first frame (see the voicing sink)
             node.force-quantum     = {QUANTUM}
+            node.lock-quantum      = true
             audio.channels         = {amps}
             audio.position         = {aux(amps)}
             node.group             = "{n['pregrant_group']}"
             node.loop.name         = "{SPEAKER_LOOP_NAME}"
             node.loop.class        = "{SPEAKER_LOOP_CLASS}"
-            node.driver            = false
+            node.driver            = true
             priority.driver        = 0
             priority.session       = 0
             node.autoconnect       = false
