@@ -36,8 +36,9 @@ It runs in the user's session, beside PipeWire, and does three things:
    older than 500 ms, dated in the future, or whose writer (pid, start time) is
    not this live process counts as absent, and the supervisor then releases.
 4. **The grant-before-start sequence.** The supervisor grants only on a
-   live engine heartbeat (the protect stage runs on PipeWire's dummy driver
-   while the amps are unlinked) and a fresh report; this helper links the
+   live engine heartbeat (the protect stage runs on the null-audio-sink hold
+   driver `sgv2.hold.<m>` in `sgv2.pregrant.<m>` while the amps are unlinked)
+   and a fresh report; this helper links the
    amps only once the kernel reads granted; the amps' sink then starts. On
    any withdrawal it unlinks the amps, the sink stops and closes, and the
    sequence starts again. The unlink goes through one PipeWire connection
@@ -66,7 +67,7 @@ It runs in the user's session, beside PipeWire, and does three things:
    The plugin keeps its thermal model across the pause: a stage PipeWire
    reactivates restores it cooled for the time since, one that only paused
    resumes it as it stopped. When a client starts, its
-   stream runs the stage on the dummy driver, the report says `play=1` at
+   stream runs the stage on the hold timer driver, the report says `play=1` at
    once, the supervisor grants once the engine has beaten for its two clean
    ticks, and this helper links the hold and, on the grant, the amps as
    in 4.

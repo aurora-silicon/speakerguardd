@@ -404,6 +404,7 @@ def voicing_conf(m, c, w, spatial=False):
                # a device sink; a saved volume still wins.
                state.default-volume = 0.064
                priority.session = 1000
+               node.group = "sgv2.pregrant.{m}"
                node.loop.name = "{SPEAKER_LOOP_NAME}"
                node.loop.class = "{SPEAKER_LOOP_CLASS}"
                sgv2.stage = "voicing-pre"
@@ -416,6 +417,7 @@ def voicing_conf(m, c, w, spatial=False):
                audio.rate = {c['rate']}
                audio.channels = {amps}
                audio.position = {aux(amps)}
+               node.group = "sgv2.pregrant.{m}"
                node.loop.name = "{SPEAKER_LOOP_NAME}"
                node.loop.class = "{SPEAKER_LOOP_CLASS}"
                node.passive = true
@@ -435,6 +437,7 @@ def names(m):
         "speaker": f"sgv2.speaker.{m}",
         "sense": f"sgv2.sense.{m}",
         "group": f"sgv2.speakers.{m}",
+        "pregrant_group": f"sgv2.pregrant.{m}",
         "hold": f"sgv2.hold.{m}",
     }
 
@@ -632,21 +635,28 @@ context.objects = [
             node.name              = "{n['hold']}"
             node.description       = "{c['name']} speaker protection hold (no device)"
             media.class            = "Audio/Sink/Internal"
-            # No device and no clock of its own (not a driver), outside the
-            # amps' group. The session helper links the protect stage's
-            # output here while the speakers are wanted, so the stage keeps
-            # running between a stream's end and the grant's end (the amps
-            # may not be linked yet); with nothing playing it is unlinked
-            # and the stage stops with the last stream.
+            # No device, outside the amps' group, acting as the priority-0
+            # timer driver for {n['pregrant_group']} while the amps are
+            # unlinked (pre-grant and post-withdrawal hold). Keeps the speaker
+            # chain's forced {QUANTUM}-frame quantum off unrelated hardware
+            # drivers such as the built-in microphone array (#431) without
+            # waking the amps before the grant, and avoids support.node.driver's
+            # upstream withdrawal catch-up burst (stale last_time when yielding
+            # to a higher-priority driver). The session helper also links the
+            # protect stage's output here while the speakers are wanted so the
+            # stage keeps running between a stream's end and the grant's end;
+            # with nothing playing and unlinked it pauses at 0 cycles.
             audio.rate             = {c['rate']}
             node.force-rate        = {c['rate']}
             # at the amps' quantum from the first frame (see the voicing sink)
             node.force-quantum     = {QUANTUM}
+            node.lock-quantum      = true
             audio.channels         = {amps}
             audio.position         = {aux(amps)}
+            node.group             = "{n['pregrant_group']}"
             node.loop.name         = "{SPEAKER_LOOP_NAME}"
             node.loop.class        = "{SPEAKER_LOOP_CLASS}"
-            node.driver            = false
+            node.driver            = true
             priority.driver        = 0
             priority.session       = 0
             node.autoconnect       = false
@@ -687,6 +697,7 @@ context.modules = [
                 audio.position     = {aux(amps + sense)}
                 priority.session   = 0
                 priority.driver    = 0
+                node.group         = "{n['pregrant_group']}"
                 node.loop.name     = "{SPEAKER_LOOP_NAME}"
                 node.loop.class    = "{SPEAKER_LOOP_CLASS}"
                 node.lock-quantum  = true
@@ -714,6 +725,7 @@ context.modules = [
                 audio.rate         = {c['rate']}
                 audio.channels     = {amps}
                 audio.position     = {aux(amps)}
+                node.group         = "{n['pregrant_group']}"
                 node.loop.name     = "{SPEAKER_LOOP_NAME}"
                 node.loop.class    = "{SPEAKER_LOOP_CLASS}"
                 node.autoconnect   = false

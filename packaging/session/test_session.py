@@ -1292,9 +1292,10 @@ class Generated(unittest.TestCase):
     def test_the_protect_stage_runs_only_while_fed_or_linked_and_the_hold_has_no_device(self):
         # No always-process: with nothing playing the stage and the voicing
         # stop. Its output is not passive, so a link to the amps or to the
-        # hold keeps it running without a client. The hold is a sink with no
-        # device and no clock of its own, outside the amps' group (a link to
-        # it never wakes the amps), at the PCM rate.
+        # hold keeps it running without a client. The hold is a null-audio-sink
+        # with no device, outside the amps' group (a link to it never wakes
+        # the amps), acting as the priority-0 timer driver for the pre-grant
+        # group at the PCM rate and 512-frame locked quantum (#431).
         for m in gen.machines():
             c, w = voiced(m)
             n = gen.names(m)
@@ -1305,14 +1306,52 @@ class Generated(unittest.TestCase):
                 self.assertIn("node.passive       = false", out)
                 hold = text.split(f'node.name              = "{n["hold"]}"', 1)[1].split("}", 1)[0]
                 self.assertIn("support.null-audio-sink", text.split(f'node.name              = "{n["hold"]}"', 1)[0].rsplit("{", 2)[-1])
-                self.assertIn("node.driver            = false", hold)
+                self.assertIn("node.driver            = true", hold)
+                self.assertIn("priority.driver        = 0", hold)
                 self.assertIn('media.class            = "Audio/Sink/Internal"', hold)
                 self.assertIn("node.autoconnect       = false", hold)
                 self.assertIn(f"node.force-rate        = {c['rate']}", hold)
                 self.assertIn(f"audio.channels         = {c['amps']}", hold)
-                self.assertNotIn("node.group", hold)
+                self.assertIn(f'node.group             = "{n["pregrant_group"]}"', hold)
+                self.assertNotIn(n["group"], hold)
                 self.assertNotIn("node.link-group", hold)
                 self.assertNotIn("api.alsa", hold)
+
+    def test_pregrant_chain_uses_hold_as_timer_driver_outside_amps_group(self):
+        # #431: before the grant and during the post-withdrawal hold, the
+        # speaker chain forces a 512-frame quantum. Without a driver in its
+        # own node.group, PipeWire attaches it to an active unrelated driver
+        # (such as the built-in microphone array at 1024 frames), yanking the
+        # mic quantum 1024->512->1024 on every grant and withdrawal. Using the
+        # existing null-audio-sink hold as the priority-0 driver for
+        # sgv2.pregrant.<m> avoids support.node.driver's upstream withdrawal
+        # catch-up xrun burst (stale last_time) while keeping the amps unwoken
+        # before grant and letting the amps (priority 2000) take over on grant.
+        for m in gen.machines():
+            c, w = voiced(m)
+            n = gen.names(m)
+            for pre in (False, True):
+                text = gen.pipewire_conf(m, c, w, voicing_pre=pre)
+                self.assertNotIn("factory.name           = support.node.driver", text)
+                hold_head, hold_rest = text.split(f'node.name              = "{n["hold"]}"', 1)
+                hold = hold_rest.split("}", 1)[0]
+                self.assertIn("support.null-audio-sink", hold_head.rsplit("{", 2)[-1])
+                self.assertIn(f'node.group             = "{n["pregrant_group"]}"', hold)
+                self.assertNotIn(n["group"], hold)
+                self.assertIn("node.driver            = true", hold)
+                self.assertIn("priority.driver        = 0", hold)
+                self.assertIn(f"node.force-rate        = {c['rate']}", hold)
+                self.assertIn(f"node.force-quantum     = {gen.QUANTUM}", hold)
+                self.assertIn("node.lock-quantum      = true", hold)
+                self.assertNotIn("always-process", hold)
+                self.assertNotIn("api.alsa", hold)
+                members = [n["hold"], n["protect"], n["protect_out"]]
+                if pre:
+                    members.extend([f"sgv2.voicing.{m}", f"sgv2.voicing.{m}.out"])
+                for node in members:
+                    block = text.split(f'"{node}"', 1)[1].split("}", 1)[0]
+                    self.assertIn(f'"{n["pregrant_group"]}"', block, (m, pre, node))
+                    self.assertNotIn(f'"{n["group"]}"', block, (m, pre, node))
 
     def test_the_speaker_graph_runs_on_a_dedicated_rt_data_loop(self):
         # Full-duplex calls run the built-in microphone filter-chain on

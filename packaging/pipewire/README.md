@@ -5,7 +5,8 @@ Generated per machine by `packaging/session/gen.py`. Do not edit `sgv2-<machine>
 Each file holds:
 - a dedicated PipeWire RT data loop (`sgv2-speakers`, class `sgv2.speakers`) alongside the default `data-loop.0` (`data.rt`), so the 512-frame speaker protection graph is isolated from heavier graphs on `data-loop.0` (such as the built-in microphone filter-chain during full-duplex calls);
 - the speaker amps' ALSA sink (`hw:CARD=<card>,DEV=1`);
-- the sense source (`DEV=2`), in one `node.group`, at a 512-frame quantum;
+- the sense source (`DEV=2`), in one `node.group` (`sgv2.speakers.<machine>`), at a 512-frame quantum;
+- the protection hold sink (`sgv2.hold.<machine>`, `support.null-audio-sink`, `node.driver = true`, `priority.driver = 0`) in a separate `node.group` (`sgv2.pregrant.<machine>`) shared by the voicing sink and protect filter-chain, so the speaker chain keeps its locked 512-frame quantum while the amps are unlinked (pre-grant and post-withdrawal hold) without pulling unrelated drivers such as the built-in microphone array off their quantum, suspends at 0 cycles when idle, and yields cleanly to the amps (`priority.driver = 2000`) on grant without `support.node.driver`'s withdrawal catch-up burst;
 - the protect filter-chain around one `sgv2` LV2 instance. Its input is named `alsa_output.platform-sound.RawSpeakers`, the name the machine's voicing graph targets.
 
 See `gen.py` for the whole graph and `../session/speakerguardd-session` for the links and the report.
