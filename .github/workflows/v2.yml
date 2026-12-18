@@ -157,6 +157,13 @@ jobs:
           python3 -I tools/diffrig/macos/capture.py --self-test
           python3 -I tools/diffrig/aidgate/test_attest.py
           python3 -I tools/diffrig/voicing/rig.py --self-test
+          python3 -I tools/diffrig/macos/test_lsm2logs.py --out "$RUNNER_TEMP/lsm2-log-replay"
+      - uses: actions/upload-artifact@v4
+        if: always() && needs.clean.outputs.diffrig == '1'
+        with:
+          name: lsm2-log-replay
+          path: ${{ runner.temp }}/lsm2-log-replay
+          if-no-files-found: error
       - name: Session side (wiring derivation, self-check verdicts, helper)
         if: needs.clean.outputs.session == '1'
         run: |
