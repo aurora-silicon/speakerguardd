@@ -282,15 +282,25 @@ class Pilot(unittest.TestCase):
         self.args = mock.Mock(graph_dir=self.tmp.name, conf=None, params=self.params)
         self.refused = 0
         self.grants = 0
+        self.core = json.dumps([{"info": {"props": {"application.process.id": 4242}}}])
+        self.task = os.path.join(self.tmp.name, "4242", "task")
+        for tid, name in [(4242, "pipewire"), (4243, "data-loop.0"), (4244, "sgv2-speakers")]:
+            os.makedirs(os.path.join(self.task, str(tid)))
+            with open(os.path.join(self.task, str(tid), "comm"), "w") as f:
+                f.write(name + "\n")
+        self.policy = mock.Mock(return_value=os.SCHED_RR)
 
     def tearDown(self):
         self.tmp.cleanup()
 
-    def live(self, tops):
+    def live(self, tops, grants=None):
         seq = iter(tops)
         pilots = []
 
         def fake_run(cmd, *a, **k):
+            if "pw-dump" in cmd:
+                self.assertEqual(cmd[-1], "0")
+                return subprocess.CompletedProcess(cmd, 0, self.core, "")
             if "pw-top" in cmd:
                 top = next(seq)
                 return subprocess.CompletedProcess(cmd, int(top is None), top or "", "")
@@ -300,8 +310,10 @@ class Pilot(unittest.TestCase):
             raise AssertionError(cmd)
 
         with mock.patch.object(sgsc, "CONF", self.conf), mock.patch.object(sgsc.subprocess, "run", fake_run), \
+                mock.patch.object(sgsc, "PROC", self.tmp.name), \
+                mock.patch.object(sgsc.os, "sched_getscheduler", self.policy), \
                 mock.patch.object(sgsc, "refused_starts", lambda: self.refused), \
-                mock.patch.object(sgsc, "grants", lambda: self.grants), \
+                mock.patch.object(sgsc, "grants", return_value=self.grants, side_effect=grants), \
                 mock.patch.object(sgsc.time, "sleep", lambda s: None), \
                 mock.patch.object(sgsc.os.path, "exists", lambda p: True):
             try:
@@ -319,6 +331,58 @@ class Pilot(unittest.TestCase):
             self.assertEqual(cmd[cmd.index("--rate") + 1], str(self.rate))
             self.assertEqual(len(payload), int(self.rate * sgsc.PILOT_S) * 2 * 4)
             self.assertFalse(any(payload))
+
+    def test_wake_grant_allowed_but_regrant_during_counted_pilots_refused(self):
+        tops = [self.top(0, 0)] * 3
+        result, _ = self.live(tops, grants=[3, 4, 4])
+        self.assertIn("no xrun", result)
+        result, _ = self.live(tops, grants=[3, 4, 5])
+        self.assertIsInstance(result, sgsc.wiring.Refused)
+        self.assertIn("protection re-granted", str(result))
+        with self.assertRaisesRegex(sgsc.Cannot, "grant history"):
+            self.live(tops, grants=[3, None])
+        for lost in (None, 3):
+            with self.subTest(lost=lost), self.assertRaisesRegex(sgsc.Cannot, "grant history"):
+                self.live(tops, grants=[3, 4, lost])
+
+    def test_non_rt_speaker_loop_refused_even_with_clean_counters(self):
+        self.policy.return_value = os.SCHED_OTHER
+        result, pilots = self.live([self.top(0, 0)] * 3)
+        self.assertIsInstance(result, sgsc.wiring.Refused)
+        self.assertIn("sgv2-speakers", str(result))
+        self.assertIn("SCHED_OTHER", str(result))
+        self.policy.assert_called_once_with(4244)
+        self.assertEqual(pilots, [])
+
+    def test_speaker_loop_must_stay_realtime_across_the_pilots(self):
+        self.policy.side_effect = [os.SCHED_FIFO | os.SCHED_RESET_ON_FORK, os.SCHED_OTHER]
+        result, pilots = self.live([self.top(0, 0)] * 3)
+        self.assertEqual(len(pilots), sgsc.PILOT_STARTS + 1)
+        self.assertIsInstance(result, sgsc.wiring.Refused)
+        self.assertIn("SCHED_OTHER", str(result))
+
+    def test_replaced_realtime_thread_invalidates_the_comparison(self):
+        def replace(tid):
+            if tid == 4244:
+                os.rename(os.path.join(self.task, "4244"), os.path.join(self.task, "4245"))
+            return os.SCHED_FIFO
+
+        self.policy.side_effect = replace
+        with self.assertRaisesRegex(sgsc.Cannot, "changed"):
+            self.live([self.top(0, 0)] * 3)
+
+    def test_missing_speaker_loop_cannot_prove_realtime(self):
+        os.unlink(os.path.join(self.task, "4244", "comm"))
+        with self.assertRaisesRegex(sgsc.Cannot, "sgv2-speakers"):
+            self.live([self.top(0, 0)])
+        self.policy.assert_not_called()
+
+    def test_unknown_pipewire_pid_cannot_prove_realtime(self):
+        for core in ("", "[]", "[{}]", '[{"info":{"props":{"application.process.id":"../4242"}}}]'):
+            self.core = core
+            with self.subTest(core=core), self.assertRaisesRegex(sgsc.Cannot, "PipeWire"):
+                self.live([self.top(0, 0)])
+        self.policy.assert_not_called()
 
     def test_zero_parameter_rate_is_refused_before_any_pilot(self):
         with open(self.params, "r+b") as f:

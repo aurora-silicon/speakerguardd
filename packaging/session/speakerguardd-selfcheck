@@ -100,13 +100,15 @@ and stops at the first failing step:
    are byte-identical to 25G83's (v2 renders those with 25G83's laws). A
    tuning with no attestation, or one for other code, is refused.
 3. **graph**: the speaker graph must hold the 512-frame quantum the gate
-   measured (generated config); with a session up, the speaker and sense
-   nodes must show no xrun since the graph started beyond one per grant
-   (with nothing playing the path is powered down, and the first cycle of a
-   sink that starts again may be counted while the plugin still holds the
-   wake; no frame is lost there), and a silent pilot (zero-sample streams
+   measured (generated config). With a session up, the speaker data loop
+   must run with real-time scheduling before and after the pilots. The
+   speaker and sense nodes must show no xrun since the graph started
+   beyond one per grant (with nothing playing the path is powered down,
+   and the first cycle of a sink that starts again may be counted while
+   the plugin still holds the wake). A silent pilot (zero-sample streams
    into the voicing input, started and stopped PILOT_STARTS times, after
    one more that wakes the path) must leave their xrun counts unchanged.
+   A new kernel grant during the counted starts also fails the check.
    Without a running v2 graph only the generated config is checked.
 
 Exit codes: 0 pass (the switch may proceed), 1 refused (no switch: the
@@ -1505,6 +1507,7 @@ EXIT_PASS, EXIT_REFUSED, EXIT_CANNOT, EXIT_ERROR = 0, 1, 2, 3
 CONF = "/etc/speakerguardd/speakerguardd.conf"
 ATTESTATIONS = (os.path.join(HERE, "parity.json"), "/usr/share/speakerguardd/parity.json")
 QUANTUM = 512
+PROC = "/proc"
 PILOT_STARTS = 5
 PILOT_S = 0.6
 # The pilot is a stereo float32 client of the voicing sink. Bound its
@@ -1645,6 +1648,42 @@ def pw_errors(uid, nodes):
     raise Cannot("pw-top returned no readable graph snapshot")
 
 
+def speaker_loop(uid):
+    """Check the dedicated data thread of the seat's PipeWire core. A failed
+    RTKit promotion can leave this loop at SCHED_OTHER and still get through
+    five short starts without an xrun (speakerguardd#380)."""
+    import gen
+    name = gen.SPEAKER_LOOP_NAME
+    try:
+        r = as_user(uid, ["pw-dump", "--no-colors", "0"], timeout=15)
+        if r.returncode:
+            raise Cannot(f"pw-dump could not read the PipeWire core (exit {r.returncode})")
+        pid = str(json.loads(r.stdout)[0]["info"]["props"]["application.process.id"])
+        if not re.fullmatch(r"[1-9][0-9]*", pid):
+            raise Cannot("invalid PipeWire core PID")
+        tasks = os.path.join(PROC, pid, "task")
+        if os.stat(tasks).st_uid != uid:
+            raise Cannot("the PipeWire core is not owned by the seat user")
+        matches = []
+        for tid in os.listdir(tasks):
+            try:
+                with open(os.path.join(tasks, tid, "comm"), "rb") as f:
+                    if f.read().rstrip(b"\n") == name.encode():
+                        matches.append(int(tid))
+            except FileNotFoundError:
+                continue  # an unrelated thread may exit during enumeration
+        if len(matches) != 1:
+            raise Cannot(f"expected one {name} thread in PipeWire, found {len(matches)}")
+        tid = matches[0]
+        policy = os.sched_getscheduler(tid) & ~os.SCHED_RESET_ON_FORK
+    except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, IndexError, TypeError) as e:
+        raise Cannot(f"cannot check PipeWire {name} scheduling: {e}") from e
+    if policy not in (os.SCHED_FIFO, os.SCHED_RR):
+        label = "SCHED_OTHER" if policy == os.SCHED_OTHER else f"policy {policy}"
+        raise wiring.Refused(f"PipeWire {name} runs with {label}, expected SCHED_FIFO or SCHED_RR")
+    return pid, tid
+
+
 def pilot_errors(uid, nodes):
     errs = pw_errors(uid, nodes)
     missing = nodes - errs.keys()
@@ -1675,9 +1714,9 @@ def grants():
     try:
         r = subprocess.run(["journalctl", "-k", "-b", "-o", "cat", "--no-pager", "-g", "Speaker protection granted"],
                            capture_output=True, text=True, timeout=15)
-        return len(r.stdout.splitlines())
+        return len(r.stdout.splitlines()) if r.returncode == 0 else None
     except (OSError, subprocess.TimeoutExpired):
-        return 0
+        return None
 
 
 def generated_graph(m, graph="/run/speakerguardd-graph"):
@@ -1726,7 +1765,7 @@ def verify_graph(args):
     # once on the speaker node and plays nothing: those are not xruns. Each
     # grant starts the powered-down sink and the sense again, and a start may
     # count its first cycle once while the plugin still holds the wake.
-    refused, starts = refused_starts(), grants()
+    refused, starts = refused_starts(), grants() or 0
     started = {k: v - starts - (refused if k == n["speaker"] else 0) for k, v in before.items()}
     started = {k: v for k, v in started.items() if v > 0}
     if started:
@@ -1739,24 +1778,40 @@ def verify_graph(args):
     size = int(rate * PILOT_S) * PILOT_CHANNELS * PILOT_SAMPLE_BYTES
     if not 0 < size <= PILOT_MAX_BYTES:
         raise wiring.Refused(f"the parameter rate {rate} Hz gives an invalid pilot payload size")
+    loop = speaker_loop(uid)
     zeros = bytes(size)
     # the first pilot wakes the path (if it is powered down); the counted
     # starts follow it while the amps stay up
     _pilot(uid, sink, rate, zeros)
     time.sleep(0.3)
     before = pilot_errors(uid, nodes)
+    # The wake may need a grant. The counted starts stay inside the session
+    # hold, so a new grant here means protection was interrupted, even if
+    # PipeWire recovered without incrementing either ERR counter.
+    awake = grants()
+    if awake is None:
+        raise Cannot("cannot read kernel grant history after the wake pilot")
     for _ in range(PILOT_STARTS):
         _pilot(uid, sink, rate, zeros)
         time.sleep(0.3)
     time.sleep(0.5)
     after = pilot_errors(uid, nodes)
+    if speaker_loop(uid) != loop:
+        raise Cannot("the PipeWire speaker loop changed during the silent pilots")
     grew = {k: after[k] - before[k] for k in nodes}
     bad = {k: v for k, v in grew.items() if v != 0}
     if bad:
         raise wiring.Refused("the speaker graph xruns when a stream starts: "
                              + ", ".join(f"{k} +{v}" for k, v in sorted(bad.items()))
                              + f" over {PILOT_STARTS} silent pilot starts")
-    return f"{QUANTUM}-frame quantum locked; {PILOT_STARTS} silent pilot starts, no xrun on {', '.join(sorted(grew))}"
+    end = grants()
+    if end is None or end < awake:
+        raise Cannot("lost kernel grant history during the silent pilots")
+    if end > awake:
+        raise wiring.Refused(f"speaker protection re-granted during {PILOT_STARTS} silent pilot starts "
+                             f"({end - awake} new grants)")
+    return (f"{QUANTUM}-frame quantum locked; {PILOT_STARTS} silent pilot starts, "
+            f"no xrun on {', '.join(sorted(grew))}; real-time speaker loop")
 
 
 def _pilot(uid, sink, rate, zeros):
