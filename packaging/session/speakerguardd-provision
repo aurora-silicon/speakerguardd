@@ -1503,7 +1503,6 @@ def session_start(p, graph_unit, wait=START_WAIT_S):
     if r.returncode != 0:
         log(f"{user}: systemctl --user start {graph_unit} failed; refusing to start audio session: {(r.stderr or '').strip()[-200:]}")
         return [graph_unit] + order
-    unlink(p.session_stopped)
     helper = session_helper_unit(graph_unit)
     if helper and "pipewire.service" in order:
         user_systemctl(user, "reset-failed", helper, timeout=20)
@@ -1517,6 +1516,13 @@ def session_start(p, graph_unit, wait=START_WAIT_S):
         if not down or time.monotonic() - t0 >= wait:
             break
         time.sleep(0.2)
+    # A queued start can still fail. Keep just the unfinished units for a
+    # retry, unless another stop replaced our record while we waited.
+    if read_session_record(p) == (user, units):
+        if down:
+            write_atomic(p.session_stopped, f"user={user}\nunits={','.join(down)}\n")
+        else:
+            unlink(p.session_stopped)
     if down:
         log(f"{user}'s audio session: {', '.join(f'{u} ({st.get(u)})' for u in down)} not active after {wait:.0f} s")
     else:
@@ -2385,6 +2391,9 @@ def restart_released(p, user, graph_unit):
     down = session_start(p, graph_unit, wait=3.0)
     if rec_user == user and down:
         remember_stopped_sockets(p, user, down)
+        # The departing user's retries now belong to the per-UID record.
+        if read_session_record(p) == (user, down):
+            unlink(p.session_stopped)
 
 
 def handover(args, p, name, mic=True):
