@@ -179,6 +179,32 @@ pub fn six_lane_static_refusals(records: &[(u32, f32)]) -> Vec<&'static str> {
     out
 }
 
+/// Controller and lane assignments the six-channel payload cannot express.
+/// The engine stops at the first error. The tuning inventory needs all of them,
+/// even when each selector individually names a valid bank or family.
+pub fn six_lane_geometry_errors<'a>(
+    records: &'a [(u32, f32)],
+    systems: &'a [u32; MAX_CHANNELS],
+) -> impl Iterator<Item = &'static str> + 'a {
+    let get = move |id| records.iter().find(|r| r.0 == id).map(|r| r.1);
+    let controller = [
+        (get(ids::controller(9)) != Some(2.0)).then_some("six-channel NumSystems differs from clean schema"),
+        (get(ids::controller(ids::C_LINK_SLOW)) != Some(1.0))
+            .then_some("six-channel slow gain linking differs from clean schema"),
+    ];
+    let lanes = systems.iter().enumerate().flat_map(move |(c, &system)| {
+        let expected = lsid::SYSTEM_ASSIGNMENT.get(c).copied().unwrap_or(0);
+        [
+            (system != expected).then_some("six-channel logical controller grouping differs from clean schema"),
+            (c < 6 && get(ids::CH_TUNING + c as u32) != Some(lsid::BANK_ASSIGNMENT[c] as f32))
+                .then_some("six-channel tuning bank differs from clean schema"),
+            (c < 6 && get(ids::CH_SPEAKER_TYPE + c as u32) != Some(lsid::FAMILY_ASSIGNMENT[c] as f32))
+                .then_some("six-channel speaker family differs from clean schema"),
+        ]
+    });
+    controller.into_iter().chain(lanes).flatten()
+}
+
 /// The enable records of the three type A/B/C high-impedance watermark
 /// blocks.
 const WATERMARK_BLOCKS: [u32; 3] = [25600, 26624, 27648];
@@ -312,26 +338,8 @@ impl Companion {
         if self.channels != 6 {
             return None;
         }
-        let get = |id| self.lsm2_records.iter().find(|r| r.0 == id).map(|r| r.1);
-        if get(ids::controller(9)) != Some(2.0) {
-            return Some("six-channel NumSystems differs from clean schema");
-        }
-        if get(ids::controller(ids::C_LINK_SLOW)) != Some(1.0) {
-            return Some("six-channel slow gain linking differs from clean schema");
-        }
-        for c in 0..8 {
-            let system = if c < 6 { lsid::SYSTEM_ASSIGNMENT[c] } else { 0 };
-            if self.systems[c] != system {
-                return Some("six-channel logical controller grouping differs from clean schema");
-            }
-            if c < 6 {
-                if get(ids::CH_TUNING + c as u32) != Some(lsid::BANK_ASSIGNMENT[c] as f32) {
-                    return Some("six-channel tuning bank differs from clean schema");
-                }
-                if get(ids::CH_SPEAKER_TYPE + c as u32) != Some(lsid::FAMILY_ASSIGNMENT[c] as f32) {
-                    return Some("six-channel speaker family differs from clean schema");
-                }
-            }
+        if let Some(reason) = six_lane_geometry_errors(&self.lsm2_records, &self.systems).next() {
+            return Some(reason);
         }
         if self.flow_roles != Self::six_flow_roles() {
             return Some("six-channel flow role map differs from clean schema");

@@ -491,3 +491,41 @@ fn six_lane_appended_mechanisms_without_a_law_keep_the_companion_muted() {
     assert!(!forged.is_static());
     assert!(forged.encode().is_err());
 }
+
+#[test]
+fn six_lane_inventory_reports_every_unsupported_controller_layout() {
+    use aurora_speaker_tuning::{compile, machine::Machine, mechanisms};
+    use sgv2_core::lsm2::ids;
+
+    let machine = Machine::new("j473").unwrap();
+    let (clean, _) = six_lane_tuning("six-layout-clean", true, |_| {});
+    assert_eq!(mechanisms::unsupported(&clean).unwrap(), Vec::<String>::new());
+    let cases = [
+        (ids::controller(9), 1.0, "six-channel NumSystems differs from clean schema"),
+        (ids::controller(ids::C_LINK_SLOW), 0.0, "six-channel slow gain linking differs from clean schema"),
+        (ids::CH_TUNING + 5, 1.0, "six-channel tuning bank differs from clean schema"),
+        (ids::CH_SPEAKER_TYPE + 5, 0.0, "six-channel speaker family differs from clean schema"),
+    ];
+    for (i, (id, value, reason)) in cases.into_iter().enumerate() {
+        let (t, _) = six_lane_tuning(&format!("six-layout-{i}"), true, |v| {
+            v.insert(id, value);
+        });
+        let err = compile::compile(&t, &machine, &mut Diagnostics::default()).expect_err(reason);
+        assert!(err.to_string().contains(reason), "{err}");
+        assert_eq!(mechanisms::unsupported(&t).unwrap(), [reason]);
+    }
+
+    let (t, _) = six_lane_tuning("six-layout-multi", true, |v| {
+        for (id, value, _) in cases {
+            v.insert(id, value);
+        }
+        v.insert(ids::CH_TUNING + 4, 1.0);
+        v.insert(ids::controller(ids::C_USE_FAST_PEAK), 1.0);
+    });
+    let mut d = Diagnostics::default();
+    mechanisms::emit_diagnostics(&t, &mut d);
+    assert_eq!(d.items.len(), cases.len() + 1);
+    for reason in cases.map(|(_, _, reason)| reason).into_iter().chain(["UseFastPeakSampleControl"]) {
+        assert!(d.items.iter().any(|i| i.code == "unsupported-mechanism" && i.message == reason), "{reason}");
+    }
+}
