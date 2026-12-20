@@ -101,7 +101,9 @@ daemon starts), 2 not now (retry), 3 internal error (nothing switched).
 
 The boot service runs after `multi-user.target` and any scheduled Aurora
 Stage 2 commit. A slow restore image fetch can then finish independently
-of the Stage 2 rollback deadline.
+of the Stage 2 rollback deadline. The service does not pull in
+`network-online.target` on every boot. Only a run that needs tuning waits
+for the restore image to become reachable.
 
 At boot (`aurora-speaker-upgrade.service`, `run --at-boot`), a refusal is
 recorded in `/var/lib/aurora-speaker-upgrade/refused.json` and not tried
