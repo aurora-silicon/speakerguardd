@@ -1021,6 +1021,41 @@ class HandoverStoppedSockets(Base):
         self.assertEqual(alice.state["pipewire-pulse.socket"], "active")
         self.assertFalse(os.path.exists(self.p.sockets_stopped))
 
+    def test_logout_while_still_online_retries_only_the_socket_that_failed(self):
+        # logind still sees a live session when the greeter takes over.
+        # The background restart succeeds for PipeWire but loses Pulse.
+        self.user_states["alice"] = "online"
+        alice = self.managers["alice"]
+        alice.start_states["pipewire-pulse.socket"] = "failed"
+        self.seat_event()
+        self.assertEqual(prov.read_kv(self.p.sockets_stopped), {"1000": "pipewire-pulse.socket"})
+        self.assertFalse(os.path.exists(self.p.session_stopped))
+        alice.start_states.clear()
+        alice.calls.clear()
+        self.user_states["alice"] = "active"
+        self.seat[:] = ["alice", "user", 9]
+        self.seat_event()
+        self.assertEqual([args for _, args in alice.calls if args[0] == "start"],
+                         [("start", "--no-block", "pipewire-pulse.socket")])
+        self.assertEqual(alice.state["pipewire-pulse.socket"], "active")
+        self.assertFalse(os.path.exists(self.p.sockets_stopped))
+
+    def test_queued_socket_restore_is_retried_if_the_job_fails(self):
+        self.seat_event()
+        alice = self.managers["alice"]
+        self.user_states["alice"] = "active"
+        self.seat[:] = ["alice", "user", 9]
+        alice.start_states["pipewire-pulse.socket"] = "activating"
+        self.seat_event()
+        self.assertEqual(prov.read_kv(self.p.sockets_stopped), {"1000": "pipewire-pulse.socket"})
+        alice.state["pipewire-pulse.socket"] = "failed"
+        alice.start_states.clear()
+        self.patch(prov, "refresh_seat_session", REAL_REFRESH_SEAT)
+        self.patch(prov, "expected_seat_alsa_nodes", lambda *a: [])
+        self.seat_event()
+        self.assertEqual(alice.state["pipewire-pulse.socket"], "active")
+        self.assertFalse(os.path.exists(self.p.sockets_stopped))
+
     def test_active_background_user_restarts_without_sockets_record(self):
         self.user_states["alice"] = "active"
         self.seat[:] = ["bob", "user", 9]
@@ -1967,6 +2002,7 @@ class FakeUserManager:
     def __init__(self, active, hung=(), unkillable=(), session=True):
         self.now = 0.0
         self.state = {u: ("active" if u in active else "inactive") for u in prov.SESSION_UNITS}
+        self.start_states = {}
         self.hung, self.unkillable, self.session = set(hung), set(unkillable), session
         self.calls = []
         self.killed = []
@@ -2013,7 +2049,7 @@ class FakeUserManager:
         elif a[0] == "start":
             for u in units:
                 if u in self.state:
-                    self.state[u] = "active"
+                    self.state[u] = self.start_states.get(u, "active")
         return types.SimpleNamespace(returncode=0, stdout="", stderr="")
 
     def verbs(self):

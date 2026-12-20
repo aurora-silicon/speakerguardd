@@ -2301,8 +2301,8 @@ def _write_stopped_sockets(p, rec, keep_uid=None):
 
 
 def remember_stopped_sockets(p, user, units):
-    """Record SESSION_SOCKETS stopped on a closing user so they can be
-    re-opened if the user logs back in while systemd --user is still alive."""
+    """Record stopped SESSION_SOCKETS for the next login if the user's
+    manager survives the handover."""
     sockets = [u for u in SESSION_SOCKETS[::-1] if u in units]
     if not sockets:
         return
@@ -2318,8 +2318,7 @@ def remember_stopped_sockets(p, user, units):
 
 
 def restore_stopped_sockets(p, user):
-    """Re-open any SESSION_SOCKETS previously stopped on `user` during a
-    closing handover if their systemd --user stayed alive and left them down."""
+    """Re-open recorded sockets left down by a surviving user manager."""
     if not os.path.exists(p.sockets_stopped):
         return []
     pw = by_name(user)
@@ -2343,8 +2342,17 @@ def restore_stopped_sockets(p, user):
         if r.returncode != 0:
             log(f"{user}: systemctl --user start {' '.join(down)} failed: {(r.stderr or '').strip()[-200:]}")
             return down
-        log(f"restored {user}'s stopped audio sockets: {', '.join(down)}")
-    rec.pop(uid, None)
+        log(f"queued start of {user}'s stopped audio sockets: {', '.join(down)}")
+        # --no-block only acknowledged the jobs. Keep a pending or failed
+        # socket for the next seat refresh without waiting on the graph.
+        states = unit_states(user, sockets)
+        if states is None:
+            return down
+    pending = [u for u in sockets if u in states and states[u] != "active"]
+    if pending:
+        rec[uid] = ",".join(pending)
+    else:
+        rec.pop(uid)
     _write_stopped_sockets(p, rec)
     return down
 
@@ -2363,7 +2371,12 @@ def restart_released(p, user, graph_unit):
             remember_stopped_sockets(p, user, units)
         unlink(p.session_stopped)
         return
-    session_start(p, graph_unit, wait=3.0)
+    # logind can still report the departing user online. A failed
+    # background restart must not lose the sockets when the next handover
+    # replaces session.stopped with the greeter's record.
+    down = session_start(p, graph_unit, wait=3.0)
+    if rec_user == user and down:
+        remember_stopped_sockets(p, user, down)
 
 
 def handover(args, p, name, mic=True):
