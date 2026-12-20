@@ -714,6 +714,7 @@ class RestoreCommand(unittest.TestCase):
             }
             for name, value in patches.items():
                 stack.enter_context(mock.patch.object(sgsc, name, value))
+            stack.enter_context(mock.patch.object(wiring, "live_card", return_value=None))
             stack.enter_context(mock.patch.object(wiring, "speaker_devices", return_value={"speaker_dev": 1, "sense_dev": 2}))
             status = sgsc.cmd_run(args)
             with open(os.path.join(tmp, "selfcheck.json")) as stream:
@@ -1290,6 +1291,7 @@ class RunLockedDispatch(unittest.TestCase):
                     mock.patch.object(sgsc, "blob_rate", return_value=w["rate"]), \
                     mock.patch.object(sgsc, "read_bind", return_value={}), \
                     mock.patch.object(sgsc, "find_card", return_value=(0, desc["card"])), \
+                    mock.patch.object(wiring, "live_card", return_value=None), \
                     mock.patch.object(wiring, "speaker_devices", return_value=devices or gen.FIXTURE_DEVICES), \
                     mock.patch.object(sgsc, "set_deferred"), \
                     mock.patch.object(sgsc, "static", side_effect=static), \
