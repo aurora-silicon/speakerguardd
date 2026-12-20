@@ -177,6 +177,28 @@ class Verify(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("512-frame quantum", out["steps"][-1]["detail"])
 
+    def test_quantum_must_agree_across_the_graph(self):
+        self.bind()
+        for quantum, lock, want in ((512, "true", 0), (1024, "true", 1), (512, "false", 1)):
+            with self.subTest(quantum=quantum, lock=lock):
+                self.graph_conf()
+                with open(os.path.join(self.graph, "pipewire", "sgv2-j414.conf"), "a") as f:
+                    f.write('node.name = "sgv2.hold.j414"\n'
+                            f'node.force-quantum = {quantum}\nnode.lock-quantum = {lock}\n')
+                code, out = self.run_verify(voicing())
+                self.assertEqual(code, want, out)
+                self.assertEqual(out["steps"][-1]["name"], "graph")
+                self.assertIn("512-frame quantum", out["steps"][-1]["detail"])
+
+    def test_commented_lock_does_not_lock_the_graph(self):
+        self.bind()
+        self.graph_conf(lock=False)
+        with open(os.path.join(self.graph, "pipewire", "sgv2-j414.conf"), "a") as f:
+            f.write("# node.lock-quantum = true\n")
+        code, out = self.run_verify(voicing())
+        self.assertEqual((code, out["result"]), (1, "refused"))
+        self.assertEqual(out["steps"][-1]["name"], "graph")
+
     def test_legacy_only_kernel_cannot_run(self):
         self.bind()
         self.graph_conf()
