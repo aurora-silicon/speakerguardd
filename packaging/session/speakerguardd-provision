@@ -918,12 +918,18 @@ def mic_files(p, key):
             os.path.join(p.mic_graph, "chain", gen.MIC_CHAIN.format(key)))
 
 
+def mic_target_file(p):
+    import gen
+
+    return os.path.join(p.mic_graph, "chain", gen.MIC_TARGET)
+
+
 def mic_clear(p):
     """No microphone of ours: no blob (at rest or published) and no graph
     files, so a session links nothing and the distribution's own microphone
     graph is the one in use."""
     left = []
-    for f in [p.mic, p.mic + ".new", p.mic_published, *glob.glob(os.path.join(p.mic_graph, "*", "*.conf"))]:
+    for f in [p.mic, p.mic + ".new", p.mic_published, mic_target_file(p), *glob.glob(os.path.join(p.mic_graph, "*", "*.conf"))]:
         try:
             unlink(f)
         except OSError as e:
@@ -1062,7 +1068,9 @@ def mic_step(args, p):
         # distribution installed it.
         write_atomic(pw_file, gen.mic_pipewire_conf(desc, source, helper=os.path.join(HERE, "speakerguardd-session"),
                                                     chain=chain_file))
-        write_atomic(wp_file, gen.mic_wireplumber_conf(desc, source))
+        hook = mic_target_file(p)
+        write_atomic(hook, gen.mic_target_hook(desc))
+        write_atomic(wp_file, gen.mic_wireplumber_conf(desc, source, hook=hook))
         state = (f"result=pass\nuser={user}\nuid={pw.pw_uid}\nsha256={rec['mic_sha256']}\n"
                  f"pipewire={os.path.basename(pw_file)}\nwireplumber={os.path.basename(wp_file)}\n"
                  f"chain={os.path.basename(chain_file)}\n")
