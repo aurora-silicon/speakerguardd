@@ -513,13 +513,22 @@ def seat0_user(etc="/etc"):
     return pw.pw_name
 
 
+def _only_no_seat_reason(stderr):
+    """Provisioning older than EXIT_NO_SEAT exits 1 for a missing seat user
+    and lists it as its only reason ("  - no seat user: ..."). Current
+    provisioning exits 1 only when the missing seat user comes with another
+    reason, which is a refusal, not a retry: it lists two or more."""
+    reasons = [l.split("  - ", 1)[1] for l in stderr.splitlines() if "  - " in l]
+    return len(reasons) == 1 and reasons[0].startswith("no seat user:")
+
+
 def provision(store, a):
     p = tool("speakerguardd-provision")
     if not p:
         raise Refused("speakerguardd v2 is not installed (no speakerguardd-provision)")
     r = run_v2([p, "run"] + (["--force"] if a.force else []))
     sys.stderr.write(r.stderr[-2000:])
-    if r.returncode == EXIT_NO_SEAT or (r.returncode != 0 and "no seat user:" in r.stderr):
+    if r.returncode == EXIT_NO_SEAT or (r.returncode == 1 and _only_no_seat_reason(r.stderr)):
         raise NoSeatUser(
             "no seat user yet (the first login on seat0 retries this switch): "
             "the speakers stay at the kernel's floor until then")
