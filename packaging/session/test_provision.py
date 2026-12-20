@@ -4184,6 +4184,30 @@ class Units(unittest.TestCase):
         with open(os.path.join(HERE, "..", "systemd", name)) as f:
             return f.read().splitlines()
 
+    def test_card_registration_respects_enablement(self):
+        unit = self.unit("speakerguardd-card.service")
+        with open(os.path.join(HERE, "..", "udev", "70-speakerguardd.rules")) as f:
+            rules = [line for line in f if line.startswith("ACTION")]
+        self.assertEqual(len(rules), 1)
+        self.assertIn('ACTION=="add"', rules[0])
+        self.assertIn('ENV{SYSTEMD_WANTS}+="speakerguardd-card.service"', rules[0])
+        self.assertIn("ExecCondition=/usr/libexec/speakerguardd/speakerguardd-provision "
+                      "starts-at-boot --unit speakerguardd.service", unit)
+        self.assertIn("ExecStart=/usr/bin/systemctl --no-block start speakerguardd.service", unit)
+        for enabled, state, wanted, result in [
+            (True, "enabled", "", 0), (False, "disabled", "", 1),
+            (False, "disabled", "multi-user.target", 0),
+            (False, "masked", "multi-user.target", 1),
+        ]:
+            props = f"LoadState=loaded\nUnitFileState={state}\nWantedBy={wanted}\n"
+            replies = [types.SimpleNamespace(returncode=int(not enabled)),
+                       types.SimpleNamespace(returncode=0, stdout=props)]
+            argv = ["provision", "starts-at-boot", "--unit", "speakerguardd-v2.service"]
+            with self.subTest(state=state, wanted=wanted), mock.patch.object(sys, "argv", argv), \
+                    mock.patch.object(prov.subprocess, "run", side_effect=replies) as run:
+                self.assertEqual(prov.main(), result)
+                self.assertTrue(all(c.args[0][-1] == argv[-1] for c in run.call_args_list))
+
     def test_order_and_gate(self):
         sup, chk, prv = (self.unit(n) for n in ("speakerguardd.service", "speakerguardd-selfcheck.service",
                                                  "speakerguardd-provision.service"))

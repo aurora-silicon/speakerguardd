@@ -12,6 +12,7 @@ manual step, before the self-check and the supervisor start.
     speakerguardd-provision is-seat                             (ExecCondition of the session helper)
     speakerguardd-provision sleep    --unit UNIT                (root, speakerguardd-sleep.service, before sleep)
     speakerguardd-provision wake     --unit UNIT                (root, the same unit's stop, after the resume)
+    speakerguardd-provision starts-at-boot --unit UNIT         (ExecCondition of the card helper)
     speakerguardd-provision status
     speakerguardd-provision session-stop  [--user U]            (root, before a speaker interface switch)
     speakerguardd-provision session-start [--graph-unit UNIT]   (root, after it)
@@ -2670,10 +2671,10 @@ def cmd_status(args, p):
 def main():
     ap = argparse.ArgumentParser(prog="speakerguardd-provision")
     ap.add_argument("cmd", choices=["run", "mic", "activate", "deactivate", "seat", "graph-user", "is-seat", "sleep", "wake", "status",
-                                    "session-stop", "session-start"])
+                                    "session-stop", "session-start", "starts-at-boot"])
     ap.add_argument("--bundle", help="the tuning source (default: the installer's bundle)")
     ap.add_argument("--force", action="store_true", help="compile even if the blob is bound")
-    ap.add_argument("--unit", default="speakerguardd.service", help="the supervisor's unit (seat, sleep, wake)")
+    ap.add_argument("--unit", default="speakerguardd.service", help="the supervisor's unit (seat, sleep, wake, starts-at-boot)")
     ap.add_argument("--upgrade-unit", default=UPGRADE_UNIT, help="seat: the boot upgrade unit to retry when waiting for a seat user")
     ap.add_argument("--seat-pending", default=SEAT_PENDING, help="seat: marker written by aurora-speaker-upgrade while waiting for seat0")
     ap.add_argument("--sleep-wait", type=float, default=2.0, help="how long sleep waits for the amps to unlink, and then for the PCMs to close")
@@ -2691,6 +2692,8 @@ def main():
     ap.add_argument("--etc", default="/etc", help="where login.defs and the display managers' files are")
     ap.add_argument("--card-wait", type=float, default=20.0)
     args = ap.parse_args()
+    if args.cmd == "starts-at-boot":
+        return 0 if starts_at_boot(args.unit) else 1
     p = Paths(args.root)
     return {"run": cmd_run, "mic": cmd_mic, "activate": cmd_activate, "deactivate": cmd_deactivate, "seat": cmd_seat, "graph-user": cmd_graph_user,
             "is-seat": cmd_is_seat, "sleep": cmd_sleep, "wake": cmd_wake, "status": cmd_status,
