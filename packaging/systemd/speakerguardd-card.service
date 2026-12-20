@@ -1,0 +1,10 @@
+[Unit]
+Description=Check speaker protection enablement when the sound card registers
+ConditionPathExists=/proc/device-tree/compatible
+
+[Service]
+Type=oneshot
+# A device wants this helper, never the supervisor itself. Otherwise the
+# device would count as a boot dependency even after systemctl disable.
+ExecCondition=/usr/libexec/speakerguardd/speakerguardd-provision starts-at-boot --unit speakerguardd.service
+ExecStart=/usr/bin/systemctl --no-block start speakerguardd.service

@@ -208,6 +208,17 @@ failed or stale records fail closed. Older unbound extraction records must
 be recollected on the Mac's macOS. Every distribution ships the same policy.
 `speakerguardd-gate explain` prints the final decision.
 
+A speaker card can register after boot: a card on a coprocessor (the M4 Mac
+mini's, on its AOP) waits for that processor's firmware, and a module loaded
+later registers its card whenever it loads. The gate waits up to 15 s for the
+speaker card when the device tree describes one. Past that,
+`packaging/udev/70-speakerguardd.rules` requests `speakerguardd-card.service`
+when the macaudio card's control device appears. The helper checks the
+same boot dependencies as provisioning before starting the supervisor.
+A disabled supervisor with no boot dependency stays off, as does a masked
+one. Distributions install both the rule and the helper and use their
+supervisor's unit name in both commands in the helper.
+
 ## 6. The self-check (`speakerguardd-selfcheck`)
 
 This is automatic. It runs before the supervisor, while the kernel holds
