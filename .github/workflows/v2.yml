@@ -160,6 +160,7 @@ jobs:
       - name: Session side (wiring derivation, self-check verdicts, helper)
         if: needs.clean.outputs.session == '1'
         run: |
+          python3 -I packaging/selinux/test_policy.py
           python3 -I packaging/session/gen.py --check
           python3 -I packaging/session/test_wiring.py
           python3 -I packaging/session/test_session.py
