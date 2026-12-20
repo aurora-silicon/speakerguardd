@@ -106,7 +106,13 @@ self-check and the supervisor, which both require it.
    `/etc/speakerguardd/provision.conf`; the user of seat0's active session;
    the last such user; the display manager's automatic login; the only
    regular user. With several users and none of those, there is no seat
-   user until the first login on seat0. `speakerguardd-seat.path` follows
+   user until the first login on seat0. Before then provisioning grants
+   nothing, records `deferred` (not `fail`) and exits 2, which
+   `speakerguardd-provision.service` takes as success; the self-check and
+   the supervisor are skipped, not failed, at such a userless boot (a fresh
+   install before its first-run wizard), and the first login on seat0
+   provisions with every check. A missing seat user together with any
+   other failure is a failure (exit 1). `speakerguardd-seat.path` follows
    seat0 and moves the speakers to whoever becomes active there: a login, or
    the display manager's greeter at the login screen (logind session class
    `greeter`), so speakers work before the login too, and come back to the

@@ -652,6 +652,26 @@ class FirstBootNoSeatRetry(unittest.TestCase):
                     "notice_mode": stat.S_IMODE(os.stat(notice).st_mode) if os.path.exists(notice) else None,
                 }
 
+    def test_no_seat_user_with_another_failure_is_a_refusal(self):
+        """speakerguardd#452: since #451 provisioning exits 1 when the missing
+        seat user comes with another failure; that records a refusal, not a
+        retry at the first login."""
+        from aurora_speaker_upgrade import upgrade as up
+        err = ("speakerguardd-provision: FAILED on j713 (7.3.0); speakerguardd will not start and the "
+               "speakers stay at the kernel's floor:\n"
+               "speakerguardd-provision:   - no seat user: 0 regular users (none)\n"
+               "speakerguardd-provision:   - removing the old blob: [Errno 13] Permission denied\n")
+        res = self.run_upgrade(at_boot=True, prov_rc=1, prov_stderr=err)
+        self.assertNotIsInstance(res["exc"], up.Retry)
+        self.assertIsInstance(res["exc"], up.Refused)
+        self.assertTrue(res["refused_exists"])
+        self.assertFalse(res["marker_exists"])
+        self.assertFalse(res["switched"])
+        # Any other exit code with the phrase in stderr is not a missing seat user either.
+        res = self.run_upgrade(at_boot=True, prov_rc=3,
+                               prov_stderr="speakerguardd-provision:   - no seat user: 0 regular users (none)")
+        self.assertNotIsInstance(res["exc"], up.Retry)
+
     def test_no_seat_user_at_boot_leaves_floor_skips_refusal_and_marks_pending(self):
         from aurora_speaker_upgrade import upgrade as up
         for rc, err in ((up.EXIT_NO_SEAT, "no seat user: 0 regular users (none)"),
