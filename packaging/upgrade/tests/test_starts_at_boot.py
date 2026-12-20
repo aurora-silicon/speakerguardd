@@ -20,6 +20,25 @@ def systemctl(is_enabled, show):
     return run
 
 
+class UpgradeUnit(unittest.TestCase):
+    def test_local_checks_do_not_request_network_startup(self):
+        unit = pathlib.Path(__file__).resolve().parents[1] / "systemd/aurora-speaker-upgrade.service"
+        lines = unit.read_text().splitlines()
+        after = set()
+        for line in lines:
+            key, _, value = line.partition("=")
+            if key == "After":
+                after.update(value.split())
+            if key in ("After", "Wants", "Requires", "BindsTo"):
+                self.assertNotIn("network-online.target", value.split())
+                self.assertNotIn("NetworkManager-wait-online.service", value.split())
+        self.assertTrue({"multi-user.target", "aurora-stage2-commit.service",
+                         "sound.target", "local-fs.target", "network.target"} <= after)
+        self.assertIn("WantedBy=multi-user.target", lines)
+        self.assertIn("ExecStart=/usr/bin/aurora-speaker-upgrade run --at-boot", lines)
+        self.assertIn("SuccessExitStatus=1 2", lines)
+
+
 class StartsAtBoot(unittest.TestCase):
     def check(self, is_enabled, show):
         with mock.patch.object(up, "systemctl", systemctl(is_enabled, show)):
