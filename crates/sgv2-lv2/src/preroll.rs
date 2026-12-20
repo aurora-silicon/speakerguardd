@@ -147,27 +147,17 @@ impl PreRoll {
                     State::Pass
                 }
             }
-            (State::Pass, Amps::Held) => {
-                if self.silent() {
-                    State::Hold
-                } else {
-                    State::Drop
-                }
-            }
-            (State::Drop, Amps::Held) => {
-                if self.silent() {
-                    State::Hold
-                } else {
-                    State::Drop
-                }
-            }
             (State::Hold, Amps::Held) => State::Hold,
-            (State::Drain, Amps::Held) => {
-                // stopped while the kept frames were still going out: the
-                // program was running, so this is no wake
+            (State::Pass | State::Drop | State::Drain, Amps::Held) => {
+                // Never replay a previous grant's queue. The input may
+                // already have gone silent while it was draining.
                 self.head = 0;
                 self.len = 0;
-                State::Drop
+                if self.silent() {
+                    State::Hold
+                } else {
+                    State::Drop
+                }
             }
             (State::Hold, Amps::Playing) => {
                 if self.len > 0 {
@@ -212,7 +202,13 @@ impl PreRoll {
             let mut out = [0.0f32; MAX_CHANNELS];
             match self.state {
                 State::Pass => out = frame,
-                State::Drop => {}
+                State::Drop => {
+                    // Silence can end before the next call. Arm the hold
+                    // here so the very next program frame is kept.
+                    if self.silent() {
+                        self.state = State::Hold;
+                    }
+                }
                 State::Hold => {
                     // leading silence is not kept
                     if !(zero && self.len == 0) {
@@ -414,6 +410,72 @@ mod tests {
         let out = call(&mut p, Amps::Playing, i, 512, &g);
         assert!(out.iter().all(|&x| x == 0.75));
         assert_eq!(p.wakes, 1);
+    }
+
+    #[test]
+    fn only_a_full_silence_rearms_a_withdrawn_stream() {
+        for zeros in [SILENT_RUN - 1, SILENT_RUN] {
+            let mut p = PreRoll::new(2, RATE);
+            call(&mut p, Amps::Playing, 0, 512, &|_| 0.5);
+            let start = 17 + zeros as usize;
+            let out = call(&mut p, Amps::Held, 0, 512, &|i| {
+                if i < 17 {
+                    -1.0
+                } else {
+                    numbered(start)(i)
+                }
+            });
+            assert!(out.iter().all(|&x| x == 0.0));
+            let kept = if zeros == SILENT_RUN { 512 - start } else { 0 };
+            assert_eq!(p.queued(), kept);
+            let out = call(&mut p, Amps::Playing, 512, 512, &numbered(start));
+            assert_eq!(out[0], (513 - start - kept) as f32);
+        }
+    }
+
+    #[test]
+    fn a_withdrawal_discards_the_old_queue_but_keeps_a_new_wake_after_silence() {
+        let mut p = PreRoll::new(2, RATE);
+        call(&mut p, Amps::Held, 0, 512, &|_| -1.0);
+        call(&mut p, Amps::Playing, 0, 512, &|_| 0.0);
+        assert!(p.queued() > 0);
+        let held = call(&mut p, Amps::Held, 0, 512, &numbered(0));
+        assert!(held.iter().all(|&x| x == 0.0));
+        let out = call(&mut p, Amps::Playing, 512, 512, &numbered(0));
+        assert_eq!(out, (1..=512).map(|i| i as f32).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn held_opening_survives_every_block_alignment() {
+        // Replay a 180 ms marker after a withdrawal. End the quiet
+        // interval at every possible offset in the first held block.
+        const BLOCK: usize = 512;
+        const MARKER: usize = 8640;
+        for offset in 0..BLOCK {
+            let mut p = PreRoll::new(2, RATE);
+            let start = BLOCK + offset;
+            let marker = |i: usize| {
+                if i < start - SILENT_RUN as usize {
+                    -1.0
+                } else if (start..start + MARKER).contains(&i) {
+                    (i + 1 - start) as f32
+                } else {
+                    0.0
+                }
+            };
+            call(&mut p, Amps::Playing, 0, BLOCK, &marker);
+            for i in 1..5 {
+                let held = call(&mut p, Amps::Held, i * BLOCK, BLOCK, &marker);
+                assert!(held.iter().all(|&x| x == 0.0));
+            }
+            let out: Vec<_> = (5..28).flat_map(|i| call(&mut p, Amps::Playing, i * BLOCK, BLOCK, &marker)).collect();
+            assert_eq!(p.overflow, 0);
+            assert_eq!(p.last_wake as usize, 5 * BLOCK - start, "offset {offset}");
+            for (i, &sample) in out.iter().enumerate() {
+                assert_eq!(sample, marker(start + i), "offset {offset}, frame {i}");
+            }
+            assert_eq!(p.queued(), 0);
+        }
     }
 
     #[test]
