@@ -86,6 +86,23 @@ It runs in the user's session, beside PipeWire, and does three things:
    8/12 channels with spatial audio in front) is carried over: mute kept,
    every channel at its highest.
 
+7. **The default sink.** The voicing sink is the Mac's speakers: the
+   default sink unless the user chose another. WirePlumber keeps the sink
+   chosen last (`default.configured.audio.sink`) and, with none, picks by
+   priority, where an HDMI display's sink (1009 on a TV over HDMI) sits
+   above the voicing (1000). And the sink chosen before v2 took over was
+   often a speaker path v2 replaced: the raw speaker PCM, whose name the
+   protect stage's input now has (Audio/Sink/Internal, never a default), or
+   a legacy speaker filter. WirePlumber then had no default to give, and
+   desktops had no sink for the volume keys ("Unable to get default sink")
+   until the user picked the speakers by hand. Once the voicing sink has
+   its ports and has been up for DEFAULT_GRACE_S (WirePlumber restores the
+   chosen sink at its start), the helper makes it the chosen sink when the
+   chosen one names a replaced speaker path or a node that is not a sink,
+   and once per user (`$XDG_STATE_HOME/speakerguardd/default-sink-<m>`) when
+   none is chosen. A sink the user chose (a display, USB, Bluetooth, the
+   headphones), present or not, is left alone.
+
 It reads the graph from `pw-dump --monitor` and makes or removes links with
 `pw-link`. It never touches the amps' volume: the kernel owns it.
 """
@@ -95,6 +112,7 @@ import errno
 import fcntl
 import json
 import os
+import re
 import select
 import shutil
 import signal
@@ -144,6 +162,21 @@ RESTORE_RETRY_S = 2.0
 # session's store (or the first-start volume) applies: a sink still at
 # PipeWire's default (100 %, unmuted) after this has had no restore.
 RESTORE_GRACE_S = 1.0
+# How long a new voicing sink is up before the helper may make it the chosen
+# default sink (7): WirePlumber restores the chosen sink when it starts.
+DEFAULT_GRACE_S = 3.0
+# How often a default-sink request that has not shown up yet is sent again.
+DEFAULT_RETRY_S = 2.0
+DEFAULT_SINK_KEY = "default.configured.audio.sink"
+# Chosen sinks that are speaker paths speakerguardd v2 replaced: the raw
+# speaker PCM (WirePlumber's UCM node or the RawSpeakers name aurora-audio
+# gave it), the legacy Asahi speaker filters, and v2's own internal nodes.
+REPLACED_SPEAKER_SINK = re.compile(
+    r"alsa_output\.platform-sound\.(RawSpeakers|.*Speaker.*)"
+    r"|audio_effect\..+-(convolver|macos-dsp)"
+    r"|effect_input\..+-convolver"
+    r"|sgv2\.(speaker|hold|sense|protect)\..+"
+)
 
 # ALSA control ioctls (include/uapi/sound/asound.h, 64-bit)
 _ID_FMT = "IiII44sI"
@@ -654,6 +687,9 @@ class Graph:
             if isinstance(arr, list) and arr:
                 self.gen += 1
             for o in arr if isinstance(arr, list) else []:
+                if "info" not in o and isinstance(o.get("metadata"), list):
+                    self._metadata(o)
+                    continue
                 if o.get("info") is None:
                     self.objs.pop(o.get("id"), None)
                 else:
@@ -667,6 +703,39 @@ class Graph:
                                 old["info"][k] = v
                     else:
                         self.objs[o["id"]] = o
+
+    def _metadata(self, o):
+        """A Metadata object: the first dump lists every entry, an update
+        only those that changed (an entry whose value is null is removed)."""
+        old = self.objs.get(o["id"])
+        if old is None or "metadata" not in old:
+            old = {"id": o["id"], "type": o.get("type", "PipeWire:Interface:Metadata"),
+                   "props": o.get("props") or {}, "metadata": []}
+            self.objs[o["id"]] = old
+        elif o.get("props"):
+            old["props"] = o["props"]
+        for e in o["metadata"]:
+            if not isinstance(e, dict):
+                continue
+            k = (e.get("subject"), e.get("key"))
+            old["metadata"] = [x for x in old["metadata"] if (x.get("subject"), x.get("key")) != k]
+            if e.get("value") is not None:
+                old["metadata"].append(e)
+
+    def metadata(self, name, key, subject=0):
+        """The value of `key` in the metadata object named `name`, or None
+        (no such object, or no such entry)."""
+        for o in self.of_type("Metadata"):
+            if (o.get("props") or {}).get("metadata.name") != name:
+                continue
+            for e in o.get("metadata") or []:
+                if e.get("subject") == subject and e.get("key") == key:
+                    return e.get("value")
+        return None
+
+    def node_class(self, nid):
+        props = ((self.objs.get(nid) or {}).get("info") or {}).get("props") or {}
+        return props.get("media.class")
 
     def of_type(self, t):
         return self.memo(("type", t), lambda: [o for o in self.objs.values() if o.get("type", "").endswith(":" + t)])
@@ -796,6 +865,13 @@ class Session:
         self.vs_settled = False
         self.vs_saved = None
         self.last_try = -10.0
+        # the default sink (7): the voicing sink node seen, since when, when
+        # the helper last asked for it
+        self.default_file = os.path.join(state_dir(), f"default-sink-{m}")
+        self.ds_id = None
+        self.ds_seen_at = 0.0
+        self.ds_asked_at = -10.0
+        self.ds_marked = False
         self.last_suspend = -10.0
         self.last_unity = -10.0
         self.pending = {}
@@ -966,6 +1042,64 @@ class Session:
                     return None
         self.save_volume(vols, mute)
         return None
+
+    def default_sink_wanted(self, g, configured):
+        """Why the voicing sink should become the chosen default sink, or
+        None. `configured` is default.configured.audio.sink's value."""
+        name = configured.get("name") if isinstance(configured, dict) else None
+        if not isinstance(name, str) or not name:
+            return None if os.path.exists(self.default_file) else "none chosen"
+        if name == self.voicing_sink:
+            return None
+        nid = g.node_id(name)
+        if nid is not None and g.node_class(nid) not in (None, "Audio/Sink", "Audio/Duplex"):
+            return f"{name} is not a sink"
+        if REPLACED_SPEAKER_SINK.fullmatch(name):
+            return f"{name} is a speaker path v2 replaced"
+        return None
+
+    def keep_default_sink(self, g, now=None):
+        """Make the voicing sink the chosen default sink when nothing usable
+        is chosen (7). Returns "default" when it asked for it, else None."""
+        now = time.monotonic() if now is None else now
+        nid = g.node_id(self.voicing_sink)
+        if nid is None or not g.ports(nid, "in"):
+            self.ds_id = None
+            return None
+        if nid != self.ds_id:
+            self.ds_id, self.ds_seen_at = nid, now
+        configured = g.metadata("default", DEFAULT_SINK_KEY)
+        name = configured.get("name") if isinstance(configured, dict) else None
+        if name == self.voicing_sink:
+            self.mark_default()
+            return None
+        if now - self.ds_seen_at < DEFAULT_GRACE_S or now - self.ds_asked_at < DEFAULT_RETRY_S:
+            return None
+        why = self.default_sink_wanted(g, configured)
+        if why is None:
+            return None
+        self.ds_asked_at = now
+        log(f"default sink: {why}; choosing {self.voicing_sink}")
+        self._spawn(
+            ("default-sink", nid),
+            ["pw-metadata", "-n", "default", "0", DEFAULT_SINK_KEY,
+             json.dumps({"name": self.voicing_sink}), "Spa:String:JSON"],
+        )
+        return "default"
+
+    def mark_default(self):
+        """Remember that the voicing sink was the chosen sink once: with none
+        chosen later (the user cleared it), the helper leaves it so."""
+        if self.ds_marked or os.path.exists(self.default_file):
+            self.ds_marked = True
+            return
+        try:
+            os.makedirs(os.path.dirname(self.default_file), mode=0o700, exist_ok=True)
+            with open(self.default_file, "w") as f:
+                f.write(self.voicing_sink + "\n")
+            self.ds_marked = True
+        except OSError as e:
+            log(f"default sink marker not stored: {e}")
 
     def clients(self, g):
         """The client nodes that feed the protect stage's program. From the
@@ -1701,6 +1835,7 @@ def main():
         s.reported_play = reported
         s.pin_amps_unity(g)
         s.keep_voicing_volume(g, now)
+        s.keep_default_sink(g, now)
         quiet = s.is_quiet(g, granted, reported, priming, amps, hold_active)
         if not quiet:
             quiet_since = None
