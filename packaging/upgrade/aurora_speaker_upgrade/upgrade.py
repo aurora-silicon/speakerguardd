@@ -162,10 +162,16 @@ class Store:
         collect.rmtree(new)
         collect.write_bundle(bundle, new)
         old = self.bundle + ".old"
-        collect.rmtree(old)
+        # After an interrupted swap, .old can be the only previous bundle.
         if os.path.lexists(self.bundle):
+            collect.rmtree(old)
             os.rename(self.bundle, old)
-        os.rename(new, self.bundle)
+        try:
+            os.rename(new, self.bundle)
+        except OSError:
+            if os.path.lexists(old):
+                os.rename(old, self.bundle)
+            raise
         collect.rmtree(old)
 
     def read_bundle(self):
