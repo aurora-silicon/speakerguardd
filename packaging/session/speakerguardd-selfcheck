@@ -1720,17 +1720,23 @@ def grants():
 
 
 def generated_graph(m, graph="/run/speakerguardd-graph"):
-    """The generated graph's locked quantum and expected node names."""
+    """Check the generated graph's quantum and return its expected node names."""
     for d, _, files in os.walk(graph):
         for f in files:
             if f == f"sgv2-{m}.conf":
                 with open(os.path.join(d, f)) as fh:
                     t = fh.read()
-                q = re.search(r"node\.force-quantum\s*=\s*(\d+)", t)
-                lock = re.search(r"node\.lock-quantum\s*=\s*true", t)
-                nodes = set(re.findall(r'node\.name\s*=\s*"([^"]+)"', t))
-                return int(q.group(1)) if q and lock else 0, nodes
-    return None, set()
+                # The generator writes one property per line. The amps,
+                # hold and protect nodes all set the quantum, and voicing
+                # can force it too. The first match cannot speak for all.
+                for prop, want in (("force-quantum", str(QUANTUM)), ("lock-quantum", "true")):
+                    values = set(re.findall(rf"(?m)^[ \t]*node\.{prop}[ \t]*=[ \t]*([^#\s]*)", t))
+                    if values != {want}:
+                        got = ", ".join(sorted(values)) or "missing"
+                        raise wiring.Refused(f"the speaker graph does not lock the {QUANTUM}-frame quantum "
+                                             f"the parity gate measured (node.{prop}: {got})")
+                return set(re.findall(r'node\.name\s*=\s*"([^"]+)"', t))
+    raise Cannot(f"no generated speaker graph for {m} in {graph}")
 
 
 def verify_graph(args):
@@ -1739,11 +1745,7 @@ def verify_graph(args):
     m = conf.get("SGV2_MACHINE")
     if not m:
         raise Cannot(f"{getattr(args, 'conf', None) or CONF} names no machine: provision first")
-    q, expected = generated_graph(m, args.graph_dir)
-    if q is None:
-        raise Cannot(f"no generated speaker graph for {m} in {args.graph_dir}")
-    if q != QUANTUM:
-        raise wiring.Refused(f"the speaker graph does not lock the {QUANTUM}-frame quantum the parity gate measured (config: {q})")
+    expected = generated_graph(m, args.graph_dir)
     import gen
     n = gen.names(m)
     nodes = {n["speaker"], n["sense"]}
