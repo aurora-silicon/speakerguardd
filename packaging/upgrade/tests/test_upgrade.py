@@ -860,6 +860,42 @@ class V2Umask(unittest.TestCase):
             os.umask(old)
 
 
+class BundleReplacement(unittest.TestCase):
+    def test_failed_publish_restores_previous_bundle(self):
+        self.check_rollback(interrupted=False)
+
+    def test_retry_keeps_the_only_bundle_after_an_interrupted_swap(self):
+        self.check_rollback(interrupted=True)
+
+    def check_rollback(self, interrupted):
+        import errno
+        from unittest import mock
+        from aurora_speaker_upgrade import upgrade as up
+
+        with tempfile.TemporaryDirectory() as root:
+            store = up.Store(root)
+            store.put_bundle({"manifest.json": b'{"version": 1}'})
+            if interrupted:
+                os.rename(store.bundle, store.bundle + ".old")
+            rename = os.rename
+
+            def fail_publish(src, dst):
+                if src == store.bundle + ".new" and dst == store.bundle:
+                    raise OSError(errno.ENOSPC, "no space left")
+                rename(src, dst)
+
+            with mock.patch.object(os, "rename", fail_publish):
+                with self.assertRaises(OSError) as failed:
+                    store.put_bundle({"manifest.json": b'{"version": 2}'})
+            self.assertEqual(failed.exception.errno, errno.ENOSPC)
+            manifest = os.path.join(store.bundle, "manifest.json")
+            with open(manifest) as f:
+                self.assertEqual(json.load(f), {"version": 1})
+            store.put_bundle({"manifest.json": b'{"version": 2}'})
+            with open(manifest) as f:
+                self.assertEqual(json.load(f), {"version": 2})
+
+
 class StorePermissions(unittest.TestCase):
     """The store holds this Mac's extracted Apple tuning: root only (0700
     directories, 0600 files) after a run, whatever umask v2's own programs
