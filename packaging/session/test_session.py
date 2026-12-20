@@ -9,6 +9,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -977,6 +978,110 @@ class Generated(unittest.TestCase):
                 self.assertLess(time.monotonic(), deadline, muted)
                 time.sleep(0.05)
             self.assertEqual(muted, {name: name == "control" for name in streams})
+
+    @unittest.skipUnless(shutil.which("lua"), "requires Lua for the WirePlumber hook")
+    def test_mic_hook_only_clears_a_stale_capture_flag(self):
+        desc = gen.mic_machine("j413")
+        stub = """
+local hook
+function SimpleEventHook (t)
+  hook = t
+  return { register = function () end }
+end
+function Constraint (t) return t end
+function EventInterest (t) return t end
+package.loaded["linking-utils"] = {
+  unwrap_select_target_event = function (_, e) return nil, nil, nil, e.props, e.flags end
+}
+"""
+        cases = """
+local function check (target, class, defined, expected)
+  local flags = { has_defined_target = defined, has_node_defined_target = true }
+  hook.execute { props = { ["target.object"] = target, ["media.class"] = class }, flags = flags }
+  assert (flags.has_defined_target == defined and flags.has_node_defined_target == expected)
+end
+local capture = "Stream/Input/Audio"
+check ("sgv2.mic.j413", capture, false, false)
+check ("sgv2.mic.j413", capture, true, true)
+check ("sgv2.mic.j413", "Stream/Output/Audio", false, true)
+check ("sgv2.mic.raw.j413", capture, false, true)
+check ("sgv2.mic.other", capture, false, true)
+check (nil, capture, false, true)
+"""
+        subprocess.run(["lua", "-"], input=stub + gen.mic_target_hook(desc) + cases, text=True, check=True)
+
+    @unittest.skipUnless(os.environ.get("SGV2_TEST_WIREPLUMBER") == "1",
+                         "set SGV2_TEST_WIREPLUMBER=1 to replay with WirePlumber 0.5 and PipeWire")
+    def test_named_mic_returns_after_headset_fallback(self):
+        # Policy only, on a private server with silent loopbacks. No ALSA monitor.
+        desc = gen.mic_machine("j413")
+        name = gen.mic_names(desc["key"])["source"]
+        with tempfile.TemporaryDirectory() as root, ExitStack() as stack:
+            env = dict(PATH=os.environ["PATH"], HOME=root, XDG_RUNTIME_DIR=root,
+                       PIPEWIRE_RUNTIME_DIR=root, DBUS_SESSION_BUS_ADDRESS=f"unix:path={root}/no-bus")
+            conf = Path(root, ".config/wireplumber/wireplumber.conf.d")
+            conf.mkdir(parents=True)
+            (conf / "00-policy.conf").write_text(
+                "wireplumber.profiles = { policy = { support.dbus = disabled "
+                "support.portal-permissionstore = disabled support.logind = disabled } }\n")
+            hook = Path(root, gen.MIC_TARGET)
+            hook.write_text(gen.mic_target_hook(desc))
+            (conf / "61-mic.conf").write_text(gen.mic_wireplumber_conf(desc, hook=str(hook)))
+
+            def launch(*args):
+                proc = stack.enter_context(subprocess.Popen(args, env=env, stdout=subprocess.DEVNULL))
+                stack.callback(proc.kill)
+                return proc
+
+            def source(node, priority):
+                return launch("pw-loopback", "-n", node, "-i", "node.autoconnect=false node.passive=true",
+                              "-o", f"node.name={node} media.class=Audio/Source priority.session={priority} "
+                                    "node.virtual=false")
+
+            def wait_for(expected):
+                deadline = time.monotonic() + 5
+                while True:
+                    objects = json.loads(subprocess.check_output(["pw-dump"], env=env, timeout=5))
+                    self.assertFalse(any(o["type"].endswith(":Device") for o in objects))
+                    nodes = {o["id"]: o["info"]["props"].get("node.name") for o in objects
+                             if o["type"].endswith(":Node")}
+                    links = {(nodes.get(o["info"]["output-node-id"]), nodes.get(o["info"]["input-node-id"]))
+                             for o in objects if o["type"].endswith(":Link")}
+                    if links == expected:
+                        return {v: k for k, v in nodes.items()}
+                    self.assertLess(time.monotonic(), deadline, (links, expected))
+                    time.sleep(0.05)
+
+            launch("pipewire")
+            deadline = time.monotonic() + 5
+            while not Path(root, "pipewire-0").exists():
+                self.assertLess(time.monotonic(), deadline, "PipeWire failed to start")
+                time.sleep(0.05)
+            launch("wireplumber", "-p", "policy")
+            source("headset", 2000)
+            launch("pw-record", "--raw", "-P", "node.name=default-call", "-")
+            default = {("headset", "default-call")}
+            wait_for(default)
+            mic = source(name, 1000)
+            launch("pw-record", "--raw", "--target", name, "-P", "node.name=call", "-")
+            launch("pw-record", "--raw", "--target", name, "-P", "node.name=moved", "-")
+            original = wait_for(default | {(name, "call"), (name, "moved")})
+            # An intentional move to follow the default must survive too.
+            subprocess.run(["pw-metadata", "-n", "default", "--", str(original["moved"]), "target.node", "-1", "Spa:Id"],
+                           env=env, check=True, timeout=5)
+            default.add(("headset", "moved"))
+            wait_for(default | {(name, "call")})
+            mic.terminate()
+            mic.wait(timeout=5)
+            wait_for(default | {("headset", "call")})
+            # A second scan while linked to the default headset used to
+            # mark the explicit stream as following the default forever.
+            launch("pw-record", "--raw", "-P", "node.name=other", "-")
+            default.add(("headset", "other"))
+            wait_for(default | {("headset", "call")})
+            source(name, 1000)
+            restored = wait_for(default | {(name, "call")})
+            self.assertEqual(original["call"], restored["call"])
 
     def test_voicing_gate_is_per_physical_board_and_default_off(self):
         self.assertFalse(gen.voicing_enabled("j616s", {}))

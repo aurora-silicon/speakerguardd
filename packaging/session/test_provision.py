@@ -3623,6 +3623,7 @@ class Microphone(Base):
         self.assertFalse(os.path.exists(self.p.mic))
         self.assertFalse(os.path.exists(self.p.mic_published))
         self.assertEqual(self.mic_confs(), [])
+        self.assertFalse(os.path.exists(prov.mic_target_file(self.p)))
         self.assertEqual(self.mic_record()["result"], result)
         self.assertEqual(prov.read_kv(self.p.mic_bind)["result"], result)
         self.assertEqual(prov.mic_ready(self.p, ME.pw_uid), {})
@@ -3668,7 +3669,9 @@ class Microphone(Base):
         with open(chain) as f:
             self.assertEqual(f.read(), gen.mic_chain_conf(desc, src))
         with open(os.path.join(self.p.mic_graph, "wireplumber", "61-sgv2-mic-j316.conf")) as f:
-            self.assertEqual(f.read(), gen.mic_wireplumber_conf(desc, src))
+            self.assertEqual(f.read(), gen.mic_wireplumber_conf(desc, src, hook=prov.mic_target_file(self.p)))
+        with open(prov.mic_target_file(self.p)) as f:
+            self.assertEqual(f.read(), gen.mic_target_hook(desc))
         st = prov.read_kv(self.p.mic_state)
         self.assertEqual((st["result"], st["uid"], st["sha256"]), ("pass", str(ME.pw_uid), bind["mic_sha256"]))
         self.assertEqual(st["chain"], "sgv2-mic-j316.chain.conf")
@@ -3822,6 +3825,7 @@ class Microphone(Base):
         for f in (self.p.mic, self.p.mic_bind, self.p.mic_report, self.p.mic_published, self.p.mic_state):
             self.assertFalse(os.path.exists(f), f)
         self.assertEqual(self.mic_confs(), [])
+        self.assertFalse(os.path.exists(prov.mic_target_file(self.p)))
 
     def test_no_microphone_pcm_is_absent(self):
         shutil.rmtree(os.path.join(self.p.proc_asound, "AppleJ316HPAI"))
