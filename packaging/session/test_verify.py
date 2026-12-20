@@ -292,7 +292,8 @@ class Pilot(unittest.TestCase):
 
         def fake_run(cmd, *a, **k):
             if "pw-top" in cmd:
-                return subprocess.CompletedProcess(cmd, 0, next(seq), "")
+                top = next(seq)
+                return subprocess.CompletedProcess(cmd, int(top is None), top or "", "")
             if "pw-cat" in cmd:
                 pilots.append((cmd, k["input"]))
                 return subprocess.CompletedProcess(cmd, 0, b"", b"")
@@ -337,6 +338,43 @@ class Pilot(unittest.TestCase):
                 self.assertIsInstance(result, sgsc.wiring.Refused)
                 self.assertIn(name, str(result))
                 self.assertEqual(pilots, [])
+
+    def test_failed_pw_top_cannot_establish_a_clean_graph(self):
+        clean = self.top(0, 0)
+        for index in range(3):
+            with self.subTest(snapshot=index), self.assertRaisesRegex(sgsc.Cannot, "pw-top"):
+                tops = [clean] * 3
+                tops[index] = None
+                self.live(tops)
+
+    def test_unreadable_output_is_not_an_absent_graph(self):
+        for sample in ("", self.top("?", 0)):
+            with self.subTest(sample=sample), self.assertRaisesRegex(sgsc.Cannot, "pw-top"):
+                self.live([sample])
+
+    def test_sense_without_speaker_is_a_partial_graph(self):
+        partial = "".join(line for line in self.top(0, 0).splitlines(True) if "sgv2.speaker.j414" not in line)
+        result, pilots = self.live([partial])
+        self.assertIsInstance(result, sgsc.wiring.Refused)
+        self.assertIn("sgv2.speaker.j414", str(result))
+        self.assertEqual(pilots, [])
+
+    def test_live_pilot_needs_both_counters_in_the_last_sample(self):
+        clean = self.top(0, 0)
+        for node in ("sgv2.speaker.j414", "sgv2.sense.j414"):
+            partial = "".join(line for line in clean.splitlines(True) if node not in line)
+            for index in (1, 2):
+                for prefix in ("", clean):
+                    with self.subTest(node=node, snapshot=index, stale=bool(prefix)):
+                        tops = [clean] * 3
+                        tops[index] = prefix + partial
+                        with self.assertRaisesRegex(sgsc.Cannot, node):
+                            self.live(tops)
+
+    def test_no_v2_graph_still_checks_config_only(self):
+        result, pilots = self.live(["S ID QUANT RATE WAIT BUSY W/Q B/Q ERR FORMAT NAME\n"])
+        self.assertIn("no live pilot", result)
+        self.assertEqual(pilots, [])
 
     def test_xrun_at_stream_start_is_refused(self):
         r, _ = self.live([self.top(0, 0), self.top(0, 0), self.top(3, 0)])

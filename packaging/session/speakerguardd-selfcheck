@@ -1624,21 +1624,32 @@ def as_user(uid, cmd, timeout=20, **kw):
 
 
 def pw_errors(uid, nodes):
-    """xrun counts (pw-top's ERR column) of the named nodes, or None when
-    pw-top cannot read the graph."""
+    """Xrun counts (pw-top's ERR column) in the last graph snapshot."""
     r = as_user(uid, ["pw-top", "-b", "-n", "2"], timeout=15)
     if r.returncode:
-        return None
+        raise Cannot(f"pw-top could not read the speaker graph (exit {r.returncode})")
     errs = {}
-    for line in r.stdout.splitlines():
+    # Read back to the last header so a vanished node cannot contribute
+    # a stale count from the first sample.
+    for line in reversed(r.stdout.splitlines()):
         f = line.split()
         # S ID QUANT RATE WAIT BUSY W/Q B/Q ERR [FORMAT] NAME (a follower's
         # name is prefixed with ' + ')
+        if f[:2] == ["S", "ID"] and f[8:9] == ["ERR"]:
+            return errs
         if len(f) >= 10 and f[-1] in nodes:
             try:
                 errs[f[-1]] = int(f[8])
             except ValueError:
-                pass
+                raise Cannot(f"pw-top reported an invalid ERR count for {f[-1]}") from None
+    raise Cannot("pw-top returned no readable graph snapshot")
+
+
+def pilot_errors(uid, nodes):
+    errs = pw_errors(uid, nodes)
+    missing = nodes - errs.keys()
+    if missing:
+        raise Cannot("pw-top missing pilot xrun counts for " + ", ".join(sorted(missing)))
     return errs
 
 
@@ -1704,9 +1715,9 @@ def verify_graph(args):
     if not os.path.exists(f"/run/user/{uid}/pipewire-0"):
         return f"{QUANTUM}-frame quantum locked (config); no session PipeWire: no live pilot"
     before = pw_errors(uid, nodes | expected)
-    if not before or n["speaker"] not in before:
+    if nodes.isdisjoint(before):
         return f"{QUANTUM}-frame quantum locked (config); the v2 graph is not running: no live pilot"
-    missing = expected - before.keys()
+    missing = (expected | nodes) - before.keys()
     if missing:
         raise wiring.Refused("the speaker graph did not load its configured nodes: " + ", ".join(sorted(missing)))
     before = {k: v for k, v in before.items() if k in nodes}
@@ -1733,13 +1744,13 @@ def verify_graph(args):
     # starts follow it while the amps stay up
     _pilot(uid, sink, rate, zeros)
     time.sleep(0.3)
-    before = pw_errors(uid, nodes) or before
+    before = pilot_errors(uid, nodes)
     for _ in range(PILOT_STARTS):
         _pilot(uid, sink, rate, zeros)
         time.sleep(0.3)
     time.sleep(0.5)
-    after = pw_errors(uid, nodes) or {}
-    grew = {k: after.get(k, 0) - before.get(k, 0) for k in nodes if k in before}
+    after = pilot_errors(uid, nodes)
+    grew = {k: after[k] - before[k] for k in nodes}
     bad = {k: v for k, v in grew.items() if v != 0}
     if bad:
         raise wiring.Refused("the speaker graph xruns when a stream starts: "
