@@ -45,6 +45,7 @@ jobs:
           got=$(git cat-file -p HEAD | sed -n 's/^parent //p' | sed -n 2p)
           [ "$got" = "$WANT" ] || { echo "::error::refs/pull merge ref is for head $got, this event is for $WANT (the PR moved or this is a stale re-run; the newest run covers the current head)"; exit 1; }
       - run: tools/check-clean.sh
+      - run: python3 -I tools/test_mic_capture.py
       # Which of the jobs below a pull request's files can affect. Anything not listed runs all of
       # them; pushes and manual runs always run all of them. Cross-tree reads that decide the
       # rows: crates read packaging/session/parity.json and fixtures/; the session tests read
