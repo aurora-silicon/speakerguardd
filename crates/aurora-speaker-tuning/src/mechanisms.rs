@@ -117,7 +117,10 @@ fn lsm2_unsupported(t: &Tuning) -> Result<Vec<String>> {
     }
     let mut out = Vec::new();
     if guarded && n == 6 {
-        for r in lsm2::companion::six_lane_static_refusals(&g.params) {
+        use lsm2::companion::{six_lane_geometry_errors, six_lane_static_refusals, Companion};
+        for r in
+            six_lane_geometry_errors(&g.params, &Companion::six_systems()).chain(six_lane_static_refusals(&g.params))
+        {
             push_unique(&mut out, r.to_owned());
         }
     }
