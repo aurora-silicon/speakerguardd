@@ -199,6 +199,12 @@ impl Ramp {
         self.zero_run = if trailing == frames { self.zero_run.saturating_add(frames as u32) } else { trailing as u32 };
     }
 
+    /// Override the tracked silence run when an upstream stage (`PreRoll`)
+    /// replaced the buffer with zeros.
+    pub fn set_zero_run(&mut self, frames: u32) {
+        self.zero_run = frames;
+    }
+
     /// The gain for the next frame.
     #[inline]
     fn next(&mut self) -> f32 {

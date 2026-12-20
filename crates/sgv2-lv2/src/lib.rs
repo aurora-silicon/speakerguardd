@@ -538,6 +538,9 @@ fn run_chunk(instance: &mut Instance, page: Option<&page::EnginePage>, off: usiz
         // grant (see gate), ahead of every filter so none sees a step
         instance.ramp.follow(instance.gate.shared().load());
         instance.ramp.apply(&mut bufs[..n], frames);
+        if let Some(silent) = instance.preroll.silent_run_override() {
+            instance.ramp.set_zero_run(silent);
+        }
         pre.process_block(&mut bufs[..n], frames);
     }
     for (f, buf) in filtered.iter_mut().zip(instance.scratch.iter()).take(n) {
@@ -717,12 +720,19 @@ mod tests {
         }
 
         fn render<const N: usize>(&mut self) -> [f32; N] {
-            let mut left = [1.0f32; N];
-            let mut right = [-1.0f32; N];
-            let mut out_left = [f32::NAN; N];
-            let mut out_right = [f32::NAN; N];
+            let mut out = [0.0f32; N];
+            out.copy_from_slice(&self.render_input(&[1.0f32; N]));
+            out
+        }
+
+        fn render_input(&mut self, input: &[f32]) -> Vec<f32> {
+            let n = input.len();
+            let mut left = input.to_vec();
+            let mut right: Vec<f32> = input.iter().map(|x| -x).collect();
+            let mut out_left = vec![f32::NAN; n];
+            let mut out_right = vec![f32::NAN; n];
             // SAFETY: the live handle's four audio ports point at separate
-            // N-frame buffers for this call; control ports may be null.
+            // n-frame buffers for this call; control ports may be null.
             unsafe {
                 for (p, buf) in [left.as_mut_ptr(), right.as_mut_ptr(), out_left.as_mut_ptr(), out_right.as_mut_ptr()]
                     .into_iter()
@@ -730,9 +740,9 @@ mod tests {
                 {
                     (self.descriptor.connect_port)(self.handle, p as u32, buf.cast());
                 }
-                (self.descriptor.run)(self.handle, N as u32);
+                (self.descriptor.run)(self.handle, n as u32);
             }
-            assert!(out_left.iter().zip(out_right).all(|(l, r)| *l == -r));
+            assert!(out_left.iter().zip(&out_right).all(|(l, r)| *l == -*r));
             out_left
         }
     }
@@ -802,6 +812,125 @@ mod tests {
         assert!(out[0] > 0.0 && out[0] < sgv2_core::FAILSAFE_GAIN);
         assert!(out.windows(2).all(|w| w[1] <= w[0]));
         assert!(out[96..].iter().all(|&x| x == 0.0)); // gate::RAMP_OUT_MS
+    }
+
+    /// A withdrawal while audio is playing drops frames in PreRoll (zeroing
+    /// the buffer) while the program itself never went silent. Re-granting
+    /// must still hold and ramp in, never slamming mid-waveform audio straight
+    /// into the amps on frame 0.
+    #[test]
+    fn a_regrant_after_preroll_drop_still_holds_and_ramps_in() {
+        let lock = common::lock();
+        let _env = common::TestEnv::new(&lock);
+        let dir = std::env::temp_dir().join(format!("sgv2-regrant-drop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("engine");
+        let sup = page::EnginePage::create(path.to_str().unwrap()).unwrap();
+        sup.set_amps(true);
+        std::env::set_var("SGV2_ENGINE_PAGE", &path);
+        let mut plugin = TestPlugin::new();
+        plugin.grant.set(true, false);
+        // past activate's initial ramp-in: steady playback
+        let steady = plugin.render::<1024>();
+        assert!((steady[1023] - sgv2_core::FAILSAFE_GAIN).abs() < 1e-7);
+        // withdrawal mid-program: supervisor holds amps and kernel withdraws
+        sup.set_amps(false);
+        plugin.grant.set(false, true);
+        assert!(plugin.render::<512>().iter().all(|&x| x == 0.0));
+        assert!(plugin.render::<512>().iter().all(|&x| x == 0.0));
+        // re-grant while the same continuous program is still playing
+        plugin.grant.set(true, true);
+        sup.set_amps(true);
+        let hold = plugin.render::<2400>(); // gate::HOLD_MS at 48 kHz
+        assert!(hold.iter().all(|&x| x == 0.0), "re-grant skipped hold: first sample {}", hold[0]);
+        let ramp = plugin.render::<480>(); // gate::RAMP_IN_MS at 48 kHz
+        assert!(ramp[0] > 0.0 && ramp[0] < 1e-5, "ramp did not start from silence: {}", ramp[0]);
+        assert!(ramp.windows(2).all(|w| w[1] >= w[0]));
+        assert!((ramp[479] - sgv2_core::FAILSAFE_GAIN).abs() < 1e-7);
+        drop(plugin);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A wake from idle power-down with an active grant gate still plays its
+    /// first kept frames untouched once the amps start playing.
+    #[test]
+    fn a_wake_from_idle_with_an_active_grant_gate_keeps_its_first_frames() {
+        let lock = common::lock();
+        let _env = common::TestEnv::new(&lock);
+        let dir = std::env::temp_dir().join(format!("sgv2-wake-gate-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("engine");
+        let sup = page::EnginePage::create(path.to_str().unwrap()).unwrap();
+        sup.set_amps(false);
+        std::env::set_var("SGV2_ENGINE_PAGE", &path);
+        let mut plugin = TestPlugin::new();
+        plugin.grant.set(false, false);
+        const N: usize = 512;
+        let prog = |i: usize| if i < 700 { 0.0 } else { (i - 699) as f32 * 1e-4 };
+        let mut out = Vec::new();
+        for call in 0..8 {
+            if call == 3 {
+                plugin.grant.set(true, true);
+            }
+            if call == 4 {
+                sup.set_amps(true);
+            }
+            let inp: Vec<f32> = (0..N).map(|k| prog(call * N + k)).collect();
+            out.extend(plugin.render_input(&inp));
+        }
+        assert!(out[..4 * N].iter().all(|&x| x == 0.0));
+        for (k, &y) in out[4 * N..].iter().enumerate() {
+            let want = sgv2_core::dsp::bound1((k + 1) as f32 * 1e-4) * sgv2_core::FAILSAFE_GAIN;
+            assert!((y - want).abs() < 1e-9, "frame {k}: {y} != {want}");
+        }
+        drop(plugin);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// After a mid-playback withdrawal, genuine silence of SILENT_RUN frames
+    /// (even split across small blocks) transitions PreRoll from Drop to Hold
+    /// so a new wake is not cut by the gate; a shorter gap still holds and ramps.
+    #[test]
+    fn a_withdrawal_silence_threshold_governs_regrant_ramp_across_small_blocks() {
+        let lock = common::lock();
+        let _env = common::TestEnv::new(&lock);
+        let dir = std::env::temp_dir().join(format!("sgv2-drop-silence-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("engine");
+        for (zeros, expect_open) in [(preroll::SILENT_RUN - 1, false), (preroll::SILENT_RUN, true)] {
+            let sup = page::EnginePage::create(path.to_str().unwrap()).unwrap();
+            sup.set_amps(true);
+            std::env::set_var("SGV2_ENGINE_PAGE", &path);
+            let mut plugin = TestPlugin::new();
+            plugin.grant.set(true, false);
+            let _ = plugin.render::<1024>();
+            // withdraw while playing
+            sup.set_amps(false);
+            plugin.grant.set(false, true);
+            let _ = plugin.render::<512>();
+            // split the silence across 32-frame blocks (< SILENT_RUN = 48)
+            let mut blk1 = [0.0f32; 32];
+            blk1[..12].fill(0.5); // 20 trailing zeros
+            let _ = plugin.render_input(&blk1);
+            let mut blk2 = [0.0f32; 32];
+            let rem_zeros = zeros as usize - 20;
+            for (k, s) in blk2[rem_zeros..].iter_mut().enumerate() {
+                *s = (k + 1) as f32 * 1e-2;
+            }
+            let _ = plugin.render_input(&blk2);
+            // re-grant and resume playback
+            plugin.grant.set(true, true);
+            sup.set_amps(true);
+            let after = plugin.render::<512>();
+            if expect_open {
+                let want0 = 1e-2 * sgv2_core::FAILSAFE_GAIN;
+                assert!((after[0] - want0).abs() < 1e-7, "wake cut at frame 0: {} != {want0}", after[0]);
+            } else {
+                assert!(after.iter().all(|&x| x == 0.0), "short silence skipped hold: first {}", after[0]);
+            }
+            drop(plugin);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The plugin builds spp3 for the board its blob names, so only a board
