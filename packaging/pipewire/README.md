@@ -118,6 +118,22 @@ as PipeWire's `filter-chain.conf`) holding
   "Apple" and its variant), at priority 2005, the priority aurora-audio gives
   its own microphone filter, so its headset rules still sit above it.
 
+**Checking a speaker measurement.** The microphone self-check verifies
+the plugin and blob. To check a saved mono 16-bit PCM recording from the
+processed source before analysing it, run from the repository root
+
+```sh
+python3 -I tools/check_mic_capture.py take.wav reference.wav
+```
+
+Use `--raw-s16le` for headerless mono little-endian samples. Check each
+volume separately, including the probes. A clean lower-volume take cannot
+clear a full-volume take. Either signed endpoint in any recording makes
+the command exit nonzero. Keep that take for diagnostics only and repeat
+with an independent reference with verified headroom. Reducing the level
+of already clipped samples cannot recover them. Zero endpoints alone
+cannot rule out earlier saturation or establish speaker distortion.
+
 **The lid.** The watcher runs the chain only while the card's
 `Internal Mic Jack` (the card-interface control the kernel drives from the
 lid switch, and the one UCM's `JackControl` names for the distribution's
