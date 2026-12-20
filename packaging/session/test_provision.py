@@ -2945,6 +2945,31 @@ class Gate(Base):
         what it binds itself (here a sound module loaded in between: another
         audio stack) before the switch test, so its activate finds the
         record current."""
+        pending = self._deferred_run()
+        self.assertEqual(pending["audio"], "a-after-login")
+        self.assertTrue(prov.deferral_satisfied(self.p))
+        for field in ("speaker_dev", "sense_dev"):
+            with self.subTest(field=field):
+                want = prov.read_kv(self.p.deferred)
+                self.pending("".join(f"{k}={7 if k == field else v}\n" for k, v in want.items()))
+                self.assertFalse(prov.deferral_satisfied(self.p))
+                self.pending("".join(f"{k}={v}\n" for k, v in want.items()))
+
+    def test_deferred_run_ignores_the_build_hosts_card0(self):
+        import wiring
+        proc = gate_proc(self)
+        sysfs = os.path.join(self.t, "sys")
+        device = os.path.join(sysfs, "card0", "device")
+        os.makedirs(device)
+        os.symlink(os.path.join(self.dt, "sound"), os.path.join(device, "of_node"))
+        register(sysfs, 0, "AppleJ873")
+        live_card = wiring.live_card
+        self.patch(wiring, "live_card", lambda hw: live_card(hw, self.dt, sysfs, proc))
+        self.assertEqual(wiring.live_card({"sound": "sound"}), (0, "AppleJ873"))
+        pending = self._deferred_run()
+        self.assertEqual(pending["card"], "AppleJ999")
+
+    def _deferred_run(self):
         import gen
         import wiring
         from unittest import mock
@@ -2971,6 +2996,7 @@ class Gate(Base):
                 mock.patch.object(sc, "lv2_shadows", return_value=[]), \
                 mock.patch.object(sc, "blob_rate", return_value=w["rate"]), \
                 mock.patch.object(sc, "find_card", return_value=(0, desc["card"])), \
+                mock.patch.object(sc.wiring, "live_card", return_value=None), \
                 mock.patch.object(sc, "audio_of", side_effect=lambda hw: audio[0]), \
                 mock.patch.object(sc, "active", side_effect=tested):
             self.assertEqual(sc.cmd_run(args), 0)
@@ -2983,14 +3009,7 @@ class Gate(Base):
             audio[0] = "a-after-login"
             args.defer = False
             self.assertEqual(sc.cmd_run(args), 0)
-        self.assertEqual(seen[0]["audio"], "a-after-login")
-        self.assertTrue(prov.deferral_satisfied(self.p))
-        for field in ("speaker_dev", "sense_dev"):
-            with self.subTest(field=field):
-                want = prov.read_kv(self.p.deferred)
-                self.pending("".join(f"{k}={7 if k == field else v}\n" for k, v in want.items()))
-                self.assertFalse(prov.deferral_satisfied(self.p))
-                self.pending("".join(f"{k}={v}\n" for k, v in want.items()))
+        return seen[0]
 
     def test_refusal_or_compiler_failure_stays_muted(self):
         self.board("j999")
