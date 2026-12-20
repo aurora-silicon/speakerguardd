@@ -26,6 +26,10 @@ After=speakerguardd-provision.service
 # Its parameter blob and configuration come from provisioning.
 Requires=speakerguardd-provision.service
 ConditionPathExists=/proc/device-tree/compatible
+# Written by provisioning when it passed. Provisioning deferred for want of a
+# seat user (exit 2, a success) removes it: nothing to check, skipped. A real
+# provisioning failure fails this unit by dependency before this is looked at.
+ConditionPathExists=/etc/speakerguardd/speakerguardd.conf
 
 [Service]
 Type=oneshot

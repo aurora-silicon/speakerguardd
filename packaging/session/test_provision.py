@@ -403,11 +403,101 @@ class Provision(Base):
         self.assertEqual(self.run_(), 1)
         self.assert_closed("no usable speaker tuning bundle")
 
-    def test_fails_closed_without_a_seat_user(self):
+    def assert_deferred(self, why):
+        """Nothing granted, as on a failure, but recorded as deferred."""
+        self.assertFalse(os.path.exists(self.p.params))
+        self.assertFalse(os.path.exists(self.p.conf))
+        self.assertNotEqual(prov.read_kv(self.p.graph_state).get("result"), "pass")
+        # (the raw-PCM rules, which only hide the raw PCMs, may stay)
+        for d in ("pipewire", "wireplumber"):
+            self.assertEqual(glob.glob(os.path.join(self.p.graph, d, "*.conf")), [])
+        rec = self.record()
+        self.assertEqual(rec["result"], "deferred")
+        self.assertEqual(len(rec["reasons"]), 1, rec["reasons"])
+        self.assertIn(why, rec["reasons"][0])
+        self.assertEqual(prov.read_kv(self.p.bind)["result"], "deferred")
+
+    def test_defers_without_a_seat_user(self):
+        # A fresh install's first boot (no regular user before the first-run
+        # wizard), or several users and nobody on seat0 yet: deferred, not
+        # failed. Nothing is granted: no blob, no configuration, no graph,
+        # even where an earlier boot left them.
+        self.patch(prov, "seat0_greeter", lambda: None)
         for users, desc in (([], "0 regular users (none)"), (["alice", "bob"], "2 regular users (alice, bob)")):
+            self.patch(prov, "regular_users", lambda rng: [ME.pw_name])
+            self.assertEqual(self.run_(), 0)
+            self.assertTrue(os.path.exists(self.p.conf))
             self.patch(prov, "regular_users", lambda rng, u=users: u)
-            self.assertEqual(self.run_(), prov.EXIT_NO_SEAT)
-            self.assert_closed(f"no seat user: {desc}")
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(self.run_(), prov.EXIT_NO_SEAT)
+            self.assert_deferred(f"no seat user: {desc}")
+            self.assertIn("deferred on j316s", err.getvalue())
+            self.assertNotIn("FAILED", err.getvalue())
+            # aurora-speaker-upgrade retries on the first login by this text
+            self.assertIn("no seat user:", err.getvalue())
+
+    def test_defers_before_waiting_for_the_card(self):
+        # Nobody to provision for: said before the card wait, never granted.
+        self.patch(prov, "regular_users", lambda rng: [])
+        waited = []
+        self.patch(prov, "find_card", lambda *a, **k: waited.append(1) or (0, "AppleJ316"))
+        self.assertEqual(self.run_(), prov.EXIT_NO_SEAT)
+        self.assertEqual(waited, [])
+        self.assert_deferred("no seat user")
+
+    def test_no_seat_user_with_another_error_fails_closed(self):
+        # The deferral is only for the expected pre-user state: when failing
+        # closed itself goes wrong too, it is a real failure (exit 1).
+        self.patch(prov, "regular_users", lambda rng: [])
+        real = prov.fail_closed
+
+        def broken(p, rec, reasons):
+            real(p, rec, reasons)
+            reasons.append(f"removing {p.params}: Permission denied")
+        self.patch(prov, "fail_closed", broken)
+        self.assertEqual(self.run_(), 1)
+        self.assert_closed("no seat user")
+        self.assertTrue(any("Permission denied" in r for r in self.record()["reasons"]))
+
+    def test_real_errors_still_fail_closed_with_a_seat_user_pending(self):
+        # A bundle that does not compile fails (exit 1, "fail") whether or not
+        # a seat user exists: the deferral never hides a real error.
+        self.patch(prov, "regular_users", lambda rng: [])
+        self.ctl({"compile_fails": True})
+        self.assertEqual(self.run_(), 1)
+        self.assert_closed("does not compile")
+
+    def test_first_login_completes_a_deferred_provisioning(self):
+        # Boot: no user yet, deferred. The first regular login on seat0: the
+        # seat watcher restarts the supervisor (which requires provisioning),
+        # and provisioning passes with every check for that user.
+        self.patch(prov, "regular_users", lambda rng: [])
+        self.assertEqual(self.run_(), prov.EXIT_NO_SEAT)
+        self.assert_deferred("no seat user")
+        self.patch(prov, "seat0_greeter", lambda: None)
+        calls = []
+
+        def run(cmd, **kw):
+            calls.append(cmd)
+            return prov.subprocess.CompletedProcess(cmd, 0, "", "")
+        self.patch(prov, "regular_users", lambda rng: [ME.pw_name])
+        self.patch(prov, "seat0_user", lambda rng: ME.pw_name)
+        a = self.args("seat")
+        a.seat_pending = os.path.join(self.t, "no-seat-pending")
+        a.upgrade_unit = prov.UPGRADE_UNIT
+        with mock.patch.object(prov.subprocess, "run", run):
+            self.assertEqual(prov.cmd_seat(a, self.p), 0)
+        self.assertIn(["systemctl", "restart", "--no-block", "speakerguardd.service"], calls)
+        # That restart runs provisioning again first (Requires=, After=)
+        self.assertEqual(self.run_(), 0)
+        rec = self.record()
+        self.assertEqual(rec["result"], "pass")
+        self.assertEqual((rec["seat_user"], rec["seat_how"]), (ME.pw_name, "seat0"))
+        conf = prov.read_kv(self.p.conf)
+        self.assertEqual(conf["SGV2_USER"], ME.pw_name)
+        self.assertTrue(os.path.exists(self.p.params))
+        self.assertIn("compile", self.calls())
 
     def test_fails_closed_without_a_card(self):
         def nocard(hw, want, wait, **kw):
@@ -4187,6 +4277,22 @@ class Units(unittest.TestCase):
     def unit(self, name):
         with open(os.path.join(HERE, "..", "systemd", name)) as f:
             return f.read().splitlines()
+
+    def test_no_seat_user_is_deferred_not_failed(self):
+        # Exit 2 (no seat user yet) is the unit's success; everything else
+        # fails it. With no configuration the self-check and the supervisor
+        # are skipped, never failed by dependency.
+        prv = self.unit("speakerguardd-provision.service")
+        ok = [l.split("=", 1)[1].split() for l in prv if l.startswith("SuccessExitStatus=")]
+        self.assertEqual(ok, [[str(prov.EXIT_NO_SEAT)]])
+        self.assertIn("ExecStart=/usr/libexec/speakerguardd/speakerguardd-provision run", prv)
+        for name in ("speakerguardd-selfcheck.service", "speakerguardd.service"):
+            self.assertIn("ConditionPathExists=/etc/speakerguardd/speakerguardd.conf", self.unit(name), name)
+        self.assertEqual(prov.Paths().conf, "/etc/speakerguardd/speakerguardd.conf")
+        # The seat watcher that completes it at the first login
+        self.assertIn("PathChanged=/run/systemd/seats/seat0", self.unit("speakerguardd-seat.path"))
+        self.assertIn("ExecStart=/usr/libexec/speakerguardd/speakerguardd-provision seat --unit speakerguardd.service",
+                      self.unit("speakerguardd-seat.service"))
 
     def test_order_and_gate(self):
         sup, chk, prv = (self.unit(n) for n in ("speakerguardd.service", "speakerguardd-selfcheck.service",

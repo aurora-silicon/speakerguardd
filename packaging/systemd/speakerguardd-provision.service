@@ -19,6 +19,17 @@ ConditionPathExists=/proc/device-tree/compatible
 Type=oneshot
 ExecCondition=/usr/libexec/speakerguardd/speakerguardd-gate prepare
 ExecStart=/usr/libexec/speakerguardd/speakerguardd-provision run
+# 2: no seat user yet (a fresh install's first boot, before the first-run
+# wizard made a user, or several users and nobody logged in on seat0).
+# Deferred, not failed: provisioning granted nothing and removed the blob,
+# the configuration and the graph, so the self-check and the supervisor are
+# skipped (their ConditionPathExists= on the configuration) instead of failed
+# by dependency, and the first regular login on seat0
+# (speakerguardd-seat.path) starts the supervisor, which provisions again
+# with every check. Every other failure exits 1 and fails this unit (and the
+# supervisor with it): fail closed. The command line is fixed, so no usage
+# error can exit 2 here.
+SuccessExitStatus=2
 StateDirectory=speakerguardd
 StateDirectoryMode=0755
 ConfigurationDirectory=speakerguardd
