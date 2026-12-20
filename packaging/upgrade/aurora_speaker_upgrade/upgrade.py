@@ -854,6 +854,9 @@ def cmd_check(a):
         out["kernel_interface"] = mode
         try:
             b, prov = acquire(identity, a)
+        except Retry as e:
+            step("acquire", "cannot-run", str(e))
+            return finish("cannot-run", EXIT_RETRY, str(e))
         except Refused as e:
             step("acquire", "refused", str(e))
             return finish("refused", EXIT_REFUSED, str(e).splitlines()[0])
