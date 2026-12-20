@@ -463,6 +463,20 @@ mod tests {
         a.leave();
     }
 
+    /// Beat until one lands in `page`: the watcher thread re-attaches on its
+    /// own schedule, and the page's creator (not the watcher) writes its
+    /// magic, so the magic says nothing about the attach. Beats that land in
+    /// the old mapping before the re-attach are what the plugin does too.
+    fn beat_until_reattached(a: &Attach, page: &EnginePage, why: &str) {
+        let t0 = std::time::Instant::now();
+        while page.header().seq.load(Ordering::Acquire) == 0 {
+            assert!(t0.elapsed() < Duration::from_secs(5), "{why}");
+            beat(a, 1);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(page.header().seq.load(Ordering::Acquire), 1, "one beat lands in the new page");
+    }
+
     /// The supervisor stopped and started: its page file was removed and
     /// created again. The plugin beats into the new file on its own.
     #[test]
@@ -534,13 +548,7 @@ mod tests {
         let a = Attach::new(path.clone(), H);
         std::fs::remove_file(&path).unwrap();
         let second = EnginePage::create(&path).unwrap();
-        let t0 = std::time::Instant::now();
-        while second.header().magic.load(Ordering::Acquire) != MAGIC {
-            assert!(t0.elapsed() < Duration::from_secs(5), "the watcher did not re-attach");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        beat(&a, 1);
-        assert_eq!(second.header().seq.load(Ordering::Acquire), 1);
+        beat_until_reattached(&a, &second, "the watcher did not re-attach");
         drop(a);
         let _ = std::fs::remove_file(&path);
     }
@@ -560,13 +568,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         std::fs::create_dir_all(&dir).unwrap();
         let second = EnginePage::create(&path).unwrap();
-        let t0 = std::time::Instant::now();
-        while second.header().magic.load(Ordering::Acquire) != MAGIC {
-            assert!(t0.elapsed() < Duration::from_secs(5), "the watcher did not recover after dir recreate");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        beat(&a, 1);
-        assert_eq!(second.header().seq.load(Ordering::Acquire), 1);
+        beat_until_reattached(&a, &second, "the watcher did not recover after dir recreate");
         drop(a);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -589,13 +591,7 @@ mod tests {
         std::fs::rename(&base, &moved).unwrap();
         std::fs::create_dir_all(&uid_dir).unwrap();
         let second = EnginePage::create(&path).unwrap();
-        let t0 = std::time::Instant::now();
-        while second.header().magic.load(Ordering::Acquire) != MAGIC {
-            assert!(t0.elapsed() < Duration::from_secs(5), "the watcher missed ancestor directory rename");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        beat(&a, 1);
-        assert_eq!(second.header().seq.load(Ordering::Acquire), 1);
+        beat_until_reattached(&a, &second, "the watcher missed ancestor directory rename");
         drop(a);
         let _ = std::fs::remove_dir_all(&base);
         let _ = std::fs::remove_dir_all(&moved);
@@ -619,13 +615,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(30));
         std::fs::remove_file(&target).unwrap();
         let second = EnginePage::create(&target).unwrap();
-        let t0 = std::time::Instant::now();
-        while second.header().magic.load(Ordering::Acquire) != MAGIC {
-            assert!(t0.elapsed() < Duration::from_secs(5), "symlinked page did not re-attach");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        beat(&a, 1);
-        assert_eq!(second.header().seq.load(Ordering::Acquire), 1);
+        beat_until_reattached(&a, &second, "symlinked page did not re-attach");
         drop(a);
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -645,13 +635,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(30));
         std::fs::remove_file(&real).unwrap();
         let second = EnginePage::create(&real).unwrap();
-        let t0 = std::time::Instant::now();
-        while second.header().magic.load(Ordering::Acquire) != MAGIC {
-            assert!(t0.elapsed() < Duration::from_secs(5), "dotdot path did not re-attach");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        beat(&a, 1);
-        assert_eq!(second.header().seq.load(Ordering::Acquire), 1);
+        beat_until_reattached(&a, &second, "dotdot path did not re-attach");
         drop(a);
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -681,13 +665,17 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         let t0 = std::time::Instant::now();
         let second = EnginePage::create(&path).unwrap();
+        // The settled poll(2000) started before the 470 ms of sleeps above,
+        // so without inotify it would wake no sooner than ~1.5 s from t0.
+        // 1 s keeps that distinction with room for a loaded test runner
+        // (500 ms was missed by a few ms with four suites running at once).
         loop {
             beat(&a, 1);
             if second.header().seq.load(Ordering::Acquire) >= 1 {
                 break;
             }
             assert!(
-                t0.elapsed() < Duration::from_millis(500),
+                t0.elapsed() < Duration::from_millis(1000),
                 "re-attach took {:?}; inotify did not wake the settled poll",
                 t0.elapsed()
             );
