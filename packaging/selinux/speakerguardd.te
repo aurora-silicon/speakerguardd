@@ -18,17 +18,24 @@ manage_files_pattern(speakerguardd_t, speakerguardd_runtime_t, speakerguardd_run
 allow speakerguardd_t speakerguardd_runtime_t:file map;
 # The idle loop watches the helper directory and its runtime parents via inotify.
 allow speakerguardd_t speakerguardd_runtime_t:dir watch;
-files_pid_filetrans(speakerguardd_t, speakerguardd_runtime_t, { dir file })
+# systemd creates RuntimeDirectory= with the .fc label. The supervisor
+# only needs to traverse /run, never create entries directly under it.
+files_search_pids(speakerguardd_t)
 
-# The tuning bundle in the vendor firmware tree, and the ESP fallback.
-files_read_kernel_modules(speakerguardd_t)
+# Device tree, CPU capacities and suspend counters. Provisioning reads
+# firmware and the ESP, then passes the supervisor a compiled state file.
 dev_read_sysfs(speakerguardd_t)
-fs_read_dos_files(speakerguardd_t)
 
-# The macaudio control device: interlock and amp gain.
-# (refpolicy has no dev_rw_sound; read includes ioctl)
-dev_read_sound(speakerguardd_t)
-dev_write_sound(speakerguardd_t)
+# /dev/snd/controlC*: open read/write, without mapping sound devices.
+# Match the low 16 bits of the ALSA requests in supervisor kernel.rs:
+# ELEM_LIST, INFO, READ, WRITE, LOCK, UNLOCK and TLV_READ. The loop polls
+# fault controls, so it does not subscribe to events or need PCM ioctls.
+gen_require(`
+    type device_t, sound_device_t;
+')
+allow speakerguardd_t device_t:dir search;
+allow speakerguardd_t sound_device_t:chr_file { open read write ioctl };
+allowxperm speakerguardd_t sound_device_t:chr_file ioctl { 0x5510-0x5515 0x551a };
 
 # PCM ownership from /proc/asound, and the owning thread's Tgid from
 # /proc/<tid>/status (PipeWire runs in the user's domain).
