@@ -2186,6 +2186,23 @@ class SessionStopStart(unittest.TestCase):
         self.assertEqual(starts[1][:2], ("start", "--no-block"))
         self.assertNotIn("try-restart", m.verbs())
 
+    def test_partial_start_retries_only_the_failed_unit(self):
+        m = FakeUserManager(active=self.ALL)
+        args = types.SimpleNamespace(graph_unit="speakerguardd-graph.service", start_wait=1.0)
+        with self.manager(m):
+            prov.session_stop(self.p, "u")
+            m.start_states["wireplumber.service"] = "failed"
+            self.assertEqual(prov.cmd_session_start(args, self.p), 1)
+            self.assertEqual(prov.read_session_record(self.p), ("u", ["wireplumber.service"]))
+
+            m.calls.clear()
+            m.start_states.clear()
+            self.assertEqual(prov.cmd_session_start(args, self.p), 0)
+            starts = [a for _, a in m.calls if a[0] == "start"]
+            self.assertEqual(starts, [("start", args.graph_unit), ("start", "--no-block", "wireplumber.service")])
+        self.assertTrue(all(m.state[u] == "active" for u in self.ALL))
+        self.assertFalse(os.path.exists(self.p.session_stopped))
+
     def test_pending_switch_test_queues_the_start(self):
         # A move at login while the switch test is pending holds the host
         # lock; the graph unit waits for the switch test, which ends only
