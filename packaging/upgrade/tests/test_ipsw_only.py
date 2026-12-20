@@ -153,6 +153,29 @@ class Pin(unittest.TestCase):
             self.assertFalse((here / name).exists(), f"a second copy of {name}")
 
 
+class CheckAcquisition(unittest.TestCase):
+    def test_dry_run_distinguishes_an_unreachable_image_from_a_refusal(self):
+        ident = types.SimpleNamespace(board="j473", acoustic=12, matches_dt=lambda: True)
+        for error, code, result in (
+                (ipsw.IpswUnavailable("offline"), up.EXIT_RETRY, "cannot-run"),
+                (ipsw.IpswError("wrong build"), up.EXIT_REFUSED, "refused")):
+            with self.subTest(error=error), tempfile.TemporaryDirectory() as d:
+                a = types.SimpleNamespace(adt=None, chosen=None, installer_dirs=[], ipsw=None,
+                                          scratch=d, json=os.path.join(d, "check.json"))
+                with mock.patch.object(collect, "Identity", return_value=ident), \
+                        mock.patch.object(up, "interface_mode", return_value=("v2-only", "card")), \
+                        mock.patch.object(up, "speaker_id_source", return_value=(None, False, "none")), \
+                        mock.patch.object(ipsw, "open_system", side_effect=error) as fetch:
+                    self.assertEqual(up.cmd_check(a), code)
+                fetch.assert_called_once()
+                with open(a.json) as f:
+                    report = json.load(f)
+                self.assertEqual(report["result"], result)
+                self.assertIn(str(error), report["reason"])
+                self.assertEqual(report["steps"][-1], {"name": "acquire", "result": result,
+                                                       "detail": report["reason"]})
+
+
 class OfflineAtBoot(unittest.TestCase):
     """No network at boot is not an answer: no refusal record, so a later
     boot (with Wi-Fi up) tries again. The image's own answers still refuse
