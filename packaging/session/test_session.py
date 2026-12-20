@@ -751,6 +751,31 @@ class Idle(unittest.TestCase):
         # it is not a fault either way
         self.assertEqual(s.check(g), (True, True))
 
+    def test_idle_start_with_a_failed_speaker_keeps_demand_but_blocks_the_grant(self):
+        g, _, s, _, _ = self.voiced("j473")
+        sink = g.objs[g.node_id(s.speaker)]["info"]
+        sink["state"] = "error"
+        play = s.want(g, 1.0)
+        self.assertTrue(s.play_report(g, play, 1.0))
+        self.assertEqual(s.check(g), (False, True))
+        # The error can arrive just after a grant, before the kernel
+        # control reflects the supervisor's withdrawal.
+        ran = self._reconcile(g, s, True, play)
+        self.assertTrue(ran)
+        self.assertTrue(all(a[:2] == ["pw-link", "-d"] for a in ran), ran)
+
+    def test_unlinked_speaker_in_error_recovers_on_the_next_state_change(self):
+        g, _, s = build("j473", linked=False)
+        sink = g.objs[g.node_id(s.speaker)]["info"]
+        sink["state"] = "error"
+        self.assertEqual(self._reconcile(g, s, True, True), [])
+        self.assertEqual(s.check(g), (False, True))
+        # A healthy cold sink is suspended until the grant permits links.
+        sink["state"] = "suspended"
+        self.assertEqual(s.check(g), (True, True))
+        self.assertEqual(self._reconcile(g, s, False, True), [])
+        self.assertTrue(self._reconcile(g, s, True, True))
+
     def test_granted_and_playing_links_and_playing_alone_never_does(self):
         c = MACHINES["j616"]
         g, p, s = build("j616", linked=False)

@@ -19,7 +19,8 @@ pub struct Observation {
     pub heartbeat_fresh: bool,
     /// The plugin reports healthy and runs the published parameters.
     pub plugin_ok: bool,
-    /// The graph's links are exactly the configured set.
+    /// The helper accepts the graph's links and the speaker sink has
+    /// reported no error. Missing links before a grant are allowed.
     pub links_ok: bool,
     /// The sense carrier stream is at unity and unmuted.
     pub carrier_ok: bool,

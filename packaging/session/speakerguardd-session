@@ -15,9 +15,10 @@ It runs in the user's session, beside PipeWire, and does three things:
    second voicing such as a tuning A/B sink); into its sense ports
    only the sense, channel for channel; into the amps only the protect
    stage's output, channel for channel; out of the sense nothing else. A
-   missing link is silence and is allowed; any other link is a fault. It
-   also checks the carrier: the protect stage's input and the sense at unity
-   volume, unmuted.
+   missing link is silence and is allowed; any other link is a fault.
+   A speaker sink in the error state also fails the link check, even
+   before it has any links. The helper also checks that the protect
+   stage's input and the sense are at unity volume and unmuted.
 3. **Report.** On every link, carrier or playback change, and every 50 ms
    while active (and for QUIET_SETTLE_S after going quiet, so the supervisor
    enters idle with a fresh report), it writes
@@ -833,6 +834,11 @@ class Session:
                 want.append((so[a], pin[b]))
         return want
 
+    def speaker_failed(self, g):
+        # A cold sink normally waits suspended for a grant. Only an
+        # explicit error means the speaker path cannot start.
+        return g.node_state(g.node_id(self.speaker)) == "error"
+
     def check(self, g):
         """(links_ok, carrier_ok) for the current graph."""
         return g.memo("check", lambda: self._check(g))
@@ -848,7 +854,9 @@ class Session:
         for o in g.of_type("Port"):
             p = o["info"].get("props") or {}
             port_info[o["id"]] = (p.get("node.id"), p.get("audio.channel"))
-        ok = True
+        # A failed ALSA start can leave the PCM closed while the hold
+        # still drives a healthy heartbeat. Keep reporting real demand.
+        ok = not self.speaker_failed(g)
         for _, out_p, in_p in g.links():
             on, oc = port_info.get(out_p, (None, None))
             inn, ic = port_info.get(in_p, (None, None))
@@ -1094,6 +1102,9 @@ class Session:
                 del self.pending[k]
 
     def reconcile(self, g, granted, play=True):
+        # The control can still show the previous grant on the tick
+        # that reports the sink error. Withdraw the links immediately.
+        granted = granted and not self.speaker_failed(g)
         self._reap()
         # forget unlinks of links that are gone
         if self.unlink_sent:

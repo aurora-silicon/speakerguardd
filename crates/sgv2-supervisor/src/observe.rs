@@ -2757,6 +2757,36 @@ mod tests {
         }
     }
 
+    #[test]
+    fn speaker_start_error_blocks_grants_even_with_demand_and_a_fresh_hold_beat() {
+        use crate::kernel::Recorder;
+        use crate::supervise::{Event, Expect, Supervisor};
+
+        let mut o = Observer::new(7, 48_000, TICK);
+        let mut k = Recorder::healthy(6);
+        let mut s = Supervisor::new(Expect::new(&SN6, vec![11_890; 6], "Secondary"));
+        let mut tick = |seq, links_ok| {
+            let now = seq * TICK;
+            let report = SessionReport { links_ok, ..session(now) };
+            let obs = o.observe(&mut || now, &mut E(beat(seq, 512, now)), &mut P(PcmState::Closed), &mut S(report));
+            assert!(obs.demand && obs.pcm_closed);
+            s.tick(obs, &mut k).unwrap()
+        };
+        // The helper reports links=0 play=1 while the speaker sink is in
+        // error. No grant on the hold driver alone, even after many beats.
+        for seq in 1..=8 {
+            assert_eq!(tick(seq, false), Event::StayedReleased);
+        }
+        assert_eq!(tick(9, true), Event::StayedReleased);
+        assert_eq!(tick(10, true), Event::Granted);
+        // A start can also fail just after the grant. Release on the error
+        // report itself, before the stalled engine's heartbeat ages out.
+        let Event::Released { why } = tick(11, false) else { panic!("expected fault release") };
+        assert!(why.heartbeat_fresh && !why.links_ok && why.demand && why.pcm_closed);
+        assert_eq!(tick(12, false), Event::StayedReleased);
+        assert!(!k.held);
+    }
+
     /// Issue #416: when a short stream ends at a 512-frame quantum, PipeWire
     /// can close the speaker PCM and stop driving the engine right before the
     /// session helper reports `demand = false`, so the last beat's `mono_ns`
