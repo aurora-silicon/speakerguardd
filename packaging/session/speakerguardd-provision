@@ -40,8 +40,13 @@ manual step, before the self-check and the supervisor start.
 3. **Resolve the seat user by name**, never by a fixed uid: the name in
    provision.conf (`SGV2_SEAT_USER`), else the user of seat0's active
    session, else the last such user, else the display manager's automatic
-   login, else the only regular user. Several users and none of those: no
-   seat user yet, and the seat watcher provisions at the first login. Where
+   login, else the only regular user. Several users and none of those, or
+   no regular user at all (a fresh install before its first-run wizard): no
+   seat user yet. That is deferred, not failed: nothing is granted (no blob,
+   no configuration, no graph, as on a failure), the record says
+   "deferred", the exit status is 2 (which the unit takes as success), the
+   self-check and the supervisor are skipped for want of a configuration,
+   and the seat watcher provisions at the first login, with every check. Where
    one resolved and the login screen is on seat0, its greeter hosts the
    graph instead (below, `seat`).
 4. **Write** /etc/speakerguardd/speakerguardd.conf for the units: the
@@ -159,9 +164,17 @@ class Failed(Exception):
 
 class NoSeatUser(Failed):
     """No regular user exists or has logged in on seat0 yet (first-run setup
-    or a multi-user Mac before the first login). Still fails closed; exit 2
-    tells aurora-speaker-upgrade to retry on the first seat0 login instead of
-    recording a permanent boot refusal."""
+    or a multi-user Mac before the first login). Nothing is granted: the blob,
+    the configuration and the graph are removed as on a failure, and the
+    record says "deferred". Exit 2 (EXIT_NO_SEAT) tells aurora-speaker-upgrade
+    to retry on the first seat0 login instead of recording a permanent boot
+    refusal, and speakerguardd-provision.service takes it as a success
+    (SuccessExitStatus=2): a fresh install's first boot, before the first-run
+    wizard made a user, is the expected state, not a failed unit. With no
+    configuration the self-check and the supervisor are skipped
+    (ConditionPathExists=), and the first regular login on seat0
+    (speakerguardd-seat.path, cmd_seat) starts the supervisor, which
+    provisions again with every check."""
 
 
 EXIT_NO_SEAT = 2
@@ -815,6 +828,10 @@ def run_speakers(args, p):
         rec["reasons"].append(f"internal error: {type(e).__name__}: {e}")
     if rec["reasons"]:
         fail_closed(p, rec, rec["reasons"])
+        if no_seat and len(rec["reasons"]) == 1:
+            # Only the missing seat user (fail_closed removed everything it
+            # had to): deferred, not failed. Nothing is granted all the same.
+            rec["result"] = "deferred"
     try:
         os.makedirs(p.state, exist_ok=True)
         # Root only: the records name this Mac's unit (a hash of its serial) and its tuning's
@@ -825,12 +842,17 @@ def run_speakers(args, p):
     except OSError as e:
         log(f"writing the record: {e}")
         return 1
-    if rec["result"] != "pass":
+    if rec["result"] == "deferred":
+        log(f"deferred on {rec['board']} ({rec['kernel']}): no seat user yet; nothing is granted and the speakers stay "
+            f"at the kernel's floor until the first login on seat0 provisions speakerguardd:")
+        log("  - " + rec["reasons"][0].splitlines()[0])
+        return EXIT_NO_SEAT
+    if rec["result"] == "fail":
         log(f"FAILED on {rec['board']} ({rec['kernel']}); speakerguardd will not start and the speakers stay at the kernel's floor:")
         for r in rec["reasons"]:
             for i, line in enumerate(r.splitlines()):
                 log(("  - " if i == 0 else "    ") + line)
-        return EXIT_NO_SEAT if no_seat else 1
+        return 1
     log(f"provisioned {rec['board']}: blob {rec['params_sha256'][:12]} ({'compiled' if rec['compiled'] else 'bound'}), "
         f"seat user {rec['seat_user']} ({rec['seat_how']}), {p.conf}")
     return 0
