@@ -552,20 +552,37 @@ def v2_tuning_args(conf=None):
     return []
 
 
+def _cannot_reason(path):
+    """The cannot-run step's own detail from `speakerguardd-selfcheck verify --json`."""
+    try:
+        steps = json.loads(read_text(path) or "{}").get("steps", [])
+    except ValueError:
+        return None
+    for st in steps:
+        if isinstance(st, dict) and st.get("result") == "cannot-run" and st.get("detail"):
+            name = st.get("name")
+            return f"{name}: {st['detail']}" if name else st["detail"]
+    return None
+
+
 def selfcheck(a, mode=None):
     """SGFIX's verify: 0 pass, 1 refused, 2 cannot run, 3 error. Until
     `verify` exists: a passing record for this kernel and blob, else a full
     `run`. On a dual kernel the hardware record of this kernel is made
     first (`run --switch-interface`: reused at once when it is bound
-    already), with the speakers on the v2 lease, so verify has it. True when
-    verify left its live pilots to selfcheck_live."""
+    already), with the speakers on the v2 lease, so verify has it. On a
+    v2-only kernel the record is made when `check` finds no passing record
+    for this kernel and blob yet (a fresh install's first login, or a new
+    blob). True when verify left its live pilots to selfcheck_live."""
     p = tool("speakerguardd-selfcheck")
     if not p:
         raise Refused("speakerguardd v2 is not installed (no speakerguardd-selfcheck)")
     js = os.path.join(a.scratch, "selfcheck.json")
     os.makedirs(a.scratch, mode=0o700, exist_ok=True)
     h = run([p, "--help"])
-    if mode == "dual" and "--switch-interface" in h.stdout + h.stderr:
+    help_text = h.stdout + h.stderr
+    has_verify = bool(re.search(r"\bverify\b", help_text))
+    if mode == "dual" and "--switch-interface" in help_text:
         r = run_v2([p, "run", "--switch-interface", "--params", PARAMS, "--", *v2_tuning_args()])
         sys.stderr.write(r.stderr[-3000:])
         if r.returncode != 0:
@@ -579,10 +596,34 @@ def selfcheck(a, mode=None):
         # the switch (session_stop) starts on it.
         graph_activate()
         session_start()
+    elif mode == "v2-only" and has_verify:
+        # On a v2-only kernel a fresh install's first login (or a new blob)
+        # has no bound hardware record yet: run the silent hardware check
+        # first (stopping the seat session and any running v2 so nothing
+        # holds the PCMs or "Speaker Protection"), then activate the graph
+        # before verify. If a passing record already matches this kernel and
+        # blob, leave the running session and v2 alone and only ensure this
+        # boot's graph is generated.
+        if run_v2([p, "check", "--params", PARAMS]).returncode != 0:
+            try:
+                session_stop()
+                systemctl("stop", v2_unit())
+                r = run_v2([p, "run", "--params", PARAMS, "--", *v2_tuning_args()])
+                sys.stderr.write(r.stderr[-3000:])
+                if r.returncode != 0:
+                    raise Refused(f"the silent hardware self-check failed on this kernel (exit {r.returncode}): "
+                                  f"{NO_SWITCH}")
+                graph_activate()
+            finally:
+                session_start()
+        else:
+            graph_activate()
     early = False
-    if re.search(r"\bverify\b", h.stdout + h.stderr):
+    if has_verify:
         # speakerguardd v2 starts only after this check.
-        early = "--before-start" in h.stdout + h.stderr
+        early = "--before-start" in help_text
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(js)
         r = run_v2([p, "verify", "--params", PARAMS, "--json", js] + (["--before-start"] if early else []))
         code = r.returncode
     else:
@@ -595,6 +636,9 @@ def selfcheck(a, mode=None):
     if code == 0:
         return early
     if code == 2:
+        why = _cannot_reason(js)
+        if why:
+            raise Retry(f"the self-check cannot run now ({why}): try again later")
         raise Retry("the self-check cannot run now (a session holds the speakers, or no card): try again later")
     raise Refused(f"the speaker self-check refused this Mac (exit {code}): {NO_SWITCH}")
 
@@ -603,9 +647,14 @@ def selfcheck_live(a):
     """The whole verify, once v2 runs. True when it played its silent pilots
     (it plays none without a user session)."""
     js = os.path.join(a.scratch, "selfcheck.json")
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(js)
     r = run_v2([tool("speakerguardd-selfcheck"), "verify", "--params", PARAMS, "--json", js])
     sys.stderr.write(r.stderr[-3000:])
     if r.returncode == 2:
+        why = _cannot_reason(js)
+        if why:
+            raise Retry(f"the self-check cannot run on the running speakerguardd v2 now ({why}): try again later")
         raise Retry("the self-check cannot run on the running speakerguardd v2 now: try again later")
     if r.returncode != 0:
         raise Refused(f"the speaker self-check refused the running speakerguardd v2 (exit {r.returncode}): {NO_SWITCH}")
