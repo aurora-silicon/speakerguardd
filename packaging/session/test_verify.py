@@ -354,6 +354,28 @@ class Pilot(unittest.TestCase):
             self.assertEqual(len(payload), int(self.rate * sgsc.PILOT_S) * 2 * 4)
             self.assertFalse(any(payload))
 
+    def test_a_graph_generated_without_a_sense_node_needs_none(self):
+        # The Mac mini M2 (J473) and other units without V/I sense.
+        path = os.path.join(self.tmp.name, "pipewire", "sgv2-j414.conf")
+        with open(path) as f:
+            text = f.read()
+        with open(path, "w") as f:
+            f.write(text.replace('node.name = "sgv2.sense.j414"\n', ""))
+
+        def without_sense(top):
+            return "\n".join(line for line in top.splitlines() if "sgv2.sense" not in line) + "\n"
+
+        r, pilots = self.live([without_sense(self.top(0, 0))] * 3)
+        self.assertIn("no xrun on sgv2.speaker.j414;", str(r))
+        self.assertEqual(len(pilots), sgsc.PILOT_STARTS + 1)
+        # the speaker node is still required, and its xruns still count
+        r, _ = self.live([without_sense(self.top(0, 0)), without_sense(self.top(0, 0)), without_sense(self.top(1, 0))])
+        self.assertIsInstance(r, sgsc.wiring.Refused)
+        gone = "\n".join(line for line in without_sense(self.top(0, 0)).splitlines() if "sgv2.speaker" not in line)
+        r, pilots = self.live([gone + "\n"])
+        self.assertNotIn("no xrun", str(r))
+        self.assertEqual(pilots, [])
+
     def test_wake_grant_allowed_but_regrant_during_counted_pilots_refused(self):
         tops = [self.top(0, 0)] * 3
         result, _ = self.live(tops, grants=[3, 4, 4])

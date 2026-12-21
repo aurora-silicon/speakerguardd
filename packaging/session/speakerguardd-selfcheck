@@ -1748,7 +1748,8 @@ def verify_graph(args):
     expected = generated_graph(m, args.graph_dir)
     import gen
     n = gen.names(m)
-    nodes = {n["speaker"], n["sense"]}
+    # A unit that takes no V/I sense has no sense node in its graph (gen.py).
+    nodes = {n["speaker"]} | ({n["sense"]} & expected)
     try:
         uid = int(conf.get("SGV2_UID", ""))
     except ValueError:
