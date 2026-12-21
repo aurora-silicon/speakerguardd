@@ -468,6 +468,171 @@ class DualKernelRun(unittest.TestCase):
         self.assertIn(("iface", "Speaker Protection"), calls)
 
 
+class V2OnlyKernelRun(unittest.TestCase):
+    """cmd_run on a v2-only kernel (e.g. K114s): when no passing hardware
+    self-check record exists yet for this kernel and blob, run the silent
+    self-check (stopping the seat session and any running v2 first) and
+    activate the graph before verify; when a bound record already matches,
+    skip the hardware run and leave the running session alone."""
+
+    def names(self, calls):
+        return [c[0] if c[0] != "run" else os.path.basename(c[1][0]) + " " + c[1][1] for c in calls]
+
+    def v2_only_run(self, check_rc=1, sc_run_rc=0, verify_rc=0, verify_json=None,
+                    session_stop_ok=True, starts_at_boot=True, live_rc=0, granted=True, pilots=True):
+        import tempfile, types
+        from unittest import mock
+        from aurora_speaker_upgrade import upgrade as up
+        calls = []
+        rc = exc = switched = pconf_text = None
+        with tempfile.TemporaryDirectory() as d:
+            store = os.path.join(d, "store")
+            pconf = os.path.join(d, "provision.conf")
+            conf = os.path.join(d, "speakerguardd.conf")
+            with open(conf, "w") as f:
+                f.write("SGV2_TUNING=--bundle /b\n")
+
+            class Ident:
+                unit, board, acoustic = "u" * 64, "k114s", 49
+
+                def __init__(self, adt):
+                    pass
+
+                def matches_dt(self):
+                    return True
+
+            def run(argv, **kw):
+                if argv[-1] == "--help":
+                    return types.SimpleNamespace(
+                        returncode=0, stdout="check run verify --switch-interface deactivate --before-start", stderr=""
+                    )
+                calls.append(("run", tuple(argv)))
+                code = 0
+                if "selfcheck" in argv[0]:
+                    if argv[1:2] == ["check"]:
+                        code = check_rc
+                    elif argv[1:2] == ["run"]:
+                        code = sc_run_rc
+                    elif argv[1:2] == ["verify"]:
+                        code = verify_rc if "--before-start" in argv else live_rc
+                        js_path = argv[argv.index("--json") + 1]
+                        if "--before-start" in argv:
+                            if verify_json is not None:
+                                with open(js_path, "w") as f:
+                                    json.dump(verify_json, f)
+                        else:
+                            with open(js_path, "w") as f:
+                                json.dump({"live_pilots": pilots}, f)
+                return types.SimpleNamespace(returncode=code, stdout="", stderr="")
+
+            def stop():
+                calls.append(("session_stop",))
+                if not session_stop_ok:
+                    raise up.Refused("the seat user's audio session did not stop")
+
+            a = types.SimpleNamespace(store=store, adt=None, no_switch=False, force=False, scratch=os.path.join(d, "s"))
+            with contextlib.ExitStack() as es:
+                es.enter_context(mock.patch.object(up.collect, "Identity", Ident))
+                es.enter_context(mock.patch.object(up, "interface_mode", return_value=("v2-only", "0")))
+                es.enter_context(mock.patch.object(up, "card_identity", return_value="AppleK114"))
+                es.enter_context(mock.patch.object(up, "acquire", return_value=({}, {"source": "ipsw", "aid": "AID49"})))
+                es.enter_context(mock.patch.object(up, "digest", return_value="dg"))
+                es.enter_context(mock.patch.object(up.Store, "put_bundle", lambda self, b: None))
+                es.enter_context(mock.patch.object(up.Store, "read_bundle", lambda self: None))
+                es.enter_context(mock.patch.object(up, "PROVISION_CONF", pconf))
+                es.enter_context(mock.patch.object(up, "V2_CONF", conf))
+                es.enter_context(mock.patch.object(up, "tool", lambda name: "/x/" + name))
+                es.enter_context(mock.patch.object(up, "run", run))
+                es.enter_context(mock.patch.object(up, "older_stop", lambda: calls.append(("older_stop",))))
+                es.enter_context(mock.patch.object(up, "session_stop", stop))
+                es.enter_context(mock.patch.object(up, "session_start", lambda: calls.append(("session_start",))))
+                es.enter_context(mock.patch.object(up, "interface_set", lambda card, v: calls.append(("iface", v))))
+                es.enter_context(mock.patch.object(up, "starts_at_boot", lambda u: starts_at_boot))
+                es.enter_context(mock.patch.object(
+                    up, "systemctl",
+                    lambda *x: calls.append(("systemctl",) + x) or types.SimpleNamespace(returncode=0, stdout="", stderr=""),
+                ))
+                es.enter_context(mock.patch.object(up, "v2_unit", return_value="speakerguardd-v2.service"))
+                es.enter_context(mock.patch.object(up, "say", lambda m: None))
+                es.enter_context(mock.patch.object(
+                    up, "wait_v2", lambda played: calls.append(("wait_v2", played)) or granted or not played
+                ))
+                try:
+                    rc = "ok" if up.cmd_run(a) == up.EXIT_OK else "other"
+                except up.Refused as e:
+                    rc, exc = "refused", e
+                except up.Retry as e:
+                    rc, exc = "retry", e
+                switched = bool(up.Store(store).state().get("switched"))
+                pconf_text = up.read_text(pconf)
+        return calls, rc, exc, switched, pconf_text
+
+    def test_first_try_runs_selfcheck_activates_graph_and_verifies(self):
+        calls, rc, exc, switched, pconf_text = self.v2_only_run(check_rc=1)
+        self.assertEqual((rc, exc, switched), ("ok", None, True))
+        self.assertIsNotNone(pconf_text)
+        names = self.names(calls)
+        i = names.index
+        self.assertNotIn("older_stop", names)
+        self.assertNotIn("iface", names)
+        self.assertLess(i("speakerguardd-provision run"), i("speakerguardd-selfcheck check"))
+        self.assertLess(i("speakerguardd-selfcheck check"), i("session_stop"))
+        self.assertLess(i("session_stop"), calls.index(("systemctl", "stop", "speakerguardd-v2.service")))
+        self.assertLess(calls.index(("systemctl", "stop", "speakerguardd-v2.service")), i("speakerguardd-selfcheck run"))
+        self.assertLess(i("speakerguardd-selfcheck run"), i("speakerguardd-provision activate"))
+        self.assertLess(i("speakerguardd-provision activate"), i("session_start"))
+        self.assertLess(i("session_start"), i("speakerguardd-selfcheck verify"))
+        sc = [c[1] for c in calls if c[0] == "run" and c[1][1:2] == ("run",) and "selfcheck" in c[1][0]][0]
+        self.assertNotIn("--switch-interface", sc)
+        self.assertEqual(sc[-2:], ("--bundle", "/b"))
+        verifies = [n for n, name in enumerate(names) if name == "speakerguardd-selfcheck verify"]
+        self.assertEqual(len(verifies), 2)
+        self.assertIn("--before-start", calls[verifies[0]][1])
+        self.assertNotIn("--before-start", calls[verifies[1]][1])
+        self.assertLess(calls.index(("systemctl", "restart", "speakerguardd-v2.service")), verifies[1])
+
+    def test_existing_bound_record_skips_run_and_keeps_session(self):
+        calls, rc, exc, switched, _ = self.v2_only_run(check_rc=0)
+        self.assertEqual((rc, exc, switched), ("ok", None, True))
+        names = self.names(calls)
+        self.assertNotIn("session_stop", names)
+        self.assertNotIn("session_start", names)
+        self.assertNotIn(("systemctl", "stop", "speakerguardd-v2.service"), calls)
+        self.assertNotIn("speakerguardd-selfcheck run", names)
+        self.assertLess(names.index("speakerguardd-provision activate"), names.index("speakerguardd-selfcheck verify"))
+
+    def test_failed_selfcheck_run_restarts_session_and_returns_to_floor(self):
+        calls, rc, exc, switched, pconf_text = self.v2_only_run(check_rc=1, sc_run_rc=1)
+        self.assertEqual((rc, switched), ("refused", False))
+        self.assertIsNone(pconf_text)
+        names = self.names(calls)
+        self.assertNotIn("speakerguardd-selfcheck verify", names)
+        self.assertLess(names.index("speakerguardd-selfcheck run"), names.index("session_start"))
+        self.assertLess(names.index("session_start"), calls.index(("systemctl", "restart", "speakerguardd-v2.service")))
+
+    def test_session_stop_failure_refuses_without_stopping_v2_or_running_selfcheck(self):
+        calls, rc, exc, switched, pconf_text = self.v2_only_run(check_rc=1, session_stop_ok=False)
+        self.assertEqual((rc, switched), ("refused", False))
+        self.assertIsNone(pconf_text)
+        names = self.names(calls)
+        self.assertNotIn(("systemctl", "stop", "speakerguardd-v2.service"), calls)
+        self.assertNotIn("speakerguardd-selfcheck run", names)
+        self.assertIn("session_start", names)
+
+    def test_verify_cannot_run_reports_actual_step_reason(self):
+        report = {
+            "result": "cannot-run",
+            "steps": [
+                {"name": "kernel", "result": "pass", "detail": "AppleK114: v2 interface only"},
+                {"name": "graph", "result": "cannot-run", "detail": "pw-top could not read the speaker graph (exit 1)"},
+            ],
+        }
+        _, rc, exc, switched, _ = self.v2_only_run(check_rc=0, verify_rc=2, verify_json=report)
+        self.assertEqual((rc, switched), ("retry", False))
+        self.assertIn("graph: pw-top could not read the speaker graph (exit 1)", str(exc))
+        self.assertNotIn("a session holds the speakers", str(exc))
+
+
 class BootRefusalRecord(unittest.TestCase):
     """The boot unit does not redo a refusal at every boot: same unit, kernel
     and speakerguardd -> skipped (exit 0); a by-hand run, or any change of
