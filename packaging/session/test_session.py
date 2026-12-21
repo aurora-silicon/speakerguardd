@@ -447,6 +447,249 @@ class VoicingVolume(unittest.TestCase):
         self.assertEqual(self.ran, [])
 
 
+class DefaultSink(unittest.TestCase):
+    """The voicing sink becomes the chosen default sink when nothing usable
+    is chosen (7); internal nodes are never selectable sinks."""
+
+    def setUp(self):
+        import tempfile
+
+        self.tmp = tempfile.TemporaryDirectory()
+        self.old_env = os.environ.get("XDG_STATE_HOME")
+        os.environ["XDG_STATE_HOME"] = self.tmp.name
+        self.ran = []
+        ran = self.ran
+
+        class P:
+            def __init__(self, argv):
+                ran.append(argv)
+
+            def poll(self):
+                return 0
+
+        self.orig = sgs.subprocess.Popen
+        sgs.subprocess.Popen = lambda argv, **kw: P(argv)
+
+    def tearDown(self):
+        sgs.subprocess.Popen = self.orig
+        if self.old_env is None:
+            os.environ.pop("XDG_STATE_HOME", None)
+        else:
+            os.environ["XDG_STATE_HOME"] = self.old_env
+        self.tmp.cleanup()
+
+    M = "j616"
+
+    def graph(self, configured=None, voicing=True, ports=True):
+        g, _, _ = build(self.M)
+        s = sgs.Session(self.M, MACHINES[self.M])
+        s.cli = None
+        if voicing:
+            nid = g.node(f"sgv2.voicing.{self.M}")
+            g.objs[nid]["info"]["props"]["media.class"] = "Audio/Sink"
+            if ports:
+                g.port(nid, "in", "FL")
+                g.port(nid, "in", "FR")
+        self.meta(g, configured)
+        return g, s
+
+    @staticmethod
+    def meta(g, configured):
+        entries = [{"subject": 0, "key": "default.audio.source", "type": "Spa:String:JSON",
+                    "value": {"name": "sgv2.mic.j616"}}]
+        if configured is not None:
+            entries.append({"subject": 0, "key": "default.configured.audio.sink", "type": "Spa:String:JSON",
+                            "value": {"name": configured}})
+        g.objs[90] = {"id": 90, "type": "PipeWire:Interface:Metadata",
+                      "props": {"metadata.name": "default"}, "metadata": entries}
+
+    def asked(self):
+        return [a for a in self.ran if a[:1] == ["pw-metadata"]]
+
+    def expect_asked(self, g, s, now=5.0):
+        self.assertIsNone(s.keep_default_sink(g, 0.0))  # first seen: grace
+        self.assertEqual(s.keep_default_sink(g, now), "default")
+        self.assertEqual(self.asked()[-1], ["pw-metadata", "-n", "default", "0", "default.configured.audio.sink",
+                                            '{"name": "sgv2.voicing.j616"}', "Spa:String:JSON"])
+
+    def expect_left(self, g, s):
+        self.assertIsNone(s.keep_default_sink(g, 0.0))
+        self.assertIsNone(s.keep_default_sink(g, 10.0))
+        self.assertEqual(self.asked(), [])
+
+    def test_the_debian_case_raw_speakers_chosen_before_v2(self):
+        # chosen before v2 took over: the raw speaker PCM, whose name the
+        # protect stage's input now has (an internal sink)
+        g, s = self.graph("alsa_output.platform-sound.RawSpeakers")
+        protect = g.node_id(sgs.PROTECT_INPUT)
+        g.objs[protect]["info"]["props"]["media.class"] = "Audio/Sink/Internal"
+        self.expect_asked(g, s)
+
+    def test_a_replaced_speaker_path_that_is_gone(self):
+        for name in ("alsa_output.platform-sound.RawSpeakers",
+                     "alsa_output.platform-sound.HiFi__Speaker__sink",
+                     "audio_effect.j616-convolver", "audio_effect.j616-macos-dsp",
+                     "sgv2.hold.j616", "sgv2.speaker.j616"):
+            with self.subTest(name=name):
+                self.ran.clear()
+                g, s = self.graph(name)
+                self.expect_asked(g, s)
+
+    def test_a_chosen_internal_node_is_not_a_sink(self):
+        g, s = self.graph("some.filter.input")
+        nid = g.node("some.filter.input")
+        g.objs[nid]["info"]["props"]["media.class"] = "Audio/Sink/Internal"
+        self.expect_asked(g, s)
+
+    def test_nothing_chosen_on_first_provisioning(self):
+        g, s = self.graph(None)
+        self.expect_asked(g, s)
+        # it shows up: remembered, never asked again
+        self.meta(g, "sgv2.voicing.j616")
+        self.assertIsNone(s.keep_default_sink(g, 20.0))
+        self.assertTrue(os.path.exists(s.default_file))
+        # the user clears the choice later: left so
+        self.meta(g, None)
+        self.assertIsNone(s.keep_default_sink(g, 40.0))
+        self.assertEqual(len(self.asked()), 1)
+        # also for the next session of the same user
+        g2, s2 = self.graph(None)
+        self.ran.clear()
+        self.expect_left(g2, s2)
+
+    def test_a_user_choice_is_left_alone_present_or_not(self):
+        for name in ("alsa_output.platform-audio-controller-1.HiFi__HDMI1__sink",
+                     "bluez_output.00_11_22_33_44_55.1",
+                     "alsa_output.platform-sound-jack.HiFi__Headphones__sink",
+                     "alsa_output.usb-DisplayLink_Plugable_UD-ULTC4K-02.iec958-stereo"):
+            with self.subTest(name=name):
+                self.ran.clear()
+                g, s = self.graph(name)
+                if "HDMI" in name:
+                    nid = g.node(name)
+                    g.objs[nid]["info"]["props"]["media.class"] = "Audio/Sink"
+                self.expect_left(g, s)
+
+    def test_already_the_voicing(self):
+        g, s = self.graph("sgv2.voicing.j616")
+        self.expect_left(g, s)
+        self.assertTrue(os.path.exists(s.default_file))
+
+    def test_waits_for_the_sink_and_its_ports_and_the_grace(self):
+        g, s = self.graph("alsa_output.platform-sound.RawSpeakers", voicing=False)
+        self.assertIsNone(s.keep_default_sink(g, 10.0))
+        g, s = self.graph("alsa_output.platform-sound.RawSpeakers", ports=False)
+        self.assertIsNone(s.keep_default_sink(g, 0.0))
+        self.assertIsNone(s.keep_default_sink(g, 10.0))
+        self.assertEqual(self.asked(), [])
+        g, s = self.graph("alsa_output.platform-sound.RawSpeakers")
+        self.assertIsNone(s.keep_default_sink(g, 0.0))
+        self.assertIsNone(s.keep_default_sink(g, sgs.DEFAULT_GRACE_S - 0.1))
+        self.assertEqual(s.keep_default_sink(g, sgs.DEFAULT_GRACE_S), "default")
+
+    def test_retries_at_most_every_retry_period(self):
+        g, s = self.graph(None)
+        self.expect_asked(g, s, now=5.0)
+        s.pending.clear()
+        self.assertIsNone(s.keep_default_sink(g, 5.0 + sgs.DEFAULT_RETRY_S - 0.1))
+        self.assertEqual(s.keep_default_sink(g, 5.0 + sgs.DEFAULT_RETRY_S), "default")
+        self.assertEqual(len(self.asked()), 2)
+
+    def test_no_default_metadata_yet_counts_as_nothing_chosen(self):
+        g, s = self.graph(None)
+        del g.objs[90]
+        self.expect_asked(g, s)
+
+    def test_metadata_from_the_monitor(self):
+        # pw-dump --monitor: the first dump lists every entry, an update only
+        # what changed, a null value removes the entry
+        g = FakeGraph()
+        g._metadata({"id": 35, "type": "PipeWire:Interface:Metadata", "props": {"metadata.name": "default"},
+                     "metadata": [{"subject": 0, "key": "default.configured.audio.sink",
+                                   "type": "Spa:String:JSON", "value": {"name": "a"}},
+                                  {"subject": 0, "key": "default.audio.sink",
+                                   "type": "Spa:String:JSON", "value": {"name": "a"}}]})
+        self.assertEqual(g.metadata("default", "default.configured.audio.sink"), {"name": "a"})
+        g._metadata({"id": 35, "type": "PipeWire:Interface:Metadata", "props": {"metadata.name": "default"},
+                     "metadata": [{"subject": 0, "key": "default.configured.audio.sink",
+                                   "type": "Spa:String:JSON", "value": {"name": "b"}}]})
+        self.assertEqual(g.metadata("default", "default.configured.audio.sink"), {"name": "b"})
+        self.assertEqual(g.metadata("default", "default.audio.sink"), {"name": "a"})
+        g._metadata({"id": 35, "metadata": [{"subject": 0, "key": "default.audio.sink", "value": None}]})
+        self.assertIsNone(g.metadata("default", "default.audio.sink"))
+        self.assertIsNone(g.metadata("settings", "default.audio.sink"))
+
+    def test_pump_keeps_metadata_objects(self):
+        # a Metadata object has no "info": it must not be taken for a removal
+        r, w = os.pipe()
+        g = sgs.Graph.__new__(sgs.Graph)
+
+        class Proc:
+            stdout = os.fdopen(r, "rb")
+
+        g.proc = Proc()
+        os.set_blocking(r, False)
+        g.buf, g.dec, g.objs, g.gen, g._memo = "", json.JSONDecoder(), {}, 0, {}
+        first = [{"id": 35, "type": "PipeWire:Interface:Metadata", "version": 3,
+                  "props": {"metadata.name": "default"},
+                  "metadata": [{"subject": 0, "key": "default.configured.audio.sink",
+                                "type": "Spa:String:JSON", "value": {"name": "x.y"}}]},
+                 {"id": 50, "type": "PipeWire:Interface:Node", "info": {"props": {"node.name": "n"}}}]
+        os.write(w, json.dumps(first).encode())
+        g.pump(0.5)
+        self.assertEqual(g.metadata("default", "default.configured.audio.sink"), {"name": "x.y"})
+        os.write(w, json.dumps([{"id": 50, "info": None}]).encode())
+        g.pump(0.5)
+        self.assertNotIn(50, g.objs)
+        self.assertEqual(g.metadata("default", "default.configured.audio.sink"), {"name": "x.y"})
+        os.close(w)
+        Proc.stdout.close()
+
+
+class InternalNodesNotSelectable(unittest.TestCase):
+    """Every node of the generated speaker graph but the voicing sink is
+    Audio/Sink/Internal, Audio/Source/Internal or a stream: WirePlumber never
+    offers it as a default (its candidates are Audio/Sink and Audio/Duplex)
+    and PulseAudio clients never list it. The voicing is the one Audio/Sink,
+    at priority.session 1000, above every internal speaker node (0)."""
+
+    SELECTABLE = ("Audio/Sink", "Audio/Duplex", "Audio/Source", "Audio/Source/Virtual")
+
+    @staticmethod
+    def nodes(text):
+        """{node.name: (media.class, priority.session)} of the conf's nodes:
+        each node.name with the properties up to the next node.name."""
+        out = {}
+        parts = re.split(r'(?=\bnode\.name\s*=)', text)
+        for blk in parts[1:]:
+            name = re.match(r'node\.name\s*=\s*"([^"]+)"', blk)
+            cls = re.search(r'media\.class\s*=\s*"?([A-Za-z/]+)"?', blk)
+            prio = re.search(r"priority\.session\s*=\s*(\d+)", blk)
+            if name:
+                out[name.group(1)] = (cls.group(1) if cls else None, int(prio.group(1)) if prio else None)
+        return out
+
+    def test_only_the_voicing_is_a_selectable_speaker_sink(self):
+        for m in MACHINES:
+            for pre in (True, False):
+                with self.subTest(m=m, voicing_pre=pre):
+                    nodes = self.nodes(gen.pipewire_conf(m, *voiced(m), voicing_pre=pre))
+                    for internal in (f"sgv2.speaker.{m}", f"sgv2.hold.{m}", sgs.PROTECT_INPUT):
+                        self.assertIn(internal, nodes)
+                        cls, prio = nodes[internal]
+                        self.assertTrue(cls and cls.endswith("/Internal"), f"{internal}: {cls}")
+                        self.assertNotIn(cls, self.SELECTABLE)
+                        self.assertEqual(prio, 0, f"{internal} priority.session")
+                    sense = nodes.get(f"sgv2.sense.{m}")
+                    if sense is not None:
+                        self.assertEqual(sense[0], "Audio/Source/Internal")
+                    voicing = f"sgv2.voicing.{m}"
+                    if pre:
+                        self.assertEqual(nodes[voicing], ("Audio/Sink", 1000))
+                    sinks = [n for n, (cls, _) in nodes.items() if cls in self.SELECTABLE]
+                    self.assertEqual(sinks, [voicing] if pre else [])
+
+
 class Stop(unittest.TestCase):
     def test_stopping_unlinks_the_amps_and_the_sense_within_its_bound(self):
         import time
