@@ -727,11 +727,12 @@ def v2_unit():
 
 def older_units():
     """The older speaker daemons' units, where a distribution still has them
-    (speakersafetyd, speakerguardd 0.1). Only ever stopped, never started:
-    on a dual kernel one of them may hold the volume lock and the sense PCM
-    the switch needs."""
+    (speakersafetyd, speakerguardd 0.1 and its K114 build). Only ever
+    stopped, never started: on a dual kernel one of them may hold the volume
+    lock and the sense PCM the switch needs. Listed by name: v2's own units
+    share the speakerguardd prefix."""
     v2 = v2_unit()
-    return [u for u in ("speakersafetyd.service", "speakerguardd.service") if u != v2]
+    return [u for u in ("speakersafetyd.service", "speakerguardd.service", "speakerguardd-k114.service") if u != v2]
 
 
 def graph_unit():
