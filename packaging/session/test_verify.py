@@ -301,7 +301,7 @@ class Pilot(unittest.TestCase):
         self.rate = 44100
         with open(self.params, "wb") as f:
             f.write(b"SGV2PRM\0" + bytes(16) + self.rate.to_bytes(4, "little"))
-        self.args = mock.Mock(graph_dir=self.tmp.name, conf=None, params=self.params)
+        self.args = mock.Mock(graph_dir=self.tmp.name, conf=None, params=self.params, before_start=False)
         self.refused = 0
         self.grants = 0
         self.core = json.dumps([{"info": {"props": {"application.process.id": 4242}}}])
@@ -375,6 +375,23 @@ class Pilot(unittest.TestCase):
         r, pilots = self.live([gone + "\n"])
         self.assertNotIn("no xrun", str(r))
         self.assertEqual(pilots, [])
+
+    def test_before_start_checks_the_graph_without_a_pilot(self):
+        # aurora-speaker-upgrade verifies before it starts speakerguardd v2:
+        # the kernel has granted nothing in this boot.
+        with self.assertRaisesRegex(sgsc.Cannot, "grant history"):
+            self.live([self.top(0, 0)] * 3, grants=[None, None])
+        self.args.before_start = True
+        r, pilots = self.live([self.top(0, 0)], grants=[None])
+        self.assertIn("no live pilot", str(r))
+        self.assertEqual(pilots, [])
+        # a graph that did not load, has xruns or is not real-time still refuses
+        for top in (self.top(0, 0, missing=("sgv2.voicing.j414",)), self.top(1, 0)):
+            r, _ = self.live([top], grants=[None])
+            self.assertIsInstance(r, sgsc.wiring.Refused)
+        self.policy.return_value = os.SCHED_OTHER
+        r, _ = self.live([self.top(0, 0)], grants=[None])
+        self.assertIsInstance(r, sgsc.wiring.Refused)
 
     def test_wake_grant_allowed_but_regrant_during_counted_pilots_refused(self):
         tops = [self.top(0, 0)] * 3

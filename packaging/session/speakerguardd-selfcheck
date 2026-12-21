@@ -1782,6 +1782,11 @@ def verify_graph(args):
     if not 0 < size <= PILOT_MAX_BYTES:
         raise wiring.Refused(f"the parameter rate {rate} Hz gives an invalid pilot payload size")
     loop = speaker_loop(uid)
+    if args.before_start:
+        # The kernel grants the speakers only to a running supervisor, so a
+        # pilot could prove nothing yet.
+        return (f"{QUANTUM}-frame quantum locked; every configured node loaded; real-time speaker loop; "
+                "speakerguardd v2 not started yet: no live pilot")
     zeros = bytes(size)
     # the first pilot wakes the path (if it is powered down); the counted
     # starts follow it while the amps stay up
@@ -1898,6 +1903,8 @@ def main():
     ap.add_argument("--json", help="verify: write the result here")
     ap.add_argument("--attestations", help="verify: the macOS parity attestations (default: the packaged parity.json)")
     ap.add_argument("--graph-dir", default="/run/speakerguardd-graph", help="verify: the generated graph")
+    ap.add_argument("--before-start", action="store_true",
+                    help="verify: speakerguardd v2 is not started yet (the upgrade); check the loaded graph without the silent pilots")
     ap.add_argument("--conf", default=None,
                     help="verify: the units' environment file (default /etc/speakerguardd/speakerguardd.conf; "
                          "aurora-speaker-upgrade --check passes its private root's)")

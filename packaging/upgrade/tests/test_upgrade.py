@@ -272,6 +272,8 @@ class DualKernelRun(unittest.TestCase):
         self.assertLess(i("session_stop"), i("iface"))
         self.assertLess(i("speakerguardd-provision activate"), i("session_start"))
         self.assertLess(i("session_start"), i("speakerguardd-selfcheck verify"))
+        # v2 starts only afterwards, so verify is told not to expect it
+        self.assertIn("--before-start", calls[i("speakerguardd-selfcheck verify")][1])
         self.assertEqual(names.count("session_stop"), 1)
         self.assertEqual(names.count("session_start"), 1)
 
@@ -351,7 +353,7 @@ class DualKernelRun(unittest.TestCase):
 
             def run(argv, **kw):
                 if argv[-1] == "--help":
-                    return types.SimpleNamespace(returncode=0, stdout="run verify --switch-interface deactivate", stderr="")
+                    return types.SimpleNamespace(returncode=0, stdout="run verify --switch-interface deactivate --before-start", stderr="")
                 calls.append(("run", tuple(argv)))
                 code = verify_rc if argv[1:2] == ["verify"] else 0
                 return types.SimpleNamespace(returncode=code, stdout="", stderr="")

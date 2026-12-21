@@ -579,7 +579,9 @@ def selfcheck(a, mode=None):
         graph_activate()
         session_start()
     if re.search(r"\bverify\b", h.stdout + h.stderr):
-        r = run_v2([p, "verify", "--params", PARAMS, "--json", js])
+        # speakerguardd v2 starts only after this check.
+        early = ["--before-start"] if "--before-start" in h.stdout + h.stderr else []
+        r = run_v2([p, "verify", "--params", PARAMS, "--json", js, *early])
         code = r.returncode
     else:
         r = run_v2([p, "check", "--params", PARAMS])
