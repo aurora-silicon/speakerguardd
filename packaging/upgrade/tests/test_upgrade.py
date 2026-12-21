@@ -991,7 +991,14 @@ class NoOlderDaemon(unittest.TestCase):
         with mock.patch.object(up, "systemctl", lambda *a: calls.append(a) or types.SimpleNamespace(returncode=0)), \
                 mock.patch.object(up, "v2_unit", return_value="speakerguardd-v2.service"):
             up.older_stop()
-        self.assertEqual(calls, [("stop", "speakersafetyd.service"), ("stop", "speakerguardd.service")])
+        self.assertEqual(calls, [("stop", "speakersafetyd.service"), ("stop", "speakerguardd.service"),
+                                 ("stop", "speakerguardd-k114.service")])
+
+    def test_older_stop_keeps_the_v2_unit(self):
+        from unittest import mock
+        from aurora_speaker_upgrade import upgrade as up
+        with mock.patch.object(up, "v2_unit", return_value="speakerguardd.service"):
+            self.assertEqual(up.older_units(), ["speakersafetyd.service", "speakerguardd-k114.service"])
 
 
 class CheckKeepsTheInterface(unittest.TestCase):
