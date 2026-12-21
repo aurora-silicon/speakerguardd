@@ -557,7 +557,8 @@ def selfcheck(a, mode=None):
     `verify` exists: a passing record for this kernel and blob, else a full
     `run`. On a dual kernel the hardware record of this kernel is made
     first (`run --switch-interface`: reused at once when it is bound
-    already), with the speakers on the v2 lease, so verify has it."""
+    already), with the speakers on the v2 lease, so verify has it. True when
+    verify left its live pilots to selfcheck_live."""
     p = tool("speakerguardd-selfcheck")
     if not p:
         raise Refused("speakerguardd v2 is not installed (no speakerguardd-selfcheck)")
@@ -578,8 +579,11 @@ def selfcheck(a, mode=None):
         # the switch (session_stop) starts on it.
         graph_activate()
         session_start()
+    early = False
     if re.search(r"\bverify\b", h.stdout + h.stderr):
-        r = run_v2([p, "verify", "--params", PARAMS, "--json", js])
+        # speakerguardd v2 starts only after this check.
+        early = "--before-start" in h.stdout + h.stderr
+        r = run_v2([p, "verify", "--params", PARAMS, "--json", js] + (["--before-start"] if early else []))
         code = r.returncode
     else:
         r = run_v2([p, "check", "--params", PARAMS])
@@ -589,10 +593,23 @@ def selfcheck(a, mode=None):
             code = 0 if r.returncode == 0 else 1
     sys.stderr.write(r.stderr[-3000:])
     if code == 0:
-        return
+        return early
     if code == 2:
         raise Retry("the self-check cannot run now (a session holds the speakers, or no card): try again later")
     raise Refused(f"the speaker self-check refused this Mac (exit {code}): {NO_SWITCH}")
+
+
+def selfcheck_live(a):
+    """The whole verify, once v2 runs. True when it played its silent pilots
+    (it plays none without a user session)."""
+    js = os.path.join(a.scratch, "selfcheck.json")
+    r = run_v2([tool("speakerguardd-selfcheck"), "verify", "--params", PARAMS, "--json", js])
+    sys.stderr.write(r.stderr[-3000:])
+    if r.returncode == 2:
+        raise Retry("the self-check cannot run on the running speakerguardd v2 now: try again later")
+    if r.returncode != 0:
+        raise Refused(f"the speaker self-check refused the running speakerguardd v2 (exit {r.returncode}): {NO_SWITCH}")
+    return json.loads(read_text(js))["live_pilots"]
 
 
 # --- the kernel interlock (SGUP-KI) -------------------------------------------
@@ -795,16 +812,21 @@ def older_stop():
         systemctl("stop", u)
 
 
-def wait_v2_granted(since, wait=GRANT_WAIT_S):
+def wait_v2(played, wait=GRANT_WAIT_S):
+    """v2 runs and, once something played, its log of this start says it had
+    the speakers. An idle v2 may say nothing, and the kernel also logs the
+    self-check's own grant."""
+    unit = v2_unit()
     end = time.monotonic() + wait
     while time.monotonic() < end:
-        if systemctl("is-active", "-q", v2_unit()).returncode == 0:
-            k = run(["journalctl", "-k", "--since", since, "--no-pager", "-o", "cat"])
-            u = run(["journalctl", "-u", v2_unit(), "--since", since, "--no-pager", "-o", "cat"])
-            # with nothing playing the supervisor only reports that it
-            # would grant ("protection ready"): it grants while a stream plays
-            if re.search(r"protection granted|protection ready|granted", k.stdout + u.stdout, re.I):
+        if systemctl("is-active", "-q", unit).returncode == 0:
+            if not played:
                 return True
+            start = systemctl("show", "-p", "InvocationID", "--value", unit).stdout.strip()
+            if start:
+                r = run(["journalctl", f"_SYSTEMD_INVOCATION_ID={start}", "--no-pager", "-o", "cat"])
+                if re.search(r"^protection granted$", r.stdout, re.M):
+                    return True
         time.sleep(0.5)
     return False
 
@@ -1060,7 +1082,6 @@ def _cmd_run(a):
                       "and the kernel's own limit holds the speakers (the bundle is stored; run again on a newer kernel)")
     for attempt in range(2):
         write_file(PROVISION_CONF, provision_conf_with(read_text(PROVISION_CONF), store.bundle))
-        since = time.strftime("%Y-%m-%d %H:%M:%S")
         try:
             if mode == "dual":
                 older_stop()
@@ -1077,7 +1098,7 @@ def _cmd_run(a):
                 # speakerguardd's ExecStartPre switches it again when the
                 # supervisor starts.
                 interface_set(card, IF_V2)
-            selfcheck(a, mode)
+            live_owed = selfcheck(a, mode)
             break
         except NoSeatUser:
             back_to_floor(store, state, mode, card)
@@ -1101,10 +1122,14 @@ def _cmd_run(a):
     systemctl("daemon-reload")
     systemctl("reset-failed", v2_unit())
     r = systemctl("restart", v2_unit())
-    if r.returncode != 0 or not wait_v2_granted(since):
+    try:
+        # The pilots first: with nothing playing v2 has nothing to grant.
+        if r.returncode != 0 or not wait_v2(False) or not wait_v2(live_owed and selfcheck_live(a)):
+            raise Refused(f"speakerguardd v2 did not take the speakers within {GRANT_WAIT_S} s: {NO_SWITCH}")
+    except (Refused, Retry):
         back_to_floor(store, state, mode, card)
         clear_seat_pending(getattr(a, "seat_pending", None))
-        raise Refused(f"speakerguardd v2 did not take the speakers within {GRANT_WAIT_S} s: {NO_SWITCH}")
+        raise
     clear_seat_pending(getattr(a, "seat_pending", None))
     clear_notice(getattr(a, "notice", None))
     say(f"done: speakerguardd v2 owns the speakers ({prov.get('aid')}, macOS {prov.get('macos_build')}, "

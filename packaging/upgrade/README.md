@@ -77,7 +77,9 @@ boot starts it again wherever the gate qualifies the board.
 3. **Compile and self-check.** speakerguardd v2 compiles the bundle. Its
    self-check (`speakerguardd-selfcheck verify`) then proves the result
    silently. Exit 0 lets the switch go ahead, 1 refuses it, 2 means retry
-   later, and 3 is treated as a refusal.
+   later, and 3 is treated as a refusal. The live silent pilots need v2
+   running, so the whole check runs again right after the switch; if it does
+   not pass, the switch is undone.
 4. **Switch, only on a pass.** On kernels with the interlock, the tool
    writes "Speaker Protection" to the kernel's "Speaker Protection
    Interface" control. Its setting lives in
