@@ -369,7 +369,11 @@ def main():
     ap.add_argument("--dt", default=DT)
     ap.add_argument("--state", default="/var/lib/speakerguardd")
     ap.add_argument("--tuning-cli", default="aurora-speaker-tuning")
-    ap.add_argument("--wait", type=float, default=15.0, help="seconds to wait for the speaker card")
+    # Login waits for this (speakerguardd-provision.service comes before
+    # systemd-user-sessions.service). The card is normally there within about a
+    # second; waiting longer only delays the login screen of a Mac whose card
+    # is not coming.
+    ap.add_argument("--wait", type=float, default=5.0, help="seconds to wait for the speaker card")
     ap.add_argument("--setting", default=UPGRADE_SETTING, help="the upgrade's persistent interface choice")
     ap.add_argument("--seat-pending", default=SEAT_PENDING,
                     help="marker written by aurora-speaker-upgrade while waiting for the first seat0 user")

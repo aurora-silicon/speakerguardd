@@ -3941,6 +3941,21 @@ class Microphone(Base):
         self.assertNotIn("mic-compile", self.calls())
         self.assertEqual(prov.read_kv(self.p.bind)["result"], "pass")
 
+    def test_the_card_wait_is_not_spent_twice_before_login(self):
+        # The gate has waited for a speaker card that is still missing, so the
+        # microphone step looks once; with the speaker card there it waits.
+        waits = []
+
+        def find(desc, wait, proc):
+            waits.append(wait)
+            raise prov.Absent("no microphone capture PCM")
+
+        self.patch(prov, "find_mic_pcm", find)
+        for live, wait in (((0, "AppleJ316"), 5.0), (None, 0)):
+            self.patch(prov.wiring, "live_card", lambda *a, live=live, **kw: live)
+            self.assertEqual(prov.cmd_mic(self.args("mic", card_wait=5.0, force=True), self.p), 0)
+            self.assertEqual(waits.pop(), wait)
+
     def test_a_standard_card_hides_the_lpmic(self):
         # the standard card (Apple<chassis>Mic): HQAI on 0, LPMic on 1; the
         # LPMic stays a kernel device: no node of sgv2's, WirePlumber's off

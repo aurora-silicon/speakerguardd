@@ -910,6 +910,16 @@ def mic_check(blob, args):
         return {"result": "refused", "detail": f"the microphone check did not answer ({e})"}
 
 
+def speaker_card_missing(dt, proc, sysfs="/sys/class/sound"):
+    """Whether the device tree describes a speaker card that is not
+    registered. By the microphone step the gate, or provisioning itself, has
+    already waited for that card."""
+    try:
+        return wiring.live_card(machine_of(dt)[2], dt, sysfs, proc) is None
+    except (Failed, wiring.Refused):
+        return False
+
+
 def find_mic_pcm(desc, wait, proc):
     """`desc` on the running card, waiting up to `wait` seconds for the
     card as find_card does for the speakers': the card's name (the standard
@@ -1039,7 +1049,9 @@ def mic_step(args, p):
             raise Failed("tuning provenance must name this board and this Mac's unit, extracted from its own macOS")
         rec.update(bundle_digest=ident["digest"], macos_build=ident["macos_build"], source=ident.get("source", src),
                    compiler=f"{ident.get('reader')}:{sha256_file(cli)[:16]}")
-        desc = find_mic_pcm(desc, args.card_wait, p.proc_asound)
+        # With no speaker card either, this boot's wait is spent: look once.
+        wait = 0 if speaker_card_missing(args.dt, p.proc_asound) else args.card_wait
+        desc = find_mic_pcm(desc, wait, p.proc_asound)
         rec.update(card=desc["card"], dev=desc["dev"], channels=desc["channels"], rate=desc["rate"],
                    lpmic_dev=desc["lpmic_dev"])
         old = read_kv(p.mic_bind)
@@ -2728,7 +2740,8 @@ def main():
     ap.add_argument("--tuning-cli", default="aurora-speaker-tuning")
     ap.add_argument("--dt", default=DT)
     ap.add_argument("--etc", default="/etc", help="where login.defs and the display managers' files are")
-    ap.add_argument("--card-wait", type=float, default=20.0)
+    # Before login, like the gate's --wait: see there.
+    ap.add_argument("--card-wait", type=float, default=5.0)
     args = ap.parse_args()
     p = Paths(args.root)
     return {"run": cmd_run, "mic": cmd_mic, "activate": cmd_activate, "deactivate": cmd_deactivate, "seat": cmd_seat, "graph-user": cmd_graph_user,
