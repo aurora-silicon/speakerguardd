@@ -385,6 +385,7 @@ class Pilot(unittest.TestCase):
         r, pilots = self.live([self.top(0, 0)], grants=[None])
         self.assertIn("no live pilot", str(r))
         self.assertEqual(pilots, [])
+        self.assertIsNot(self.args.live_pilots, True)
         # a graph that did not load, has xruns or is not real-time still refuses
         for top in (self.top(0, 0, missing=("sgv2.voicing.j414",)), self.top(1, 0)):
             r, _ = self.live([top], grants=[None])
@@ -397,6 +398,7 @@ class Pilot(unittest.TestCase):
         tops = [self.top(0, 0)] * 3
         result, _ = self.live(tops, grants=[3, 4, 4])
         self.assertIn("no xrun", result)
+        self.assertIs(self.args.live_pilots, True)
         result, _ = self.live(tops, grants=[3, 4, 5])
         self.assertIsInstance(result, sgsc.wiring.Refused)
         self.assertIn("protection re-granted", str(result))

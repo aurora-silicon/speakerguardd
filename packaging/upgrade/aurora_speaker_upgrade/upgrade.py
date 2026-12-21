@@ -599,14 +599,17 @@ def selfcheck(a, mode=None):
     raise Refused(f"the speaker self-check refused this Mac (exit {code}): {NO_SWITCH}")
 
 
-def selfcheck_live():
-    """The whole verify, once v2 runs: its silent pilots need v2's grant."""
-    r = run_v2([tool("speakerguardd-selfcheck"), "verify", "--params", PARAMS])
+def selfcheck_live(a):
+    """The whole verify, once v2 runs. True when it played its silent pilots
+    (it plays none without a user session)."""
+    js = os.path.join(a.scratch, "selfcheck.json")
+    r = run_v2([tool("speakerguardd-selfcheck"), "verify", "--params", PARAMS, "--json", js])
     sys.stderr.write(r.stderr[-3000:])
     if r.returncode == 2:
         raise Retry("the self-check cannot run on the running speakerguardd v2 now: try again later")
     if r.returncode != 0:
         raise Refused(f"the speaker self-check refused the running speakerguardd v2 (exit {r.returncode}): {NO_SWITCH}")
+    return json.loads(read_text(js))["live_pilots"]
 
 
 # --- the kernel interlock (SGUP-KI) -------------------------------------------
@@ -809,19 +812,20 @@ def older_stop():
         systemctl("stop", u)
 
 
-def wait_v2_granted(wait=GRANT_WAIT_S):
-    """Only this start of v2 counts, by its own words: the self-check's lease
-    makes the kernel log a grant too, and v2 also says "granted, but ..."."""
+def wait_v2(played, wait=GRANT_WAIT_S):
+    """v2 runs and, once something played, its log of this start says it had
+    the speakers. An idle v2 may say nothing, and the kernel also logs the
+    self-check's own grant."""
     unit = v2_unit()
     end = time.monotonic() + wait
     while time.monotonic() < end:
         if systemctl("is-active", "-q", unit).returncode == 0:
+            if not played:
+                return True
             start = systemctl("show", "-p", "InvocationID", "--value", unit).stdout.strip()
             if start:
                 r = run(["journalctl", f"_SYSTEMD_INVOCATION_ID={start}", "--no-pager", "-o", "cat"])
-                # with nothing playing the supervisor only reports that it
-                # would grant ("protection ready"): it grants while a stream plays
-                if re.search(r"^protection (granted$|ready:)", r.stdout, re.M):
+                if re.search(r"^protection granted$", r.stdout, re.M):
                     return True
         time.sleep(0.5)
     return False
@@ -1119,10 +1123,9 @@ def _cmd_run(a):
     systemctl("reset-failed", v2_unit())
     r = systemctl("restart", v2_unit())
     try:
-        if r.returncode != 0 or not wait_v2_granted():
+        # The pilots first: with nothing playing v2 has nothing to grant.
+        if r.returncode != 0 or not wait_v2(False) or not wait_v2(live_owed and selfcheck_live(a)):
             raise Refused(f"speakerguardd v2 did not take the speakers within {GRANT_WAIT_S} s: {NO_SWITCH}")
-        if live_owed:
-            selfcheck_live()
     except (Refused, Retry):
         back_to_floor(store, state, mode, card)
         clear_seat_pending(getattr(a, "seat_pending", None))

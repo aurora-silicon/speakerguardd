@@ -1812,6 +1812,7 @@ def verify_graph(args):
         raise wiring.Refused("the speaker graph xruns when a stream starts: "
                              + ", ".join(f"{k} +{v}" for k, v in sorted(bad.items()))
                              + f" over {PILOT_STARTS} silent pilot starts")
+    args.live_pilots = True
     end = grants()
     if end is None or end < awake:
         raise Cannot("lost kernel grant history during the silent pilots")
@@ -1867,6 +1868,8 @@ def cmd_verify(args):
     # The built-in microphone's verdict, reported beside the speakers': it
     # is not a step, and changes neither the result nor the exit code.
     out["mic"] = mic_verdict(os.path.join(args.state, "mic.bin"))
+    # aurora-speaker-upgrade then expects v2 to have granted
+    out["live_pilots"] = getattr(args, "live_pilots", False)
     if args.json:
         write_atomic(args.json, json.dumps(out, indent=1) + "\n")
     for st in out["steps"]:
