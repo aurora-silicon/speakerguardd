@@ -276,6 +276,51 @@ class DualKernelRun(unittest.TestCase):
         self.assertIn("--before-start", calls[i("speakerguardd-selfcheck verify")][1])
         self.assertEqual(names.count("session_stop"), 1)
         self.assertEqual(names.count("session_start"), 1)
+        # and the whole verify runs once v2 has the speakers
+        verifies = [n for n, c in enumerate(calls) if names[n] == "speakerguardd-selfcheck verify"]
+        self.assertEqual(len(verifies), 2)
+        self.assertNotIn("--before-start", calls[verifies[1]][1])
+        self.assertLess(calls.index(("systemctl", "restart", "speakerguardd-v2.service")), verifies[1])
+
+    def test_a_running_v2_that_fails_goes_back_to_the_floor(self):
+        for kw, want in (({"live_rc": 1}, "refused"), ({"live_rc": 3}, "refused"), ({"live_rc": 2}, "retry"),
+                         ({"granted": False}, "refused")):
+            with self.subTest(**kw):
+                calls, rc, iface = self.dual_run(**kw)
+                self.assertEqual(rc, want)
+                self.assertIsNone(iface)
+                restart = calls.index(("systemctl", "restart", "speakerguardd-v2.service"))
+                self.assertLess(restart, calls.index(("systemctl", "stop", "speakerguardd-v2.service")))
+                self.assertEqual(self.names(calls)[-1], "session_start")
+                self.assert_no_older_start(calls)
+
+    def test_only_this_start_of_v2_can_report_the_grant(self):
+        import types
+        from unittest import mock
+        from aurora_speaker_upgrade import upgrade as up
+        kernel = "Speaker protection granted (0 speaker starts refused before)\n"
+        ready = "protection ready: every check holds; the protect stage idles until a stream starts\n"
+
+        def granted(this_start, active=0):
+            def run(argv, **kw):
+                out = ""
+                if argv[:2] == ["systemctl", "is-active"]:
+                    return types.SimpleNamespace(returncode=active, stdout="", stderr="")
+                if argv[:2] == ["systemctl", "show"]:
+                    out = "abc\n"
+                elif argv[0] == "journalctl":
+                    # the self-check's own lease, and an earlier start of v2
+                    out = this_start if "_SYSTEMD_INVOCATION_ID=abc" in argv else kernel + ready
+                return types.SimpleNamespace(returncode=0, stdout=out, stderr="")
+            with mock.patch.object(up, "run", run), mock.patch.object(up.time, "sleep", lambda s: None), \
+                    mock.patch.object(up, "v2_unit", return_value="speakerguardd-v2.service"):
+                return up.wait_v2_granted(wait=0.05)
+        self.assertTrue(granted("sense binding offered\n" + ready))
+        self.assertTrue(granted("protection granted\n"))
+        self.assertFalse(granted("V/I sense initialized\n"))
+        self.assertFalse(granted("granted, but the amp volume reports no ceiling (no dB scale at its maximum)\n"))
+        self.assertFalse(granted("nothing plays: protection released, granted again when a stream starts\n"))
+        self.assertFalse(granted(ready, active=3))
 
     def test_refusal_leaves_the_speakers_at_the_floor(self):
         """A refused switch stops v2 and brings the session back on the
@@ -330,7 +375,7 @@ class DualKernelRun(unittest.TestCase):
     def names(self, calls):
         return [c[0] if c[0] != "run" else os.path.basename(c[1][0]) + " " + c[1][1] for c in calls]
 
-    def dual_run(self, verify_rc=0, session_stop_ok=True):
+    def dual_run(self, verify_rc=0, session_stop_ok=True, live_rc=0, granted=True):
         import tempfile, types
         from unittest import mock
         from aurora_speaker_upgrade import upgrade as up
@@ -355,7 +400,9 @@ class DualKernelRun(unittest.TestCase):
                 if argv[-1] == "--help":
                     return types.SimpleNamespace(returncode=0, stdout="run verify --switch-interface deactivate --before-start", stderr="")
                 calls.append(("run", tuple(argv)))
-                code = verify_rc if argv[1:2] == ["verify"] else 0
+                code = 0
+                if argv[1:2] == ["verify"]:
+                    code = verify_rc if "--before-start" in argv else live_rc
                 return types.SimpleNamespace(returncode=code, stdout="", stderr="")
 
             def stop():
@@ -382,11 +429,13 @@ class DualKernelRun(unittest.TestCase):
                 es.enter_context(mock.patch.object(up, "systemctl", lambda *x: calls.append(("systemctl",) + x) or types.SimpleNamespace(returncode=0, stdout="", stderr="")))
                 es.enter_context(mock.patch.object(up, "v2_unit", return_value="speakerguardd-v2.service"))
                 es.enter_context(mock.patch.object(up, "say", lambda m: None))
-                es.enter_context(mock.patch.object(up, "wait_v2_granted", return_value=True))
+                es.enter_context(mock.patch.object(up, "wait_v2_granted", return_value=granted))
                 try:
                     rc = "ok" if up.cmd_run(a) == up.EXIT_OK else "other"
                 except up.Refused:
                     rc = "refused"
+                except up.Retry:
+                    rc = "retry"
                 iface = up.read_text(os.path.join(store, "interface"))
         return calls, rc, iface
 
@@ -621,7 +670,7 @@ class FirstBootNoSeatRetry(unittest.TestCase):
                 (up, "run_v2", fake_run_v2),
                 (up, "selfcheck", fake_selfcheck),
                 (up, "systemctl", lambda *args: subprocess.CompletedProcess(args, 0, "", "")),
-                (up, "wait_v2_granted", lambda since: True),
+                (up, "wait_v2_granted", lambda: True),
                 (up, "back_to_floor", spy_back),
                 (up, "mark_seat_pending", spy_mark),
                 (up, "seat0_user", fake_seat0_user),
