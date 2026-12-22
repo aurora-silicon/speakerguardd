@@ -17,6 +17,14 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 from aurora_speaker_upgrade import collect, fill_provider, upgrade as up
 
 
+def setUpModule():
+    # The images here are fakes: no test needs a real liblzfse.
+    from aurora_speaker_upgrade import upgrade
+    p = mock.patch.object(upgrade.aea_ro, "have_lzfse", return_value=True)
+    p.start()
+    unittest.addModuleCleanup(p.stop)
+
+
 def old_bundle(short=True, build="26B123", unit_id="u" * 64):
     # A generated 963-record subset, not any real Mac's omitted-ID list.
     ids = sorted(collect.lsm2_fill.base_ids())

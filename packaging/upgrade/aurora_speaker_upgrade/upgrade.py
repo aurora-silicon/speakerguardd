@@ -125,6 +125,12 @@ class Unreachable(Retry):
     a timeout, a server error): a boot run waits a while for it."""
 
 
+class NoDecoder(Retry):
+    """liblzfse is not installed, so the restore image cannot be read. That
+    is about the installed packages and not about this Mac: no refusal is
+    recorded, and the first boot with it goes on."""
+
+
 class NoSeatUser(Retry):
     """No regular user exists or has logged in on seat0 yet (first-run setup
     wizard or a multi-user Mac before the first login). The boot unit leaves
@@ -225,6 +231,9 @@ def from_ipsw(identity, a, spid, known, scratch):
     # Reaching Apple is not an answer: no network (a laptop whose Wi-Fi
     # connects only after login), a timeout or a server error is Retry, which
     # leaves no refusal record, so the next boot tries again.
+    if not aea_ro.have_lzfse():
+        raise NoDecoder("the pinned restore image is LZFSE-compressed and liblzfse is not installed "
+                        "(install the lzfse package)")
     provider = getattr(a, "fill_provider", None)
     ipsw.use_connect(say)
     say("reading this Mac's speaker tuning from Apple's restore image")
@@ -1237,6 +1246,11 @@ def _cmd_run(a):
         and not os.path.lexists(getattr(a, "seat_pending", None) or SEAT_PENDING) else 0
     try:
         b, prov = stored or acquire_waiting(identity, a, wait)
+    except NoDecoder:
+        floor_notice(a, mode, "speaker protection needs the lzfse package to read this Mac's speaker tuning, and it "
+                     "is not installed.",
+                     "Install lzfse; it is tried again at the next start, or now: sudo aurora-speaker-upgrade.")
+        raise
     except Unreachable:
         if getattr(a, "at_boot", False):
             # A fresh install's first boot often has no network yet (Wi-Fi

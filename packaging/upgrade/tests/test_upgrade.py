@@ -255,6 +255,26 @@ class RecordsThisReaderDoesNotRead(unittest.TestCase):
             collect.for_this_reader(b)
 
 
+class MissingDecoder(unittest.TestCase):
+    def test_no_lzfse_is_not_a_refusal_and_downloads_nothing(self):
+        """A refusal would outlast installing the package."""
+        import tempfile
+        import types
+        from unittest import mock
+        from aurora_speaker_upgrade import upgrade as up
+        ident = types.SimpleNamespace(board="j1", acoustic=34, unit="u1")
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.dict(os.environ, {"AURORA_LZFSE_LIB": os.path.join(d, "none.so")}), \
+                mock.patch.object(up.aea_ro.sys, "platform", "linux"), \
+                mock.patch.object(up, "speaker_id_source", return_value=(None, False, "x")), \
+                mock.patch.object(up.ipsw, "use_connect"), \
+                mock.patch.object(up.ipsw, "open_system", side_effect=up.ipsw.IpswError("read")) as opened:
+            a = types.SimpleNamespace(scratch=d, chosen=None, installer_dirs=[], ipsw=None)
+            with self.assertRaisesRegex(up.Retry, "lzfse"):
+                up.acquire(ident, a)
+        opened.assert_not_called()
+
+
 class LiveCheck(unittest.TestCase):
     """J316s, Ubuntu GNOME: the first pilots right after the login hit a
     stalled graph, and the refusal kept every later boot from trying."""
@@ -1056,6 +1076,12 @@ class FirstBootNoSeatRetry(unittest.TestCase):
         self.assertIn("sudo aurora-speaker-upgrade", res["notice"])
         self.assertEqual(res["notice_mode"], 0o644)
         self.assertEqual(res["notice_dir_mode"], 0o755)
+
+    def test_a_missing_decoder_leaves_a_notice(self):
+        from aurora_speaker_upgrade import upgrade as up
+        res = self.run_upgrade(at_boot=True, prov_rc=0, acquire_exc=up.NoDecoder("no lzfse"))
+        self.assertIsInstance(res["exc"], up.NoDecoder)
+        self.assertIn("Install lzfse", res["notice"])
 
     def test_no_network_later_in_the_boot_tries_once(self):
         """speakerguardd#467: a run the unit (or a login) starts again after
