@@ -739,6 +739,46 @@ class V2OnlyKernelRun(unittest.TestCase):
         self.assertNotIn("a session holds the speakers", str(exc))
 
 
+    def test_an_unsteady_graph_before_v2_starts_is_no_refusal(self):
+        """Right after a login the session's graph may still be loading. One
+        more look, then a retry with a notice, never a lasting refusal."""
+        from unittest import mock
+        from aurora_speaker_upgrade import upgrade as up
+
+        def report(step):
+            return {"steps": [{"name": "kernel", "result": "pass", "detail": "x"},
+                              {"name": step, "result": "refused", "detail": "x"}]}
+
+        for step, want, looks in (("graph", "retry", 2), ("hardware", "refused", 1)):
+            notes, slept = [], []
+            with self.subTest(step), mock.patch.object(up.selfcheck, "__defaults__", (None, slept.append)), \
+                    mock.patch.object(up, "floor_notice", lambda a, mode, why, how: notes.append(how)):
+                calls, rc, _exc, switched, pconf_text = self.v2_only_run(check_rc=0, verify_rc=1,
+                                                                         verify_json=report(step))
+                self.assertEqual((rc, switched, pconf_text), (want, False, None))
+                self.assertEqual(self.names(calls).count("speakerguardd-selfcheck verify"), looks)
+                self.assertEqual(slept, [up.LIVE_AGAIN_S] * (looks - 1))
+                self.assertEqual(len(notes), looks - 1)
+
+    def test_a_graph_that_settles_before_v2_starts_is_switched(self):
+        from unittest import mock
+        from aurora_speaker_upgrade import upgrade as up
+        looks = iter((True, False))
+        run_v2 = up.run_v2
+
+        def verify(argv, **kw):
+            r = run_v2(argv, **kw)
+            if "--before-start" in argv and not next(looks):
+                r.returncode = 0
+            return r
+
+        report = {"steps": [{"name": "graph", "result": "refused", "detail": "x"}]}
+        with mock.patch.object(up.selfcheck, "__defaults__", (None, lambda _s: None)), \
+                mock.patch.object(up, "run_v2", verify):
+            _calls, rc, exc, switched, _ = self.v2_only_run(check_rc=0, verify_rc=1, verify_json=report)
+        self.assertEqual((rc, exc, switched), ("ok", None, True))
+
+
 class BootRefusalRecord(unittest.TestCase):
     """The boot unit does not redo a refusal at every boot: same unit, kernel
     and speakerguardd -> skipped (exit 0); a by-hand run, or any change of
