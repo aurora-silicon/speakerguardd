@@ -184,6 +184,39 @@ class Checks(unittest.TestCase):
             g, _, s = build(carrier=bad)
             self.assertEqual(s.check(g), (True, False), bad)
 
+    def test_a_gain_behind_the_protection_drops_the_carrier(self):
+        behind = ("sgv2.protect.{}.out", "sgv2.speaker.{}")
+        for m in MACHINES:
+            for name in behind:
+                g, _, s = build(m)
+                amps = MACHINES[m]["amps"]
+                unity = dict(UNITY, channelVolumes=[1.0] * amps)
+                for n in behind:
+                    g.objs[g.node_id(n.format(m))]["info"]["params"] = {"Props": [unity]}
+                self.assertEqual(s.check(g), (True, True), m)
+                params = g.objs[g.node_id(name.format(m))]["info"]["params"]
+                for bad in (
+                    dict(unity, channelVolumes=[1.0] * (amps - 1) + [3.375]),
+                    dict(unity, channelVolumes=[0.027] * amps),
+                    dict(unity, volume=1.5),
+                    dict(unity, mute=True),
+                ):
+                    params["Props"] = [bad]
+                    self.assertEqual(s.check(g), (True, False), (m, name, bad))
+                params["Props"] = [unity]
+                self.assertEqual(s.check(g), (True, True), m)
+
+    def test_props_that_arrive_late_behind_the_protection_are_checked_then(self):
+        # Not reported yet is no fault: healthy speakers must not stay held.
+        for name in ("sgv2.protect.j316.out", "sgv2.speaker.j316"):
+            g, _, s = build("j316")
+            info = g.objs[g.node_id(name)]["info"]
+            for params in ({}, {"Props": []}):
+                info["params"] = params
+                self.assertEqual(s.check(g), (True, True), (name, params))
+            info["params"] = {"Props": [dict(UNITY, channelVolumes=[3.375] * 6)]}
+            self.assertEqual(s.check(g), (True, False), name)
+
     def test_a_missing_stage_fails_closed(self):
         g, _, s = build()
         del g.objs[g.node_id(f"sgv2.speaker.j316")]
@@ -1480,6 +1513,19 @@ check (nil, capture, false, true)
                 self.assertIn("channelmix.min-volume = 1.0", voicing, m)
                 self.assertIn("channelmix.max-volume = 1.0", voicing, m)
 
+
+    def test_no_volume_applies_behind_the_protection(self):
+        # channelmix.disable still applies volumes (up to +20 dB): the two
+        # nodes behind the limiter, and only those, refuse them.
+        for m in gen.machines():
+            c, w = voiced(m)
+            n = gen.names(m)
+            for pre in (False, True):
+                conf = gen.pipewire_conf(m, c, w, voicing_pre=pre)
+                blocks = re.findall(r"(?:args|capture\.props|playback\.props) = \{(.*?)\n\s*\}", conf, re.S)
+                locked = [re.search(r'node\.name\s*=\s*"([^"]+)"', b)[1] for b in blocks
+                          if re.search(r"(?m)^\s*channelmix\.lock-volumes\s*=\s*true$", b)]
+                self.assertEqual(locked, [n["speaker"], n["protect_out"]], (m, pre))
 
     def test_voicing_sink_starts_quiet_where_no_volume_was_saved(self):
         # WirePlumber starts a sink with no device route and no saved volume

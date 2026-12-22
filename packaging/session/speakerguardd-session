@@ -18,7 +18,8 @@ It runs in the user's session, beside PipeWire, and does three things:
    missing link is silence and is allowed; any other link is a fault.
    A speaker sink in the error state also fails the link check, even
    before it has any links. The helper also checks that the protect
-   stage's input and the sense are at unity volume and unmuted.
+   stage's input and the sense, and behind the protection the protect
+   stage's output and the amps' sink, are at unity volume and unmuted.
 3. **Report.** On every link, carrier or playback change, and every 50 ms
    while active (and for QUIET_SETTLE_S after going quiet, so the supervisor
    enters idle with a fresh report), it writes
@@ -950,6 +951,14 @@ class Session:
             elif sense is not None and on == sense:
                 ok = False
         carrier = unity(g.node_props(protect)) and (sense is None or unity(g.node_props(sense)))
+        # A gain on the protect stage's output or on the amps' sink acts
+        # behind the limiter. The graph locks both volumes
+        # (channelmix.lock-volumes); this withdraws the grant should one
+        # change all the same. A node that has reported no Props yet is not a
+        # fault: it starts at unity, and its Props are checked as they come.
+        for nid in (pout, spk):
+            props = g.node_props(nid)
+            carrier &= not props or unity(props)
         return ok, carrier
 
     def pin_amps_unity(self, g):
