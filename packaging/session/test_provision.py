@@ -1553,12 +1553,95 @@ class Graph(Base):
         desc, _ = gen.machine("j316")
         for text in (gen.wireplumber_raw_conf(card, devices), gen.wireplumber_conf("j316", dict(desc, **devices))):
             rules = re.findall(r"\{ ([^{}]*api\.alsa\.pcm\.stream[^{}]*) \}", text)
-            self.assertEqual(len(rules), 4)
+            self.assertEqual(len(rules), 8)
             for direction, dev in (("playback", 7), ("capture", 12)):
                 matching = [rule for rule in rules if f'api.alsa.pcm.stream = "{direction}"' in rule]
-                self.assertEqual(len(matching), 2)
+                self.assertEqual(len(matching), 4)
                 self.assertTrue(any(f'hw:{card},{dev}"' in rule for rule in matching))
                 self.assertTrue(any(f"alsa.device = {dev}," in rule for rule in matching))
+                self.assertTrue(any(f'api.alsa.path = "~^hw:[0-9]+,{dev}(,|$)"' in rule for rule in matching))
+                self.assertTrue(any(f'api.alsa.card.id = "{card}", api.alsa.pcm.device = {dev},' in rule for rule in matching))
+
+    def test_raw_matches_cover_busy_pro_audio_and_non_acp_nodes(self):
+        import gen
+
+        def parse_rules(text):
+            parsed = []
+            for body in re.findall(r"\{ ([^{}]*api\.alsa\.pcm\.stream[^{}]*) \}", text):
+                clause = {}
+                for key, raw in re.findall(r'([A-Za-z0-9._-]+)\s*=\s*("[^"]*"|\d+)', body):
+                    clause[key] = raw.strip('"')
+                parsed.append(clause)
+            return parsed
+
+        def matches_any(rules, props):
+            for clause in rules:
+                ok = True
+                for key, pat in clause.items():
+                    val = props.get(key)
+                    if val is None:
+                        ok = False
+                        break
+                    if pat.startswith("~"):
+                        if re.search(pat[1:], val) is None:
+                            ok = False
+                            break
+                    elif val != pat:
+                        ok = False
+                        break
+                if ok:
+                    return True
+            return False
+
+        card = "AppleJ316"
+        devices = {"speaker_dev": 1, "sense_dev": 2}
+        desc, _ = gen.machine("j316")
+        for text in (gen.wireplumber_raw_conf(card, devices), gen.wireplumber_conf("j316", dict(desc, **devices))):
+            rules = parse_rules(text)
+            self.assertTrue(matches_any(rules, {
+                "api.alsa.path": "hw:AppleJ316,1", "api.alsa.pcm.stream": "playback",
+            }))
+            self.assertTrue(matches_any(rules, {
+                "alsa.id": "AppleJ316", "alsa.device": "1",
+                "api.alsa.path": "hw:0,1", "api.alsa.pcm.stream": "playback",
+            }))
+            # Pro Audio busy at probe: PipeWire omits alsa.device.
+            self.assertTrue(matches_any(rules, {
+                "alsa.id": "AppleJ316", "api.alsa.path": "hw:0,1",
+                "api.alsa.pcm.stream": "playback", "device.profile.name": "pro-output-1",
+            }))
+            self.assertTrue(matches_any(rules, {
+                "alsa.id": "AppleJ316", "api.alsa.path": "hw:3,1,0",
+                "api.alsa.pcm.stream": "playback",
+            }))
+            self.assertTrue(matches_any(rules, {
+                "alsa.id": "AppleJ316", "api.alsa.path": "hw:0,2",
+                "api.alsa.pcm.stream": "capture", "device.profile.name": "pro-input-2",
+            }))
+            # Non-ACP nodes (api.alsa.use-acp = false): api.alsa.card.id + api.alsa.pcm.device.
+            self.assertTrue(matches_any(rules, {
+                "api.alsa.card.id": "AppleJ316", "api.alsa.pcm.device": "1",
+                "api.alsa.path": "hw:0,1", "api.alsa.pcm.stream": "playback",
+            }))
+            self.assertTrue(matches_any(rules, {
+                "api.alsa.card.id": "AppleJ316", "api.alsa.pcm.device": "2",
+                "api.alsa.path": "hw:0,2", "api.alsa.pcm.stream": "capture",
+            }))
+            # Negative cases: wrong device number, wrong direction, wrong card.
+            self.assertFalse(matches_any(rules, {
+                "alsa.id": "AppleJ316", "api.alsa.path": "hw:0,10", "api.alsa.pcm.stream": "playback",
+            }))
+            self.assertFalse(matches_any(rules, {
+                "alsa.id": "AppleJ316", "api.alsa.path": "hw:0,1", "api.alsa.pcm.stream": "capture",
+            }))
+            self.assertFalse(matches_any(rules, {
+                "api.alsa.card.id": "AppleJ316", "api.alsa.pcm.device": "0",
+                "api.alsa.path": "hw:0,0", "api.alsa.pcm.stream": "playback",
+            }))
+            self.assertFalse(matches_any(rules, {
+                "api.alsa.card.id": "AppleJ316HPAI", "api.alsa.pcm.device": "1",
+                "api.alsa.path": "hw:1,1", "api.alsa.pcm.stream": "playback",
+            }))
 
     def test_raw_rules_for_every_user_from_the_start(self):
         """Provisioning writes the raw-PCM rules; every user's session links

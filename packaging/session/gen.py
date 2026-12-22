@@ -486,9 +486,10 @@ FIXTURE_DEVICES = {"speaker_dev": 1, "sense_dev": 2}
 
 
 def raw_matches(card, devices):
-    # PipeWire's ALSA SPA device emits this property before WirePlumber
-    # applies monitor rules (including for ACP and split UCM nodes).
-    paths, ids = [], []
+    # PipeWire's ALSA SPA device emits these properties before WirePlumber
+    # applies monitor rules (UCM, ACP/Pro Audio including busy-at-probe PCMs
+    # that omit alsa.device, and non-ACP api.alsa.pcm.device nodes).
+    paths, ids, pro_paths, non_acp = [], [], [], []
     for (_, direction), role in wiring.SPEAKER_PCM_IDS.items():
         dev = devices[role]
         if dev is None:
@@ -497,7 +498,9 @@ def raw_matches(card, devices):
         match = f'api.alsa.pcm.stream = "{stream}"'
         paths.append(f'            {{ api.alsa.path = "hw:{card},{dev}", {match} }}')
         ids.append(f'            {{ alsa.id = "{card}", alsa.device = {dev}, {match} }}')
-    return "\n".join(paths + ids)
+        pro_paths.append(f'            {{ alsa.id = "{card}", api.alsa.path = "~^hw:[0-9]+,{dev}(,|$)", {match} }}')
+        non_acp.append(f'            {{ api.alsa.card.id = "{card}", api.alsa.pcm.device = {dev}, {match} }}')
+    return "\n".join(paths + ids + pro_paths + non_acp)
 
 
 def pipewire_conf(m, c, w, source=None, voicing_pre=None):
