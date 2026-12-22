@@ -1744,6 +1744,32 @@ class BootMigrationNeedsPlaybackRows(unittest.TestCase):
             self.gate_file({"AID37": [self.row(["loud-step", "thermal-ramp"])]})
             self.assertNotEqual(k1, up.refusal_key(ident))
 
+    def test_an_update_of_any_judging_program_retries_a_refusal(self):
+        import types
+        from unittest import mock
+        up, ident = self.up, types.SimpleNamespace(unit="u1")
+        libexec, lv2, bin_, own = (os.path.join(self.dir, n) for n in ("libexec", "lv2", "bin", "own"))
+        for d in (libexec, os.path.join(lv2, "sgv2.lv2"), bin_, os.path.join(own, "sub")):
+            os.makedirs(d)
+        files = [os.path.join(libexec, n) for n in ("speakerguardd-provision", "wiring.py", "gen.py", "speakerguardd")]
+        files += [os.path.join(lv2, "sgv2.lv2", "libsgv2_lv2.so"), os.path.join(bin_, "aurora-speaker-tuning"),
+                  os.path.join(own, "sub", "reader.py")]
+        for f in files:
+            with open(f, "w") as h:
+                h.write("1")
+            os.chmod(f, 0o755)
+        with mock.patch.multiple(up, LIBEXEC=(libexec,), __file__=os.path.join(own, "upgrade.py")), \
+                mock.patch.object(up, "LV2_DIRS", (lv2,), create=True), mock.patch.dict(os.environ, PATH=bin_):
+            before = up.refusal_key(ident)
+            for f in files:
+                with open(f, "w") as h:
+                    h.write("2")
+                after = up.refusal_key(ident)
+                with self.subTest(os.path.basename(f)):
+                    self.assertNotEqual(before, after)
+                    self.assertEqual(after, up.refusal_key(ident))
+                before = after
+
     def test_reads_the_shipped_gate_data(self):
         # The source tree's gate.json (installed by speakerguardd-v2 as
         # /usr/share/speakerguardd/gate.json): AID44, AID12, AID21, AID37, AID42 and AID49 are proven, AID50 not.
