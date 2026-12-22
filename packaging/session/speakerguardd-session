@@ -839,6 +839,21 @@ def unity(props):
     return all(abs(v - 1.0) <= 1e-6 for v in props.get("channelVolumes", [1.0]))
 
 
+def proven_unity(props):
+    """unity() for a node behind the limiter. It must report its volumes; the
+    converter's own (softVolumes) must be at unity too, and no converter
+    setting may add gain while they read 1.0: a minimum volume above it, or
+    a filter graph."""
+    if not unity(props) or not props.get("channelVolumes") or props.get("softMute", False):
+        return False
+    if any(abs(v - 1.0) > 1e-6 for v in props.get("softVolumes", [1.0])):
+        return False
+    params = props.get("params") or []
+    params = dict(zip(params[::2], params[1::2]))
+    return (params.get("channelmix.min-volume", 0.0) <= 1.0
+            and not any(v for k, v in params.items() if re.fullmatch(r"audioconvert\.filter-graph(\.\d+)?", k)))
+
+
 class Session:
     def __init__(self, m, c):
         self.m, self.c = m, c
@@ -954,11 +969,10 @@ class Session:
         # A gain on the protect stage's output or on the amps' sink acts
         # behind the limiter. The graph locks both volumes
         # (channelmix.lock-volumes); this withdraws the grant should one
-        # change all the same. A node that has reported no Props yet is not a
-        # fault: it starts at unity, and its Props are checked as they come.
+        # change all the same. A node that reports no volume is not proven
+        # to be at unity: no grant.
         for nid in (pout, spk):
-            props = g.node_props(nid)
-            carrier &= not props or unity(props)
+            carrier = carrier and proven_unity(g.node_props(nid))
         return ok, carrier
 
     def pin_amps_unity(self, g):
