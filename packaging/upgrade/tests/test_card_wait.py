@@ -10,6 +10,14 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from aurora_speaker_upgrade import upgrade as up  # noqa: E402
 
 
+def setUpModule():
+    # The images here are fakes: no test needs a real liblzfse.
+    from aurora_speaker_upgrade import upgrade
+    p = mock.patch.object(upgrade.aea_ro, "have_lzfse", return_value=True)
+    p.start()
+    unittest.addModuleCleanup(p.stop)
+
+
 def tree(d, nodes):
     """nodes: {name: (compatible, status or None, [link-names])}"""
     for name, (compat, status, links) in nodes.items():

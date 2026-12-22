@@ -196,4 +196,5 @@ refused Mac again.
 
 Requirements: python3, python3-cryptography, liblzfse, alsa-utils,
 systemd, network access to Apple's CDN and key service, and speakerguardd
-v2 (the same release) for the switch.
+v2 (the same release) for the switch. Without liblzfse nothing is
+downloaded and no refusal is recorded; the next boot with it goes on.

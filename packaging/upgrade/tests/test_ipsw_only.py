@@ -26,6 +26,14 @@ from aurora_speaker_upgrade.asahi_firmware import audio_tuning as at, lsm2_fill 
 PIN = ("27.2", [("26B123", "https://example.invalid/a.ipsw"), ("26B8125", "https://example.invalid/b.ipsw")])
 
 
+def setUpModule():
+    # The images here are fakes: no test needs a real liblzfse.
+    from aurora_speaker_upgrade import upgrade
+    p = mock.patch.object(upgrade.aea_ro, "have_lzfse", return_value=True)
+    p.start()
+    unittest.addModuleCleanup(p.stop)
+
+
 def manifest(build, boards, version="27.2", ext=".dmg.aea"):
     return plistlib.dumps({"ProductBuildVersion": build, "ProductVersion": version, "BuildIdentities": [
         {"Info": {"DeviceClass": f"{b}ap"}, "Manifest": {"OS": {"Info": {"Path": f"{build}-{b}{ext}"}}}}
