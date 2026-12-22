@@ -2498,9 +2498,17 @@ def locked_handover(args, p, name, mic):
     return True
 
 
-# A seat0 change while this runs may not trigger it again (the path unit does
+# A seat0 change while this runs does not trigger it again (the path unit does
 # not watch meanwhile): look again after a move, this often at most.
 SEAT_ROUNDS = 3
+# A login's session appears on seat0 a moment before it becomes active there,
+# and each is a change of its own. So a look that found nothing to do is
+# repeated for every change until seat0 has been quiet this long, but not
+# beyond the limit (a greeter that crashes and restarts is never quiet).
+SEAT_STATE = "/run/systemd/seats/seat0"
+SEAT_QUIET_S = 3.0
+SEAT_LIMIT_S = 30.0
+SEAT_POLL_S = 0.1
 
 
 def cmd_seat(args, p):
@@ -2519,14 +2527,47 @@ def cmd_seat(args, p):
         if provisioned == pinned and seat0_user(uid_range(os.path.join(args.etc, "login.defs"))) == pinned:
             refresh_seat_session(p, pinned, getattr(args, "graph_unit", None))
         return 0
-    for _ in range(SEAT_ROUNDS):
-        if not seat_round(args, p):
-            break
-    return 0
+    path = getattr(args, "seat_state", SEAT_STATE)
+    moves = 0
+    limit = time.monotonic() + SEAT_LIMIT_S
+    while True:
+        # Taken before the look: a change during it counts as a new one
+        seen = seat_stamp(path)
+        moved = seat_round(args, p)
+        if moved is None:
+            return 0
+        if moved:
+            moves += 1
+            if moves >= SEAT_ROUNDS:
+                return 0
+        elif not seat_changed(path, seen, limit):
+            return 0
+
+
+def seat_stamp(path):
+    """What tells one version of logind's seat file from the next (it is
+    replaced, not rewritten), or None without the file."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return st.st_ino, st.st_mtime_ns
+
+
+def seat_changed(path, seen, limit):
+    """Wait for seat0 to change from `seen`: False once it has been quiet for
+    SEAT_QUIET_S, or at `limit` (monotonic)."""
+    end = min(limit, time.monotonic() + SEAT_QUIET_S)
+    while time.monotonic() < end:
+        time.sleep(SEAT_POLL_S)
+        if seat_stamp(path) != seen:
+            return True
+    return False
 
 
 def seat_round(args, p):
-    """One look at seat0; True when the speakers moved."""
+    """One look at seat0: True when the speakers moved, None when a unit was
+    restarted that takes it from here, False when there was nothing to do."""
     user = seat0_user(uid_range(os.path.join(args.etc, "login.defs")))
     host = user or seat0_greeter()
     if not host:
@@ -2540,7 +2581,7 @@ def seat_round(args, p):
                 return False
             log(f"{user} is on seat0 now and {unit} waited for a seat user: restarting {unit}")
             subprocess.run(["systemctl", "restart", "--no-block", unit])
-            return False
+            return None
     conf = read_kv(p.conf)
     provisioned = conf.get("SGV2_USER")
     pw = by_name(host)
@@ -2558,6 +2599,7 @@ def seat_round(args, p):
     if user:
         log(f"{user} is on seat0 now (provisioned: {provisioned or 'nobody'}): restarting {args.unit}")
         subprocess.run(["systemctl", "restart", "--no-block", args.unit])
+        return None
     return False
 
 
