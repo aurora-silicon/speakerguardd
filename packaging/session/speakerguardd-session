@@ -18,7 +18,8 @@ It runs in the user's session, beside PipeWire, and does three things:
    missing link is silence and is allowed; any other link is a fault.
    A speaker sink in the error state also fails the link check, even
    before it has any links. The helper also checks that the protect
-   stage's input and the sense are at unity volume and unmuted.
+   stage's input and the sense, and behind the protection the protect
+   stage's output and the amps' sink, are at unity volume and unmuted.
 3. **Report.** On every link, carrier or playback change, and every 50 ms
    while active (and for QUIET_SETTLE_S after going quiet, so the supervisor
    enters idle with a fresh report), it writes
@@ -838,6 +839,21 @@ def unity(props):
     return all(abs(v - 1.0) <= 1e-6 for v in props.get("channelVolumes", [1.0]))
 
 
+def proven_unity(props):
+    """unity() for a node behind the limiter. It must report its volumes; the
+    converter's own (softVolumes) must be at unity too, and no converter
+    setting may add gain while they read 1.0: no minimum volume above it, and
+    filter graphs refused (PipeWire does not report a loaded one)."""
+    if not unity(props) or not props.get("channelVolumes") or props.get("softMute", False):
+        return False
+    if any(abs(v - 1.0) > 1e-6 for v in props.get("softVolumes", [1.0])):
+        return False
+    params = props.get("params") or []
+    params = dict(zip(params[::2], params[1::2]))
+    return (params.get("channelmix.min-volume", 0.0) <= 1.0
+            and params.get("audioconvert.filter-graph.disable") is True)
+
+
 class Session:
     def __init__(self, m, c):
         self.m, self.c = m, c
@@ -950,6 +966,13 @@ class Session:
             elif sense is not None and on == sense:
                 ok = False
         carrier = unity(g.node_props(protect)) and (sense is None or unity(g.node_props(sense)))
+        # A gain on the protect stage's output or on the amps' sink acts
+        # behind the limiter. The graph locks both volumes
+        # (channelmix.lock-volumes); this withdraws the grant should one
+        # change all the same. A node that reports no volume is not proven
+        # to be at unity: no grant.
+        for nid in (pout, spk):
+            carrier = carrier and proven_unity(g.node_props(nid))
         return ok, carrier
 
     def pin_amps_unity(self, g):
