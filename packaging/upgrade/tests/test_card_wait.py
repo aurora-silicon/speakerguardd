@@ -231,7 +231,7 @@ class RunRevalidatesBeforeStoring(unittest.TestCase):
                 mock.patch.object(up, "acquire", return_value=({}, {"source": "x"})), \
                 mock.patch.object(up.Store, "put_bundle", lambda self, b: stored.append(b)), \
                 mock.patch.object(up, "say"):
-            a = mock.Mock(store=d, adt=None, at_boot=False)
+            a = mock.Mock(store=d, adt=None, at_boot=False, chosen="/nonexistent", installer_dirs=[])
             with self.assertRaises(up.Retry):
                 up._cmd_run(a)
         self.assertEqual(stored, [])

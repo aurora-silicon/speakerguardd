@@ -37,6 +37,11 @@ class UpgradeUnit(unittest.TestCase):
         self.assertIn("WantedBy=multi-user.target", lines)
         self.assertIn("ExecStart=/usr/bin/aurora-speaker-upgrade run --at-boot", lines)
         self.assertIn("SuccessExitStatus=1 2", lines)
+        # An unreachable restore image starts the run again. systemd ignores
+        # RestartForceExitStatus= for a oneshot unit's successful exit, so the
+        # code must not be in SuccessExitStatus= too.
+        self.assertIn(f"RestartForceExitStatus={up.EXIT_UNREACHABLE}", lines)
+        self.assertIn("RestartSec=60", lines)
 
 
 class StartsAtBoot(unittest.TestCase):
