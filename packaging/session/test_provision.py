@@ -166,6 +166,7 @@ class Base(unittest.TestCase):
         self.patch(prov, "autologin_user", lambda etc: None)
         self.patch(prov, "regular_users", lambda rng: [ME.pw_name])
         self.patch(prov, "regular", lambda pw, rng: True)
+        self.patch(prov, "SEAT_QUIET_S", 0.0)
 
     def tearDown(self):
         for (mod, name), v in self.saved.items():
@@ -202,7 +203,7 @@ class Base(unittest.TestCase):
             return []
 
     def args(self, cmd="run", **kw):
-        a = dict(cmd=cmd, bundle=None, force=False, unit="speakerguardd.service", graph_unit="speakerguardd-graph.service",
+        a = dict(seat_state=os.path.join(self.t, "no-seat-file"), cmd=cmd, bundle=None, force=False, unit="speakerguardd.service", graph_unit="speakerguardd-graph.service",
                  switch_test_wait=0.3, root=self.root,
                  tuning_cli=self.cli, dt=self.dt, etc=os.path.join(self.t, "etc"), card_wait=0)
         a.update(kw)
@@ -649,6 +650,65 @@ class Seat(Base):
         calls = self.seat_change(0, {}, symlink=True)
         self.assertFalse(self.restarted(calls, prov.UPGRADE_UNIT))
         self.assertTrue(self.restarted(calls))
+
+    def first_login(self, before_active, changes):
+        """The first login on a Mac whose upgrade waits for a seat user, with
+        the tuning already fetched. seat0 has no active session for the first
+        `before_active` looks; `changes`: logind's seat file is replaced when
+        the login becomes active. The systemctl calls made."""
+        calls, looks = [], []
+        state = os.path.join(self.t, "seat0")
+        prov.write_atomic(state, "ACTIVE=\n")
+        marker = os.path.join(self.t, "seat-pending")
+        prov.write_atomic(marker, "pending\n")
+
+        def user(rng):
+            looks.append(1)
+            if len(looks) <= before_active:
+                if changes and len(looks) == before_active:
+                    # Active right after this look: the path unit misses it
+                    prov.write_atomic(state, f"ACTIVE={len(looks)}\n")
+                return None
+            return "alice"
+        self.patch(prov, "seat0_user", user)
+        self.patch(prov, "seat0_greeter", lambda: None)
+        self.patch(prov, "starts_at_boot", lambda u: True)
+        self.patch(prov, "SEAT_QUIET_S", 0.3)
+        self.patch(prov, "SEAT_POLL_S", 0.01)
+        self.patch(prov.subprocess, "run", lambda c, **k: calls.append(c) or prov.subprocess.CompletedProcess(c, 0, "", ""))
+        os.makedirs(self.p.state, exist_ok=True)
+        a = self.args("seat", seat_pending=marker, upgrade_unit=prov.UPGRADE_UNIT, seat_state=state)
+        self.assertEqual(prov.cmd_seat(a, self.p), 0)
+        return calls, len(looks)
+
+    def test_login_becoming_active_while_the_follower_runs(self):
+        # K114s, Arch GNOME, 2026-12-22: the download ended before the first
+        # login, and the login became active just after the follower had
+        # looked. Nothing retried the switch until the next restart.
+        calls, _ = self.first_login(1, True)
+        self.assertEqual([c for c in calls if c[1] == "restart"],
+                         [["systemctl", "restart", "--no-block", prov.UPGRADE_UNIT]])
+
+    def test_follower_ends_when_seat0_stays_quiet(self):
+        calls, looks = self.first_login(5, False)
+        self.assertEqual((calls, looks), ([], 1))
+
+    def test_follower_ends_at_the_limit_on_a_seat_that_never_rests(self):
+        state = os.path.join(self.t, "seat0")
+        n = []
+
+        def look(args, p):
+            n.append(1)
+            prov.write_atomic(state, f"{len(n)}\n")
+            return False
+        self.patch(prov, "seat_round", look)
+        self.patch(prov, "SEAT_LIMIT_S", 0.3)
+        self.patch(prov, "SEAT_QUIET_S", 0.2)
+        self.patch(prov, "SEAT_POLL_S", 0.01)
+        t0 = prov.time.monotonic()
+        self.assertEqual(prov.cmd_seat(self.args("seat", seat_state=state), self.p), 0)
+        self.assertLess(prov.time.monotonic() - t0, 5)
+        self.assertGreater(len(n), 2)
 
     def test_seat_restarts_a_unit_the_package_wants_without_enabling_it(self):
         # Arch (alarm-aurora): pacman applies no presets, so the package ships
