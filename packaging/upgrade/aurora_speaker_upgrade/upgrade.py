@@ -139,9 +139,9 @@ class SeatMoved(Retry):
 
 
 class GraphUnsteady(Retry):
-    """The audio graph stalled under the live check and the second look did
-    not clear it. That says nothing lasting about this Mac: no refusal is
-    recorded."""
+    """The audio graph was not steady, before v2 started or under the live
+    check, and the second look did not clear it. That says nothing lasting
+    about this Mac: no refusal is recorded."""
 
 
 def say(msg):
@@ -644,7 +644,7 @@ def _only_graph_refused(path):
     return [st.get("name") for st in steps if isinstance(st, dict) and st.get("result") != "pass"] == ["graph"]
 
 
-def selfcheck(a, mode=None):
+def selfcheck(a, mode=None, sleep=time.sleep):
     """SGFIX's verify: 0 pass, 1 refused, 2 cannot run, 3 error. Until
     `verify` exists: a passing record for this kernel and blob, else a full
     `run`. On a dual kernel the hardware record of this kernel is made
@@ -701,9 +701,22 @@ def selfcheck(a, mode=None):
     if has_verify:
         # speakerguardd v2 starts only after this check.
         early = "--before-start" in help_text
+        argv = [p, "verify", "--params", PARAMS, "--json", js] + (["--before-start"] if early else [])
         with contextlib.suppress(FileNotFoundError):
             os.unlink(js)
-        r = run_v2([p, "verify", "--params", PARAMS, "--json", js] + (["--before-start"] if early else []))
+        r = run_v2(argv)
+        if early and r.returncode == 1 and _only_graph_refused(js):
+            # The session has just started, often in the middle of a login:
+            # its graph may still be loading.
+            sys.stderr.write(r.stderr[-3000:])
+            say(f"the speaker graph was not steady yet; checking once more in {LIVE_AGAIN_S} s")
+            sleep(LIVE_AGAIN_S)
+            os.unlink(js)
+            r = run_v2(argv)
+            if r.returncode == 1 and _only_graph_refused(js):
+                sys.stderr.write(r.stderr[-3000:])
+                raise GraphUnsteady("the speaker graph was not steady before speakerguardd v2 started, twice: "
+                                    f"{NO_SWITCH}; try again later")
         code = r.returncode
     else:
         r = run_v2([p, "check", "--params", PARAMS])
@@ -1187,6 +1200,11 @@ def switch_failed(a, seat, e):
     raise SeatMoved(f"seat0's session changed during the switch ({str(e).splitlines()[0]})") from None
 
 
+def unsteady_notice(a, mode):
+    floor_notice(a, mode, "the audio system was busy during the check, so speaker protection is not switched "
+                 "on yet.", "It is tried again at the next start, or now: sudo aurora-speaker-upgrade.")
+
+
 def _cmd_run(a):
     store = Store(a.store)
     identity = collect.Identity(a.adt)
@@ -1306,6 +1324,8 @@ def _cmd_run(a):
         except (Refused, Retry) as e:
             back_to_floor(store, state, mode, card)
             switch_failed(a, seat, e)
+            if isinstance(e, GraphUnsteady):
+                unsteady_notice(a, mode)
             raise
     # v2's gate reads this when v2 starts. The switch itself is on record only
     # after the live check: a run cut short before that is done again.
@@ -1327,8 +1347,7 @@ def _cmd_run(a):
         back_to_floor(store, state, mode, card)
         switch_failed(a, seat, e)
         if isinstance(e, GraphUnsteady):
-            floor_notice(a, mode, "the audio system was busy during the check, so speaker protection is not switched "
-                         "on yet.", "It is tried again at the next start, or now: sudo aurora-speaker-upgrade.")
+            unsteady_notice(a, mode)
         raise e
     state["switched"] = True
     store.save(state)
