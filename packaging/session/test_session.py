@@ -101,8 +101,8 @@ def build(m="j316", carrier=UNITY, linked=True):
     g = FakeGraph()
     voicing = g.node(f"effect_output.{m}-convolver")
     protect = g.node(sgs.PROTECT_INPUT, carrier)
-    pout = g.node(f"sgv2.protect.{m}.out")
-    spk = g.node(f"sgv2.speaker.{m}")
+    pout = g.node(f"sgv2.protect.{m}.out", UNITY)
+    spk = g.node(f"sgv2.speaker.{m}", UNITY)
     sn = g.node(f"sgv2.sense.{m}", UNITY) if sense else None
     p = {
         "v": [g.port(voicing, "out", f"AUX{i}") for i in range(amps)],
@@ -200,22 +200,30 @@ class Checks(unittest.TestCase):
                     dict(unity, channelVolumes=[0.027] * amps),
                     dict(unity, volume=1.5),
                     dict(unity, mute=True),
+                    dict(unity, softVolumes=[3.375] * amps),
+                    dict(unity, softMute=True),
+                    dict(unity, params=["channelmix.min-volume", 3.0]),
+                    dict(unity, params=["audioconvert.filter-graph", "{ nodes = [ ] }"]),
                 ):
                     params["Props"] = [bad]
                     self.assertEqual(s.check(g), (True, False), (m, name, bad))
                 params["Props"] = [unity]
+                # what a healthy node reports (PipeWire 1.6.12)
+                params["Props"] = [dict(unity, softMute=False, softVolumes=[1.0] * amps, params=[
+                    "channelmix.disable", True, "channelmix.min-volume", 0.0, "channelmix.max-volume", 10.0,
+                    "channelmix.lock-volumes", True, "audioconvert.filter-graph.disable", False,
+                    "audioconvert.filter-graph", ""])]
                 self.assertEqual(s.check(g), (True, True), m)
 
-    def test_props_that_arrive_late_behind_the_protection_are_checked_then(self):
-        # Not reported yet is no fault: healthy speakers must not stay held.
+    def test_a_volume_not_reported_behind_the_protection_is_not_proven(self):
         for name in ("sgv2.protect.j316.out", "sgv2.speaker.j316"):
             g, _, s = build("j316")
             info = g.objs[g.node_id(name)]["info"]
-            for params in ({}, {"Props": []}):
+            for params in ({}, {"Props": []}, {"Props": [{}]}, {"Props": [{"volume": 1.0, "mute": False}]}):
                 info["params"] = params
-                self.assertEqual(s.check(g), (True, True), (name, params))
-            info["params"] = {"Props": [dict(UNITY, channelVolumes=[3.375] * 6)]}
-            self.assertEqual(s.check(g), (True, False), name)
+                self.assertEqual(s.check(g), (True, False), (name, params))
+            info["params"] = {"Props": [UNITY]}
+            self.assertEqual(s.check(g), (True, True), name)
 
     def test_a_missing_stage_fails_closed(self):
         g, _, s = build()
