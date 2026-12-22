@@ -3,7 +3,7 @@
 ## Principles
 
 1. **Do what macOS does.** The protection unit, its position in the speaker graph, its inputs, its parameters and its failure behaviour all follow macOS. Behaviour comes from the behaviour specification. Parameters come from the user's own tuning bundle at runtime. Gaps are marked `TODO(SPEC)` and are closed from the specification or from macOS reference traces, never by guessing. No invented margins, heuristics or extra stages.
-2. **Two first-class units from the start.** spp3 and lsm2 share one framework (`sgv2-core::ProtectionUnit`), with atsp following.
+2. **One framework for every unit.** spp3, lsm2 and atsp share `sgv2-core::ProtectionUnit`.
 3. **Parity is the acceptance test.** Each unit's per-quantum state must match macOS's on identical input, within stated tolerances, including the failure and edge cases (`tools/diffrig`).
 4. **Fast and real-time safe.** No allocation, locks or syscalls in the audio path. NEON kernels, with scalar references that must match them. Only the unit's own algorithmic latency is added. Sense is ingested synchronously, at the smallest period the hardware qualifies.
 
@@ -112,7 +112,7 @@ speakerguardd replaces what a machine runs today only once that machine passes t
 - a clean boot log;
 - loudness and clarity measured against macOS.
 
-Until then that machine keeps what it runs today.
+Until then no speaker daemon runs on that machine, and the kernel's own limit holds the speakers.
 
 ## Versions and the switch to main
 
@@ -128,6 +128,6 @@ git commit --amend --no-edit                                                    
 git push origin main                                                               # fast-forward: main's old history stays reachable
 ```
 
-The result is one merge commit whose first parent is the old `main` and second parent is `v2`, and whose tree is exactly `v2`'s. That commit lands as a pull request from a `v2-switch-main` branch, so it is reviewed like any other change, and the `main` push is a fast-forward. Afterwards work continues on `main`, and `v2` is kept as an alias that follows `main` for those who track it.
+The result is one merge commit whose first parent is the old `main` and second parent is `v2`, and whose tree is exactly `v2`'s. That commit lands as a pull request from a `v2-switch-main` branch, so it is reviewed like any other change, and the `main` push is a fast-forward. Afterwards work continues on `main`; the `v2` branch stays at 1.0.0-alpha.2.
 
 The switch has been made. The last 0.1.x commit on the old `main` is tagged `v0.1-final`, and `legacy/v0.1` carries that line on for security and safety fixes only.
