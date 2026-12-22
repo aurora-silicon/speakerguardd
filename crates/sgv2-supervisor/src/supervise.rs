@@ -542,6 +542,17 @@ mod tests {
     }
 
     #[test]
+    fn a_card_that_lists_no_controls_is_never_granted() {
+        for mut s in [j316(), Supervisor::new(Expect::new(fixed2(), vec![7_300, 7_330], "Secondary"))] {
+            let mut k = Recorder::default();
+            for _ in 0..5 {
+                assert_eq!(s.tick(CLEAN, &mut k), Ok(Event::StayedReleased));
+            }
+            assert_eq!((k.renewals, k.held), (0, false));
+        }
+    }
+
+    #[test]
     fn the_neo_has_no_fault_controls_and_a_fixed_full_scale() {
         let neo = fixed2();
         let neo_card = || {
