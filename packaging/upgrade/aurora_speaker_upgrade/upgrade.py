@@ -68,6 +68,9 @@ PARAMS = "/var/lib/speakerguardd/params.bin"
 V2_CONF = "/etc/speakerguardd/speakerguardd.conf"
 STATE_V2 = "/var/lib/speakerguardd"
 LIBEXEC = ("/usr/libexec/speakerguardd-v2", "/usr/libexec/speakerguardd")
+# Where distributions install speakerguardd v2's LV2 plugin.
+LV2_DIRS = ("/usr/lib64/lv2", "/usr/lib/lv2", "/run/current-system/sw/lib/lv2")
+PLUGIN = "sgv2.lv2/libsgv2_lv2.so"
 INTERFACE_CTL = "Speaker Protection Interface"
 IF_V2, IF_UNLOCK = "Speaker Protection", "Speaker Volume Unlock"
 V2_UNITS = ("speakerguardd-v2.service", "speakerguardd.service")
@@ -348,8 +351,7 @@ def collect_key(identity, a):
                    speaker_id_source(identity, getattr(a, "chosen", collect.CHOSEN_SPID),
                                      getattr(a, "installer_dirs", collect.INSTALLER_BUNDLES)))).encode())
     here = os.path.dirname(os.path.abspath(__file__))
-    paths = [os.path.join(d, f) for d, _, files in os.walk(here) for f in files if f.endswith(".py")]
-    for p in sorted(paths) + [ipsw.CATALOG]:
+    for p in own_code() + [ipsw.CATALOG]:
         h.update(f"\0{os.path.relpath(p, here)}\0".encode())
         try:
             with open(p, "rb") as f:
@@ -1339,6 +1341,25 @@ def _cmd_run(a):
     return EXIT_OK
 
 
+def own_code():
+    """Every Python file of this tool."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    return sorted(os.path.join(d, f) for d, _, files in os.walk(here) for f in files if f.endswith(".py"))
+
+
+def judges():
+    """speakerguardd v2's programs that a switch depends on: everything in the
+    directory of its provisioning (the self-check, the supervisor, and the
+    wiring and graph code they import), the tuning compiler and the plugin."""
+    provision = tool("speakerguardd-provision")
+    paths = []
+    if provision:
+        here = os.path.dirname(os.path.realpath(provision))
+        with contextlib.suppress(OSError):
+            paths = sorted(e.path for e in os.scandir(here) if e.is_file())
+    return paths + [shutil.which("aurora-speaker-tuning"), *(os.path.join(d, PLUGIN) for d in LV2_DIRS)]
+
+
 def refusal_key(identity, installer_dirs=collect.INSTALLER_BUNDLES, store_bundle=None):
     """Bind a refusal to the running audio stack, installed tuning manifests, and what judged it."""
     h = hashlib.sha256()
@@ -1356,9 +1377,7 @@ def refusal_key(identity, installer_dirs=collect.INSTALLER_BUNDLES, store_bundle
             fingerprint = result.stdout.strip()
             if result.returncode == 0 and re.fullmatch(r"[0-9a-f]{16}", fingerprint):
                 h.update(f"audio\0{fingerprint}\0".encode())
-    paths = [os.path.abspath(__file__), os.path.abspath(collect.__file__),
-             os.path.abspath(fill_provider.__file__), os.path.abspath(lsm2_schema.__file__),
-             tool("speakerguardd-provision"), selfcheck_tool, *PARITY, GATE, ipsw.CATALOG]
+    paths = [*own_code(), *judges(), *PARITY, GATE, ipsw.CATALOG]
     paths.extend(os.path.join(d, audio_tuning.MANIFEST) for d in (installer_dirs or ()))
     if store_bundle:
         paths.append(os.path.join(store_bundle, audio_tuning.MANIFEST))
