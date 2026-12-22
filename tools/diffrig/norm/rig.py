@@ -195,9 +195,13 @@ def cmp(out, which, aids):
     def one(c):
         name, aid, fn, sets, kind = c
         src = f'{out}/{aid}_{name}.npz'
-        if not os.path.exists(src) or (aids and aid not in aids):
+        if aids and aid not in aids:
             return None
+        if not os.path.exists(src):
+            return dict(name=name, aid=aid, kind=kind, missing='no macOS reference')
         refd = np.load(src)
+        if not (len(refd['trace']) and (refd['rms'] > -90).any()):
+            return dict(name=name, aid=aid, kind=kind, missing='the macOS reference is empty or silent')
         x = fn().astype(np.float32)
         with tempfile.TemporaryDirectory() as d:
             x.tofile(f'{d}/in')
@@ -221,10 +225,15 @@ def cmp(out, which, aids):
     with ThreadPoolExecutor(os.cpu_count() or 4) as ex:
         res = [r for r in ex.map(one, cases(which)) if r]
     json.dump(res, open(f'{out}/cmp_{which}.json', 'w'))
+    lost = [r for r in res if r.get('missing')]
+    for r in lost[:20]:
+        print(f"AID{r['aid']:<3} {r['kind']:6} {r['name']}: {r['missing']}")
+    if lost or not res:
+        print(f'FAIL: {len(lost)} of {len(res)} cases have no usable macOS reference')
     by = {}
-    for r in res:
+    for r in [r for r in res if not r.get('missing')]:
         by.setdefault((r['aid'], r['kind']), []).append(r)
-    ok = True
+    ok = bool(res) and not lost
     for (aid, kind), rs in sorted(by.items()):
         bad = [r for r in rs if not gate(r)]
         ok &= not bad

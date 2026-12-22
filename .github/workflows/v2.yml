@@ -157,6 +157,7 @@ jobs:
           python3 -I tools/diffrig/run.py --self-test
           python3 -I tools/diffrig/macos/capture.py --self-test
           python3 -I tools/diffrig/aidgate/test_attest.py
+          python3 -I tools/diffrig/test_missing_refs.py
           python3 -I tools/diffrig/voicing/rig.py --self-test
       - name: Session side (wiring derivation, self-check verdicts, helper)
         if: needs.clean.outputs.session == '1'

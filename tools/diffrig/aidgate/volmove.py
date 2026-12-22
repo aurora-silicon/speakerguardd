@@ -134,6 +134,8 @@ def gate(a):
                 break
             r = residuals(ms, mh, v["step"], v["hold"], ch)
             top = max(lv for _, lv in r)
+            if all(x is None for x, _ in r):
+                ok = False; e["reason"] = f"the macOS reference has no step response ({name})"; break
             e["lanes"][name] = [None if x is None else round(x, 1) for x, _ in r]
             for c, (x, lv) in enumerate(r):
                 if x is not None and lv >= top - LANE_DB and x > worst:
@@ -145,8 +147,9 @@ def gate(a):
         res.append(e)
         print(f"AID{t['aid']:<3d} {e['verdict']:8s} {e['reason']}", flush=True)
     json.dump({"build": p["build"], "law": p["law"], "limit_db": LIMIT_DB, "s": p["s"], "entries": res}, open(a.out, "w"), indent=1)
-    print(f"{sum(x['verdict'] == 'pass' for x in res)}/{len(res)} pass")
-    return 0
+    n = sum(x["verdict"] == "pass" for x in res)
+    print(f"{n}/{len(res)} pass")
+    return 0 if res and n == len(res) else 1
 
 
 def main():

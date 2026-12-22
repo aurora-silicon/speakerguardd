@@ -19,6 +19,8 @@ AVAILABLE=$(df -Pk "$BASE" | awk 'END {print $4}')
 (( AVAILABLE >= 45 * 1024 * 1024 )) || { echo 'build volume below 45 GiB' >&2; exit 3; }
 export RUSTUP_HOME=${RUSTUP_HOME:-/srv/aurora/fast/o/LSX-farm/rustup}
 export CARGO_HOME=${CARGO_HOME:-/srv/aurora/fast/o/LSX-farm/cargo}
+# Without the pinned toolchain, PATH would silently offer the system's cargo instead.
+[[ -x $CARGO_HOME/bin/cargo && -d $RUSTUP_HOME/toolchains ]] || { echo "no toolchain in $CARGO_HOME / $RUSTUP_HOME" >&2; exit 4; }
 export PATH="$CARGO_HOME/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
 export PYTHONDONTWRITEBYTECODE=1
 umask 077

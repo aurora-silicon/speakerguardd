@@ -4,6 +4,7 @@
 set -e
 L=/srv/aurora/fast/o/LSX-farm; B=/srv/aurora/fast/o/bvb-scan; N=$1; REF=$2; shift 2
 test -e /srv/aurora/fast/STOP && { echo STOP present; exit 3; }
+[ -x $L/cargo/bin/cargo ] && [ -d $L/rustup/toolchains ] || { echo "no toolchain in $L"; exit 5; }
 export RUSTUP_HOME=$L/rustup CARGO_HOME=$L/cargo PATH=$L/cargo/bin:$PATH CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld RUSTFLAGS="-C linker-flavor=ld.lld"
 mkdir -p $B/bins
 [ -d $B/src ] || { git clone -q $L/src $B/src && git -C $B/src remote set-url origin https://github.com/aurora-silicon/speakerguardd.git; }

@@ -16,6 +16,8 @@ Two sides, one program:
   reblockers and format converters as wires, `delay`, and unfed telemetry and SysID paths. It keeps each
   AU box's output for attribution, copies the results to the buildbox, and deletes the local audio.
   numpy is not needed.
+- Missing data never passes: an AID, program or case without a complete macOS reference counts as
+  a failure and the exit status is nonzero (`tools/diffrig/test_missing_refs.py`).
 - v2 side, on the buildbox: `gate.py` renders the same program through `voicing-render`, compiled from
   the same tuning at full volume, and taps every AU box that v2's plan also has.
 
