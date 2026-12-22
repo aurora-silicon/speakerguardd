@@ -122,6 +122,12 @@ class NoSeatUser(Retry):
     first seat0 login."""
 
 
+class GraphUnsteady(Retry):
+    """The audio graph stalled under the live check and the second look did
+    not clear it. That says nothing lasting about this Mac: no refusal is
+    recorded."""
+
+
 def say(msg):
     print(f"aurora-speaker-upgrade: {msg}", file=sys.stderr, flush=True)
 
@@ -660,9 +666,9 @@ LIVE_AGAIN_S = 10
 def selfcheck_live(a, sleep=time.sleep):
     """The whole verify, once v2 runs. True when it played its silent pilots
     (it plays none without a user session). A graph that stalled under the
-    pilots gets a second look; if it stalls again the switch does not go
-    through, but that is Retry and not a refusal of this Mac: the next boot
-    tries again."""
+    pilots gets a second look, which must play them too: a look that played
+    nothing cannot clear one that refused. Otherwise the switch does not go
+    through, but as GraphUnsteady and not as a refusal of this Mac."""
     js = os.path.join(a.scratch, "selfcheck.json")
     for again in (True, False):
         with contextlib.suppress(FileNotFoundError):
@@ -672,8 +678,8 @@ def selfcheck_live(a, sleep=time.sleep):
         if r.returncode != 1 or not _only_graph_refused(js):
             break
         if not again:
-            raise Retry("the speaker graph was not steady under the running speakerguardd v2, twice: "
-                        f"{NO_SWITCH}; the next boot tries again")
+            raise GraphUnsteady("the speaker graph was not steady under the running speakerguardd v2, twice: "
+                                f"{NO_SWITCH}; try again later")
         say(f"the speaker graph was not steady yet; checking once more in {LIVE_AGAIN_S} s")
         sleep(LIVE_AGAIN_S)
     if r.returncode == 2:
@@ -683,7 +689,11 @@ def selfcheck_live(a, sleep=time.sleep):
         raise Retry("the self-check cannot run on the running speakerguardd v2 now: try again later")
     if r.returncode != 0:
         raise Refused(f"the speaker self-check refused the running speakerguardd v2 (exit {r.returncode}): {NO_SWITCH}")
-    return json.loads(read_text(js))["live_pilots"]
+    played = json.loads(read_text(js))["live_pilots"]
+    if not again and not played:
+        raise GraphUnsteady("the speaker graph was not steady under the running speakerguardd v2, and the second "
+                            f"check could not play its silent streams: {NO_SWITCH}; try again later")
+    return played
 
 
 # --- the kernel interlock (SGUP-KI) -------------------------------------------
@@ -889,7 +899,8 @@ def older_stop():
 def wait_v2(played, wait=GRANT_WAIT_S):
     """v2 runs and, once something played, its log of this start says it had
     the speakers. An idle v2 may say nothing, and the kernel also logs the
-    self-check's own grant."""
+    self-check's own grant. After a hard amp fault v2 keeps running but gives
+    the speakers up until it restarts, whatever it had before."""
     unit = v2_unit()
     end = time.monotonic() + wait
     while time.monotonic() < end:
@@ -899,6 +910,8 @@ def wait_v2(played, wait=GRANT_WAIT_S):
             start = systemctl("show", "-p", "InvocationID", "--value", unit).stdout.strip()
             if start:
                 r = run(["journalctl", f"_SYSTEMD_INVOCATION_ID={start}", "--no-pager", "-o", "cat"])
+                if re.search(r"^amp fault, protection withdrawn until restart", r.stdout, re.M):
+                    raise Refused(f"speakerguardd v2 reported an amplifier fault: {NO_SWITCH}")
                 if re.search(r"^protection granted$", r.stdout, re.M):
                     return True
         time.sleep(0.5)
@@ -1190,9 +1203,9 @@ def _cmd_run(a):
             back_to_floor(store, state, mode, card)
             clear_seat_pending(getattr(a, "seat_pending", None))
             raise
+    # v2's gate reads this when v2 starts. The switch itself is on record only
+    # after the live check: a run cut short before that is done again.
     write_file(store.interface, "v2\n", 0o600)
-    state["switched"] = True
-    store.save(state)
     systemctl("daemon-reload")
     systemctl("reset-failed", v2_unit())
     r = systemctl("restart", v2_unit())
@@ -1200,10 +1213,15 @@ def _cmd_run(a):
         # The pilots first: with nothing playing v2 has nothing to grant.
         if r.returncode != 0 or not wait_v2(False) or not wait_v2(live_owed and selfcheck_live(a)):
             raise Refused(f"speakerguardd v2 did not take the speakers within {GRANT_WAIT_S} s: {NO_SWITCH}")
-    except (Refused, Retry):
+    except (Refused, Retry) as e:
         back_to_floor(store, state, mode, card)
         clear_seat_pending(getattr(a, "seat_pending", None))
+        if isinstance(e, GraphUnsteady):
+            floor_notice(a, mode, "the audio system was busy during the check, so speaker protection is not switched "
+                         "on yet.", "It is tried again at the next start, or now: sudo aurora-speaker-upgrade.")
         raise
+    state["switched"] = True
+    store.save(state)
     clear_seat_pending(getattr(a, "seat_pending", None))
     clear_notice(getattr(a, "notice", None))
     say(f"done: speakerguardd v2 owns the speakers ({prov.get('aid')}, macOS {prov.get('macos_build')}, "
