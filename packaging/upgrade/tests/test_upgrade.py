@@ -1541,17 +1541,18 @@ class DeadAddress(unittest.TestCase):
                 s = e
         return s, tries, said, made
 
-    def test_a_dead_address_costs_ten_seconds_once(self):
-        dead = {"2001:db8::1", "2001:db8::2"}
+    def test_a_dead_family_costs_ten_seconds_once(self):
+        dead = {"2001:db8::1", "2001:db8::2", "2001:db8::3"}
         s, tries, said, made = self.dial(dead)
-        self.assertEqual(tries, [("2001:db8::1", 10), ("2001:db8::2", 10), ("192.0.2.1", 10)])
+        self.assertEqual(tries, [("2001:db8::1", 10), ("192.0.2.1", 10)])
         self.assertEqual(s.timeout, 60)
-        self.assertEqual([x.closed for x in made], [True, True, False])
-        self.assertEqual(len(said), 2)
+        self.assertEqual([x.closed for x in made], [True, False])
+        self.assertEqual(len(said), 1)
         self.assertIn("2001:db8::1", said[0])
-        # The next block goes straight to the address that answered.
-        self.assertEqual(self.dial(dead)[1:3], ([("192.0.2.1", 10)], []))
-        # When that one goes away too, the others get their turn again.
+        # The next block goes straight to IPv4, also when the name now gives
+        # another IPv6 address (K114s: Apple's does at every lookup).
+        self.assertEqual(self.dial(dead, ("2001:db8::3", "192.0.2.2"))[1:3], ([("192.0.2.2", 10)], []))
+        # When IPv4 goes away too, IPv6 gets its turn again.
         self.assertEqual([t[0] for t in self.dial({"192.0.2.1"})[1]], ["192.0.2.1", "2001:db8::1"])
         self.assertEqual([t[0] for t in self.dial(set())[1]], ["2001:db8::1"])
 

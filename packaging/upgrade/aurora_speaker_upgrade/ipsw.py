@@ -33,7 +33,8 @@ IpswUnavailable = reader.IpswUnavailable
 # Every block is a connection of its own, and urllib tries a server's
 # addresses in order, each for the whole read timeout: with IPv6 up but dead,
 # each block first waited a minute or two. So an address gets this long to
-# connect, and one that did not answer goes to the end of the line.
+# connect, and once one did not answer, its whole family (IPv6 or IPv4) goes
+# last: Apple's names give other addresses at every lookup.
 CONNECT_S = 10
 _HTTPSHandler = urllib.request.HTTPSHandler
 _silent = set()
@@ -44,7 +45,8 @@ def connect(address, timeout=None, source_address=None, *, tell=None):
     host, port = address
     found = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
     error = OSError(f"{host} has no address")
-    for family, kind, proto, _, to in sorted(found, key=lambda i: i[4] in _silent):
+    while found:
+        family, kind, proto, _, to = found.pop(min(range(len(found)), key=lambda i: found[i][0] in _silent))
         s = None
         try:
             s = socket.socket(family, kind, proto)
@@ -53,15 +55,16 @@ def connect(address, timeout=None, source_address=None, *, tell=None):
                 s.bind(source_address)
             s.connect(to)
             s.settimeout(timeout if isinstance(timeout, (int, float)) else None)
-            _silent.discard(to)
+            _silent.discard(family)
             return s
         except OSError as e:
             error = e
             if s is not None:
                 s.close()
-            if to not in _silent and tell:
-                tell(f"{host} does not answer at {to[0]} ({e}); trying its next address")
-            _silent.add(to)
+            if family not in _silent and tell:
+                tell(f"{host} does not answer at {to[0]} ({e}); "
+                     f"{'IPv6' if family == socket.AF_INET6 else 'IPv4'} goes last from now on")
+            _silent.add(family)
     raise error
 
 
