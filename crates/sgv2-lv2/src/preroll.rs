@@ -105,6 +105,23 @@ impl PreRoll {
         self.len
     }
 
+    /// Consecutive genuine program-silence frames when this stage replaced the
+    /// buffer with zeros (`Drop` or `Hold`), or `None` when the buffer carries
+    /// the program (`Pass` or `Drain`) so downstream stages inspect it directly.
+    ///
+    /// In `Drop`, the program was cut mid-waveform and has not yet stayed
+    /// silent for [`SILENT_RUN`] frames, so returning the real trailing count
+    /// keeps the grant gate's hold-and-ramp on re-grant. In `Hold`, at least
+    /// [`SILENT_RUN`] frames of genuine silence preceded any held wake, so a
+    /// grant opens without cutting into the wake's first frames.
+    pub fn silent_run_override(&self) -> Option<u32> {
+        match self.state {
+            State::Drop => Some(self.zero_run),
+            State::Hold => Some(self.zero_run.max(SILENT_RUN)),
+            State::Pass | State::Drain => None,
+        }
+    }
+
     /// The histories are cleared (a stream starts): nothing kept.
     pub fn reset(&mut self) {
         self.head = 0;
