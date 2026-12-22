@@ -94,9 +94,10 @@ GATE = "/usr/share/speakerguardd/gate.json"
 MARK = "# aurora-speaker-upgrade: the bundle collected for this Mac"
 
 EXIT_OK, EXIT_REFUSED, EXIT_RETRY, EXIT_ERROR = 0, 1, 2, 3
-# --at-boot only: the restore image was not reachable. The boot unit starts
-# again after a while on this one (RestartForceExitStatus).
-EXIT_UNREACHABLE = 4
+# --at-boot only: the restore image was not reachable, or seat0 changed hands
+# during the switch. The boot unit starts again after a while on this one
+# (RestartForceExitStatus).
+EXIT_AGAIN = 4
 # What a refusal leaves: never an older speaker daemon.
 NO_SWITCH = ("nothing switched; no older speaker daemon is started (where speakerguardd v2 does not run, the kernel's "
              "own limit holds the speakers)")
@@ -123,6 +124,12 @@ class NoSeatUser(Retry):
     wizard or a multi-user Mac before the first login). The boot unit leaves
     the speakers at the floor without writing refused.json and retries on the
     first seat0 login."""
+
+
+class SeatMoved(Retry):
+    """The switch failed while seat0 changed hands (the first-run wizard's
+    session ended and the new user logged in): the failure says nothing about
+    this Mac. No refusal is recorded and the boot unit runs again."""
 
 
 def say(msg):
@@ -528,9 +535,8 @@ def _uid_range(path="/etc/login.defs"):
     return lo, hi
 
 
-def seat0_user(etc="/etc"):
-    """The regular user of seat0's active session, or None (no session, a
-    greeter, no logind). Matches speakerguardd-provision's seat0_user()."""
+def seat0_session():
+    """(id, user name, class) of seat0's active session, or None."""
     try:
         sid = subprocess.run(
             ["loginctl", "show-seat", "seat0", "--property=ActiveSession", "--value"],
@@ -545,10 +551,17 @@ def seat0_user(etc="/etc"):
     except (OSError, subprocess.TimeoutExpired):
         return None
     props = dict(l.split("=", 1) for l in out.splitlines() if "=" in l)
-    if props.get("Class") != "user":
+    return sid, props.get("Name", ""), props.get("Class", "")
+
+
+def seat0_user(etc="/etc"):
+    """The regular user of seat0's active session, or None (no session, a
+    greeter, no logind). Matches speakerguardd-provision's seat0_user()."""
+    session = seat0_session()
+    if session is None or session[2] != "user":
         return None
     try:
-        pw = pwd.getpwnam(props.get("Name", ""))
+        pw = pwd.getpwnam(session[1])
     except (KeyError, TypeError):
         return None
     lo, hi = _uid_range(os.path.join(etc, "login.defs"))
@@ -1100,6 +1113,19 @@ def cmd_collect(a):
     return EXIT_OK
 
 
+def switch_failed(a, seat, e):
+    """After a failed switch: raises SeatMoved when seat0's session is no
+    longer `seat`, the one it started with. What the self-check looked at (the
+    session's PipeWire, its user) may have gone away under it."""
+    if seat0_session() == seat:
+        clear_seat_pending(getattr(a, "seat_pending", None))
+        return
+    if getattr(a, "at_boot", False):
+        # The next login retries at once, the unit itself after a while.
+        mark_seat_pending(getattr(a, "seat_pending", None))
+    raise SeatMoved(f"seat0's session changed during the switch ({str(e).splitlines()[0]})") from None
+
+
 def _cmd_run(a):
     store = Store(a.store)
     identity = collect.Identity(a.adt)
@@ -1155,7 +1181,7 @@ def _cmd_run(a):
             # A fresh install's first boot often has no network yet (Wi-Fi
             # is joined in the first-run wizard, or by the user after the
             # login). The unit starts this run again every minute
-            # (EXIT_UNREACHABLE), and the next regular login on seat0 retries
+            # (EXIT_AGAIN), and the next regular login on seat0 retries
             # at once (speakerguardd-seat), as for a missing seat user.
             mark_seat_pending(getattr(a, "seat_pending", None))
             floor_notice(a, mode,
@@ -1184,6 +1210,7 @@ def _cmd_run(a):
         raise Refused("this kernel has no v2 speaker interface, so no switch is possible: no speaker daemon runs "
                       "and the kernel's own limit holds the speakers (the bundle is stored; run again on a newer kernel)")
     for attempt in range(2):
+        seat = seat0_session()
         write_file(PROVISION_CONF, provision_conf_with(read_text(PROVISION_CONF), store.bundle))
         try:
             if mode == "dual":
@@ -1215,9 +1242,9 @@ def _cmd_run(a):
                     say("seat0 user logged in while deferring; retrying now")
                     continue
             raise
-        except (Refused, Retry):
+        except (Refused, Retry) as e:
             back_to_floor(store, state, mode, card)
-            clear_seat_pending(getattr(a, "seat_pending", None))
+            switch_failed(a, seat, e)
             raise
     write_file(store.interface, "v2\n", 0o600)
     state["switched"] = True
@@ -1229,9 +1256,9 @@ def _cmd_run(a):
         # The pilots first: with nothing playing v2 has nothing to grant.
         if r.returncode != 0 or not wait_v2(False) or not wait_v2(live_owed and selfcheck_live(a)):
             raise Refused(f"speakerguardd v2 did not take the speakers within {GRANT_WAIT_S} s: {NO_SWITCH}")
-    except (Refused, Retry):
+    except (Refused, Retry) as e:
         back_to_floor(store, state, mode, card)
-        clear_seat_pending(getattr(a, "seat_pending", None))
+        switch_failed(a, seat, e)
         raise
     clear_seat_pending(getattr(a, "seat_pending", None))
     clear_notice(getattr(a, "notice", None))
@@ -1472,7 +1499,7 @@ def main(argv=None):
         return EXIT_REFUSED
     except Retry as e:
         say(f"not now: {e}")
-        return EXIT_UNREACHABLE if isinstance(e, Unreachable) and a.at_boot else EXIT_RETRY
+        return EXIT_AGAIN if isinstance(e, (Unreachable, SeatMoved)) and a.at_boot else EXIT_RETRY
     except collect.CollectError as e:
         say(f"REFUSED: {e}")
         return EXIT_REFUSED

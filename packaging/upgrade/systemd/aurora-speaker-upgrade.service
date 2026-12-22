@@ -20,7 +20,7 @@ ExecStart=/usr/bin/aurora-speaker-upgrade run --at-boot
 # boot until the kernel, speakerguardd or the parity attestation changes.
 SuccessExitStatus=1 2
 # 4 = the restore image was not reachable (Wi-Fi is often joined only after
-# the login): try again until the network is up. It must stay out of
+# the login), or the login session changed during the switch: try again. It must stay out of
 # SuccessExitStatus, systemd does not restart a oneshot unit for a success.
 RestartForceExitStatus=4
 RestartSec=60

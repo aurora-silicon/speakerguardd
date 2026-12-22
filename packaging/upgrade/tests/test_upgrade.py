@@ -763,7 +763,7 @@ class FirstBootNoSeatRetry(unittest.TestCase):
 
     def run_upgrade(self, at_boot, prov_rc, prov_stderr="", selfcheck_err=None, existing_marker=False,
                     prov_sequence=None, seat_after_mark=None, acquire_exc=None, rows=True, mode="dual",
-                    existing_notice=False, store_setup=None, **args):
+                    existing_notice=False, store_setup=None, sessions=(None,), v2_starts=True, **args):
         import contextlib
         import stat
         import subprocess
@@ -792,6 +792,7 @@ class FirstBootNoSeatRetry(unittest.TestCase):
             if store_setup:
                 store_setup(up, up.Store(store), ident, a)
 
+            seats = list(sessions)
             events = []
             prov_calls = []
             seq = list(prov_sequence) if prov_sequence is not None else [(prov_rc, prov_stderr)]
@@ -852,10 +853,11 @@ class FirstBootNoSeatRetry(unittest.TestCase):
                 (up, "run_v2", fake_run_v2),
                 (up, "selfcheck", fake_selfcheck),
                 (up, "systemctl", lambda *args: subprocess.CompletedProcess(args, 0, "", "")),
-                (up, "wait_v2", lambda played: True),
+                (up, "wait_v2", lambda played: v2_starts),
                 (up, "back_to_floor", spy_back),
                 (up, "mark_seat_pending", spy_mark),
                 (up, "seat0_user", fake_seat0_user),
+                (up, "seat0_session", lambda: seats.pop(0) if len(seats) > 1 else seats[0]),
             ]
             with contextlib.ExitStack() as stack:
                 for target, attr, val in patches:
@@ -959,7 +961,9 @@ class FirstBootNoSeatRetry(unittest.TestCase):
         import contextlib
         from unittest import mock
         from aurora_speaker_upgrade import upgrade as up
-        for argv, err, want in ((["run", "--at-boot"], up.Unreachable("dns"), up.EXIT_UNREACHABLE),
+        for argv, err, want in ((["run", "--at-boot"], up.Unreachable("dns"), up.EXIT_AGAIN),
+                                (["run", "--at-boot"], up.SeatMoved("moved"), up.EXIT_AGAIN),
+                                (["run"], up.SeatMoved("moved"), up.EXIT_RETRY),
                                 (["run"], up.Unreachable("dns"), up.EXIT_RETRY),
                                 (["run", "--at-boot"], up.NoSeatUser("nobody"), up.EXIT_RETRY),
                                 (["run", "--at-boot"], up.Retry("busy"), up.EXIT_RETRY),
@@ -971,6 +975,32 @@ class FirstBootNoSeatRetry(unittest.TestCase):
                     self.assertEqual(up.main(argv), want, (argv, err))
             finally:
                 os.umask(old_umask)
+
+    def test_a_login_during_the_switch_is_no_refusal(self):
+        """speakerguardd#470: the first-run wizard's session ended under the
+        self-check, which failed; nothing was tried again in that boot."""
+        from aurora_speaker_upgrade import upgrade as up
+        wizard, user = ("c1", "gnome-initial-setup", "greeter"), ("2", "alice", "user")
+        gone = up.Refused("the speaker self-check refused this Mac (exit 3)")
+        for name, args in (("self-check", {"selfcheck_err": gone}), ("provisioning", {"prov_rc": 3}),
+                           ("cannot run", {"selfcheck_err": up.Retry("cannot run now")}), ("v2 start", {"v2_starts": False})):
+            for after in (user, None):
+                with self.subTest(name, after=after):
+                    res = self.run_upgrade(**{"at_boot": True, "prov_rc": 0, "sessions": (wizard, after), **args})
+                    self.assertIsInstance(res["exc"], up.SeatMoved)
+                    self.assertEqual(res["back_calls"], 1)
+                    self.assertFalse(res["refused_exists"])
+                    self.assertFalse(res["switched"])
+                    self.assertFalse(res["interface_exists"])
+                    self.assertTrue(res["marker_exists"])
+        res = self.run_upgrade(at_boot=False, prov_rc=0, sessions=(wizard, user), selfcheck_err=gone)
+        self.assertIsInstance(res["exc"], up.SeatMoved)
+        self.assertFalse(res["marker_exists"])
+        # The same session before and after: a refusal, as before.
+        res = self.run_upgrade(at_boot=True, prov_rc=0, sessions=(user, user), selfcheck_err=gone)
+        self.assertNotIsInstance(res["exc"], up.SeatMoved)
+        self.assertTrue(res["refused_exists"])
+        self.assertFalse(res["marker_exists"])
 
     def stored(self, change=None, **args):
         """A login's run (no network) after a boot run stored the tuning."""
