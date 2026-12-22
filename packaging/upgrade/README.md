@@ -100,7 +100,8 @@ boot starts it again wherever the gate qualifies the board.
 
 Exit codes: 0 done (or nothing to do), 1 refused (nothing switched; no older
 daemon starts), 2 not now (retry), 3 internal error (nothing switched),
-4 (`--at-boot` only) the restore image was not reachable.
+4 (`--at-boot` only) the restore image was not reachable, or seat0's session
+changed during the switch; the unit starts again.
 
 The boot service runs after `multi-user.target` and any scheduled Aurora
 Stage 2 commit. A slow restore image fetch can then finish independently
@@ -139,6 +140,10 @@ in the first-run wizard, the run records no refusal and writes the same
 (`RestartForceExitStatus=4`) with one attempt each, so the switch follows
 within about a minute of the network coming up. The next regular login on
 `seat0` tries at once, and so does the next boot.
+
+A switch that fails while `seat0`'s session changes (the first-run wizard
+ends and the new user logs in) says nothing about the Mac: no refusal is
+recorded, and the boot run exits 4 as above.
 
 A boot run that stored the tuning but did not switch (no seat user yet) does
 not fetch it again: the next one uses the stored bundle, without network, as

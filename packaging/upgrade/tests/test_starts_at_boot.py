@@ -40,7 +40,7 @@ class UpgradeUnit(unittest.TestCase):
         # An unreachable restore image starts the run again. systemd ignores
         # RestartForceExitStatus= for a oneshot unit's successful exit, so the
         # code must not be in SuccessExitStatus= too.
-        self.assertIn(f"RestartForceExitStatus={up.EXIT_UNREACHABLE}", lines)
+        self.assertIn(f"RestartForceExitStatus={up.EXIT_AGAIN}", lines)
         self.assertIn("RestartSec=60", lines)
 
 
