@@ -255,6 +255,53 @@ class RecordsThisReaderDoesNotRead(unittest.TestCase):
             collect.for_this_reader(b)
 
 
+class LiveCheck(unittest.TestCase):
+    """J316s, Ubuntu GNOME: the first pilots right after the login hit a
+    stalled graph, and the refusal kept every later boot from trying."""
+
+    def live(self, *results):
+        """selfcheck_live with one (exit code, [(step, result)]) per verify."""
+        import tempfile
+        import types
+        from unittest import mock
+        from aurora_speaker_upgrade import upgrade as up
+        todo, slept = list(results), []
+
+        def verify(argv, **_kw):
+            code, steps = todo.pop(0)
+            if steps is not None:
+                with open(argv[argv.index("--json") + 1], "w") as f:
+                    json.dump({"steps": [{"name": n, "result": r, "detail": "x"} for n, r in steps],
+                               "live_pilots": code == 0}, f)
+            return types.SimpleNamespace(returncode=code, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(up, "run_v2", verify), \
+                mock.patch.object(up, "tool", lambda n: n), mock.patch.object(up, "say"):
+            try:
+                out = up.selfcheck_live(types.SimpleNamespace(scratch=d), sleep=slept.append)
+            except (up.Refused, up.Retry) as e:
+                out = type(e)
+        self.assertEqual(todo, [])
+        return out, slept
+
+    def test_a_stalled_graph_gets_a_second_look(self):
+        from aurora_speaker_upgrade import upgrade as up
+        good = [("kernel", "pass"), ("hardware", "pass"), ("voicing", "pass")]
+        stalled, passed = (1, good + [("graph", "refused")]), (0, good + [("graph", "pass")])
+        self.assertEqual(self.live(passed), (True, []))
+        self.assertEqual(self.live(stalled, passed), (True, [up.LIVE_AGAIN_S]))
+        self.assertEqual(self.live(stalled, stalled), (up.Retry, [up.LIVE_AGAIN_S]))
+
+    def test_any_other_failure_still_refuses_at_once(self):
+        from aurora_speaker_upgrade import upgrade as up
+        stalled = (1, [("kernel", "pass"), ("graph", "refused")])
+        for bad in ((1, [("kernel", "pass"), ("hardware", "refused")]), (1, [("voicing", "refused")]), (1, None),
+                    (3, [("internal", "error")]), (3, [("graph", "refused")])):
+            with self.subTest(bad):
+                self.assertEqual(self.live(bad), (up.Refused, []))
+                self.assertEqual(self.live(stalled, bad), (up.Refused, [up.LIVE_AGAIN_S]))
+
+
 class DualKernelRun(unittest.TestCase):
     """cmd_run on a dual kernel (linux 98cb6a86+): any older daemon stops, the tuning
     compiles, the interface goes to the lease right before the self-check

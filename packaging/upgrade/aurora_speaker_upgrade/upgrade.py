@@ -565,6 +565,16 @@ def _cannot_reason(path):
     return None
 
 
+def _only_graph_refused(path):
+    """Whether verify's audio graph step alone refused: its other steps
+    (kernel, hardware, tuning) come first and passed."""
+    try:
+        steps = json.loads(read_text(path) or "{}").get("steps", [])
+    except ValueError:
+        return False
+    return [st.get("name") for st in steps if isinstance(st, dict) and st.get("result") != "pass"] == ["graph"]
+
+
 def selfcheck(a, mode=None):
     """SGFIX's verify: 0 pass, 1 refused, 2 cannot run, 3 error. Until
     `verify` exists: a passing record for this kernel and blob, else a full
@@ -643,14 +653,29 @@ def selfcheck(a, mode=None):
     raise Refused(f"the speaker self-check refused this Mac (exit {code}): {NO_SWITCH}")
 
 
-def selfcheck_live(a):
+# A login's own load can stall the audio graph while the pilots play.
+LIVE_AGAIN_S = 10
+
+
+def selfcheck_live(a, sleep=time.sleep):
     """The whole verify, once v2 runs. True when it played its silent pilots
-    (it plays none without a user session)."""
+    (it plays none without a user session). A graph that stalled under the
+    pilots gets a second look; if it stalls again the switch does not go
+    through, but that is Retry and not a refusal of this Mac: the next boot
+    tries again."""
     js = os.path.join(a.scratch, "selfcheck.json")
-    with contextlib.suppress(FileNotFoundError):
-        os.unlink(js)
-    r = run_v2([tool("speakerguardd-selfcheck"), "verify", "--params", PARAMS, "--json", js])
-    sys.stderr.write(r.stderr[-3000:])
+    for again in (True, False):
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(js)
+        r = run_v2([tool("speakerguardd-selfcheck"), "verify", "--params", PARAMS, "--json", js])
+        sys.stderr.write(r.stderr[-3000:])
+        if r.returncode != 1 or not _only_graph_refused(js):
+            break
+        if not again:
+            raise Retry("the speaker graph was not steady under the running speakerguardd v2, twice: "
+                        f"{NO_SWITCH}; the next boot tries again")
+        say(f"the speaker graph was not steady yet; checking once more in {LIVE_AGAIN_S} s")
+        sleep(LIVE_AGAIN_S)
     if r.returncode == 2:
         why = _cannot_reason(js)
         if why:
