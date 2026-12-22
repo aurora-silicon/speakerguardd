@@ -108,6 +108,12 @@ of the Stage 2 rollback deadline. The service does not pull in
 `network-online.target` on every boot. Only a run that needs tuning waits
 for the restore image to become reachable.
 
+Once v2 runs, the whole self-check runs again with silent streams. If only
+its audio graph step refuses (a login's load can stall the graph), it runs a
+second time after 10 s. If that fails too, or could not play its streams (the
+user logged out), nothing is switched, and it is "not now" and not a refusal:
+none is recorded, and a boot run leaves a login notice.
+
 At boot (`aurora-speaker-upgrade.service`, `run --at-boot`), a refusal is
 recorded in `/var/lib/aurora-speaker-upgrade/refused.json` and not tried
 again until the kernel, the live speaker wiring or sound modules,
