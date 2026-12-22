@@ -19,6 +19,11 @@ ExecStart=/usr/bin/aurora-speaker-upgrade run --at-boot
 # busy) are outcomes, not failures of the unit. A refusal is not retried at
 # boot until the kernel, speakerguardd or the parity attestation changes.
 SuccessExitStatus=1 2
+# 4 = the restore image was not reachable (Wi-Fi is often joined only after
+# the login): try again until the network is up. It must stay out of
+# SuccessExitStatus, systemd does not restart a oneshot unit for a success.
+RestartForceExitStatus=4
+RestartSec=60
 TimeoutStartSec=900
 StateDirectory=aurora-speaker-upgrade
 StateDirectoryMode=0700

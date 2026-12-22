@@ -99,7 +99,8 @@ boot starts it again wherever the gate qualifies the board.
    installer's bundle, where that qualifies), or nothing runs.
 
 Exit codes: 0 done (or nothing to do), 1 refused (nothing switched; no older
-daemon starts), 2 not now (retry), 3 internal error (nothing switched).
+daemon starts), 2 not now (retry), 3 internal error (nothing switched),
+4 (`--at-boot` only) the restore image was not reachable.
 
 The boot service runs after `multi-user.target` and any scheduled Aurora
 Stage 2 commit. A slow restore image fetch can then finish independently
@@ -134,8 +135,16 @@ refusal clears the marker.
 If the pinned restore image still cannot be reached when the boot run's
 network budget (below) runs out, as on a fresh install whose Wi-Fi is joined
 in the first-run wizard, the run records no refusal and writes the same
-`seat-pending` marker: the next regular login on `seat0` tries again, and so
-does the next boot.
+`seat-pending` marker and exits 4. The unit then starts again every 60 s
+(`RestartForceExitStatus=4`) with one attempt each, so the switch follows
+within about a minute of the network coming up. The next regular login on
+`seat0` tries at once, and so does the next boot.
+
+A boot run that stored the tuning but did not switch (no seat user yet) does
+not fetch it again: the next one uses the stored bundle, without network, as
+long as it is intact and nothing it was made from changed (this unit's own
+values, this tool's code, the restore image pin). `run` by hand always
+fetches.
 
 When a boot run leaves the speakers at the kernel's floor on a kernel that
 serves both interfaces (where nothing but this switch puts them on v2), it
@@ -152,7 +161,8 @@ with a Speaker link), the run stops at once with "not now" and says that
 this kernel's device tree lacks the speaker amp nodes. The speakers stay
 at the kernel's own limit, and the next boot on a kernel and boot update
 that carries the nodes tries again. A boot run also keeps starting new
-attempts at the pinned restore image every 5 s for 180 s (a retry-start
+attempts at the pinned restore image every 5 s for 180 s (the first run of a
+boot only; a retry-start
 budget; an attempt started in it runs under the reader's own HTTP
 timeouts): on a J413 `network-online.target` was reached before DNS
 answered. Only "cannot be read now" is tried again; any answer from the

@@ -525,7 +525,8 @@ class DualKernelRun(unittest.TestCase):
                 calls.append(("session_stop",))
                 if not session_stop_ok:
                     raise up.Refused("the seat user's audio session did not stop")
-            a = types.SimpleNamespace(store=store, adt=None, no_switch=False, force=False, scratch=os.path.join(d, "s"))
+            a = types.SimpleNamespace(store=store, adt=None, no_switch=False, force=False, scratch=os.path.join(d, "s"),
+                                      chosen="/nonexistent", installer_dirs=[], ipsw=None)
             with contextlib.ExitStack() as es:
                 es.enter_context(mock.patch.object(up.collect, "Identity", Ident))
                 es.enter_context(mock.patch.object(up, "interface_mode", return_value=("dual", "1")))
@@ -634,7 +635,8 @@ class V2OnlyKernelRun(unittest.TestCase):
                 if not session_stop_ok:
                     raise up.Refused("the seat user's audio session did not stop")
 
-            a = types.SimpleNamespace(store=store, adt=None, no_switch=False, force=False, scratch=os.path.join(d, "s"))
+            a = types.SimpleNamespace(store=store, adt=None, no_switch=False, force=False, scratch=os.path.join(d, "s"),
+                                      chosen="/nonexistent", installer_dirs=[], ipsw=None)
             with contextlib.ExitStack() as es:
                 es.enter_context(mock.patch.object(up.collect, "Identity", Ident))
                 es.enter_context(mock.patch.object(up, "interface_mode", return_value=("v2-only", "0")))
@@ -865,7 +867,7 @@ class FirstBootNoSeatRetry(unittest.TestCase):
 
     def run_upgrade(self, at_boot, prov_rc, prov_stderr="", selfcheck_err=None, existing_marker=False,
                     prov_sequence=None, seat_after_mark=None, acquire_exc=None, rows=True, mode="dual",
-                    existing_notice=False):
+                    existing_notice=False, store_setup=None, **args):
         import contextlib
         import stat
         import subprocess
@@ -884,12 +886,15 @@ class FirstBootNoSeatRetry(unittest.TestCase):
             if existing_notice:
                 up.write_notice("old", notice)
             bundle = {"manifest.json": json.dumps({"unit_id": "u1", "aid": "AID34", "macos_build": "27.2"}).encode()}
-            ident = types.SimpleNamespace(unit="u1", acoustic=34, matches_dt=lambda: True)
+            ident = types.SimpleNamespace(unit="u1", acoustic=34, board="j1", spts=b"ts", matches_dt=lambda: True)
             a = types.SimpleNamespace(
                 store=store, adt=None, at_boot=at_boot, force=False, no_switch=False,
                 seat_pending=marker, notice=notice, scratch=os.path.join(d, "scratch"),
                 chosen=collect.CHOSEN_SPID, installer_dirs=[], ipsw=None,
             )
+            vars(a).update(args)
+            if store_setup:
+                store_setup(up, up.Store(store), ident, a)
 
             events = []
             prov_calls = []
@@ -979,6 +984,7 @@ class FirstBootNoSeatRetry(unittest.TestCase):
                     "switched": up.Store(store).state().get("switched"),
                     "notice": open(notice).read() if os.path.exists(notice) else None,
                     "acquire_waits": acquire_waits,
+                    "state": up.Store(store).state(),
                     "notice_dir_mode": stat.S_IMODE(os.stat(os.path.dirname(notice)).st_mode)
                     if os.path.exists(notice) else None,
                     "notice_mode": stat.S_IMODE(os.stat(notice).st_mode) if os.path.exists(notice) else None,
@@ -1043,6 +1049,95 @@ class FirstBootNoSeatRetry(unittest.TestCase):
         self.assertIn("sudo aurora-speaker-upgrade", res["notice"])
         self.assertEqual(res["notice_mode"], 0o644)
         self.assertEqual(res["notice_dir_mode"], 0o755)
+
+    def test_no_network_later_in_the_boot_tries_once(self):
+        """speakerguardd#467: a run the unit (or a login) starts again after
+        an unreachable image makes one attempt, so the lock stays free."""
+        from aurora_speaker_upgrade import upgrade as up
+        res = self.run_upgrade(at_boot=True, prov_rc=0, existing_marker=True, acquire_exc=up.Unreachable("dns"))
+        self.assertIsInstance(res["exc"], up.Unreachable)
+        self.assertEqual(res["acquire_waits"], [0])
+        self.assertTrue(res["marker_exists"])
+
+    def test_only_an_unreachable_image_at_boot_asks_for_a_restart(self):
+        import contextlib
+        from unittest import mock
+        from aurora_speaker_upgrade import upgrade as up
+        for argv, err, want in ((["run", "--at-boot"], up.Unreachable("dns"), up.EXIT_UNREACHABLE),
+                                (["run"], up.Unreachable("dns"), up.EXIT_RETRY),
+                                (["run", "--at-boot"], up.NoSeatUser("nobody"), up.EXIT_RETRY),
+                                (["run", "--at-boot"], up.Retry("busy"), up.EXIT_RETRY),
+                                (["run", "--at-boot"], up.Refused("no"), up.EXIT_REFUSED)):
+            old_umask = os.umask(0o077)
+            try:
+                with mock.patch.object(up, "cmd_run", side_effect=err), mock.patch.object(up.os, "geteuid", return_value=0), \
+                        mock.patch.object(up, "locked", contextlib.nullcontext), mock.patch.object(up.collect, "rmtree"):
+                    self.assertEqual(up.main(argv), want, (argv, err))
+            finally:
+                os.umask(old_umask)
+
+    def stored(self, change=None, **args):
+        """A login's run (no network) after a boot run stored the tuning."""
+        from unittest import mock
+        from aurora_speaker_upgrade import upgrade as up
+        bundle = {"manifest.json": json.dumps({"unit_id": "u1", "aid": "AID34", "macos_build": "27.2"}).encode()}
+
+        def setup(up, store, ident, a):
+            store.ensure()
+            state = {"digest": up.digest(bundle), "collect_key": up.collect_key(ident, a), "switched": False,
+                     "aid": "AID34", "macos_build": "27.2", "source": "ipsw", "collected": "then"}
+            if change:
+                change(state, ident)
+            store.save(state)
+
+        with mock.patch.object(up.Store, "read_bundle", lambda _s: bundle), \
+                mock.patch.object(up.Store, "put_bundle", lambda _s, _b: self.fail("stored again")):
+            return self.run_upgrade(**{"at_boot": True, "prov_rc": 0, "existing_marker": True, "store_setup": setup,
+                                       "acquire_exc": up.Unreachable("dns"), **args})
+
+    def test_first_login_uses_the_stored_tuning_without_network(self):
+        """speakerguardd#467: the boot run fetched the tuning, then found no
+        seat user; the login's run fetches nothing."""
+        res = self.stored()
+        self.assertIsNone(res["exc"])
+        self.assertEqual(res["acquire_waits"], [])
+        self.assertTrue(res["switched"])
+        self.assertFalse(res["marker_exists"])
+        self.assertEqual((res["state"]["source"], res["state"]["collected"]), ("ipsw", "then"))
+
+    def test_stored_tuning_is_not_used_when_anything_changed(self):
+        from aurora_speaker_upgrade import upgrade as up
+        for name, change in (("bundle", lambda s, i: s.update(digest="other")),
+                             ("no key (an older version's store)", lambda s, i: s.pop("collect_key")),
+                             ("calibration", lambda s, i: setattr(i, "spts", b"new")),
+                             ("unit", lambda s, i: setattr(i, "unit", "u2"))):
+            with self.subTest(name):
+                res = self.stored(change)
+                self.assertIsInstance(res["exc"], up.Unreachable)
+                self.assertEqual(len(res["acquire_waits"]), 1)
+        for name, args in (("--force", {"force": True}), ("--ipsw", {"ipsw": "https://mirror/x.ipsw"}),
+                           ("by hand", {"at_boot": False})):
+            with self.subTest(name):
+                self.assertIsInstance(self.stored(**args)["exc"], up.Unreachable)
+
+    def test_collect_key_follows_the_code_and_the_pin(self):
+        import tempfile
+        import types
+        from unittest import mock
+        from aurora_speaker_upgrade import upgrade as up
+        ident = types.SimpleNamespace(unit="u1")
+        a = types.SimpleNamespace(chosen="/nonexistent", installer_dirs=[])
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "sub"))
+            code, pin = os.path.join(d, "sub", "x.py"), os.path.join(d, "pin.json")
+            with mock.patch.object(up, "__file__", os.path.join(d, "upgrade.py")), mock.patch.object(up.ipsw, "CATALOG", pin):
+                keys = [up.collect_key(ident, a)]
+                for path in (code, pin):
+                    with open(path, "w") as f:
+                        f.write("1")
+                    keys.append(up.collect_key(ident, a))
+                self.assertEqual(keys[-1], up.collect_key(ident, a))
+        self.assertEqual(len(set(keys)), 3)
 
     def test_no_network_by_hand_marks_nothing(self):
         from aurora_speaker_upgrade import upgrade as up

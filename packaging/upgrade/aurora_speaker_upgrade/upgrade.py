@@ -94,6 +94,9 @@ GATE = "/usr/share/speakerguardd/gate.json"
 MARK = "# aurora-speaker-upgrade: the bundle collected for this Mac"
 
 EXIT_OK, EXIT_REFUSED, EXIT_RETRY, EXIT_ERROR = 0, 1, 2, 3
+# --at-boot only: the restore image was not reachable. The boot unit starts
+# again after a while on this one (RestartForceExitStatus).
+EXIT_UNREACHABLE = 4
 # What a refusal leaves: never an older speaker daemon.
 NO_SWITCH = ("nothing switched; no older speaker daemon is started (where speakerguardd v2 does not run, the kernel's "
              "own limit holds the speakers)")
@@ -315,6 +318,41 @@ def acquire(identity, a):
                 macos_build=m.get("macos_build"), lsm2_fill_from=fill_from)
     say(f"tuning {m.get('aid')} from macOS {m.get('macos_build')} ({prov['source']})")
     return b, prov
+
+
+def collect_key(identity, a):
+    """What a collected bundle depends on: this unit's own values, this tool's
+    code and the restore image pin. The same key means a new collection would
+    give the bundle already stored."""
+    h = hashlib.sha256()
+    h.update(repr((sorted(vars(identity).items()),
+                   speaker_id_source(identity, getattr(a, "chosen", collect.CHOSEN_SPID),
+                                     getattr(a, "installer_dirs", collect.INSTALLER_BUNDLES)))).encode())
+    here = os.path.dirname(os.path.abspath(__file__))
+    paths = [os.path.join(d, f) for d, _, files in os.walk(here) for f in files if f.endswith(".py")]
+    for p in sorted(paths) + [ipsw.CATALOG]:
+        h.update(f"\0{os.path.relpath(p, here)}\0".encode())
+        try:
+            with open(p, "rb") as f:
+                h.update(hashlib.sha256(f.read()).digest())
+        except OSError:
+            h.update(b"-")
+    return h.hexdigest()
+
+
+# What acquire() says about a bundle, as the store's state keeps it.
+PROVENANCE = ("source", "macos_build", "speaker_id", "speaker_id_from", "aid", "lsm2_fill_from")
+
+
+def stored_tuning(identity, a, state, have, key):
+    """(bundle, provenance) an earlier run stored for this unit, when a new
+    collection would give the same one; None otherwise. read_bundle() checked
+    every file against the manifest, and the digest binds the manifest."""
+    if not have or a.force or a.ipsw or state.get("collect_key") != key or state.get("digest") != digest(have):
+        return None
+    if json.loads(have[audio_tuning.MANIFEST]).get("unit_id") != identity.unit:
+        return None
+    return have, {k: state[k] for k in PROVENANCE if k in state}
 
 
 # --- speakerguardd v2 --------------------------------------------------------
@@ -1139,19 +1177,33 @@ def _cmd_run(a):
     ident = card_identity(card)
     if not ident:
         raise Retry(f"cannot read the speaker card's ALSA id (card {card}): nothing changed, try again")
+    key = collect_key(identity, a)
+    # A boot run that already stored the tuning but could not switch (no seat
+    # user yet) goes on from the store: the first login needs no network.
+    stored = stored_tuning(identity, a, state, have, key) if getattr(a, "at_boot", False) else None
+    # Only the first run of a boot waits for the network. A later one (the
+    # unit's restart, a login) tries once, so that it does not hold the lock
+    # against a run by hand; the unit starts it again.
+    wait = NET_WAIT_S if getattr(a, "at_boot", False) \
+        and not os.path.lexists(getattr(a, "seat_pending", None) or SEAT_PENDING) else 0
     try:
-        b, prov = acquire_waiting(identity, a, NET_WAIT_S if getattr(a, "at_boot", False) else 0)
+        b, prov = stored or acquire_waiting(identity, a, wait)
     except Unreachable:
         if getattr(a, "at_boot", False):
             # A fresh install's first boot often has no network yet (Wi-Fi
-            # is joined in the first-run wizard). The next regular login on
-            # seat0 retries (speakerguardd-seat), as for a missing seat user.
+            # is joined in the first-run wizard, or by the user after the
+            # login). The unit starts this run again every minute
+            # (EXIT_UNREACHABLE), and the next regular login on seat0 retries
+            # at once (speakerguardd-seat), as for a missing seat user.
             mark_seat_pending(getattr(a, "seat_pending", None))
             floor_notice(a, mode,
                          "speaker protection needs the network once to read this Mac's speaker tuning, and it "
                          "was not reachable at boot.",
-                         "It is tried again at the next login and the next boot, or now: sudo aurora-speaker-upgrade.")
+                         "It is tried again within about a minute of the network coming up, or now: "
+                         "sudo aurora-speaker-upgrade.")
         raise
+    if stored:
+        say(f"tuning {prov.get('aid')} from macOS {prov.get('macos_build')} ({prov.get('source')}), stored earlier")
     same_speaker_card(mode, card, ident)
     store.ensure()
     if not have or digest(have) != digest(b):
@@ -1159,7 +1211,9 @@ def _cmd_run(a):
         say(f"stored in {store.bundle} (root only)")
     if "provision_conf_before" not in state:
         state["provision_conf_before"] = read_text(PROVISION_CONF)
-    state.update(prov, digest=digest(b), collected=time.strftime("%Y-%m-%dT%H:%M:%S%z"), switched=False)
+    if not stored:
+        state["collected"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    state.update(prov, digest=digest(b), collect_key=key, switched=False)
     store.save(state)
     if a.no_switch:
         say("collected; --no-switch: nothing switched")
@@ -1461,7 +1515,7 @@ def main(argv=None):
         return EXIT_REFUSED
     except Retry as e:
         say(f"not now: {e}")
-        return EXIT_RETRY
+        return EXIT_UNREACHABLE if isinstance(e, Unreachable) and a.at_boot else EXIT_RETRY
     except collect.CollectError as e:
         say(f"REFUSED: {e}")
         return EXIT_REFUSED
