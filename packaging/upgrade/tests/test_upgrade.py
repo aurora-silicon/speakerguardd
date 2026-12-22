@@ -255,6 +255,63 @@ class RecordsThisReaderDoesNotRead(unittest.TestCase):
             collect.for_this_reader(b)
 
 
+class LiveCheck(unittest.TestCase):
+    """J316s, Ubuntu GNOME: the first pilots right after the login hit a
+    stalled graph, and the refusal kept every later boot from trying."""
+
+    def live(self, *results):
+        """selfcheck_live with one (exit code, [(step, result)][, live_pilots])
+        per verify."""
+        import tempfile
+        import types
+        from unittest import mock
+        from aurora_speaker_upgrade import upgrade as up
+        todo, slept = list(results), []
+
+        def verify(argv, **_kw):
+            code, steps, *played = todo.pop(0)
+            if steps is not None:
+                with open(argv[argv.index("--json") + 1], "w") as f:
+                    json.dump({"steps": [{"name": n, "result": r, "detail": "x"} for n, r in steps],
+                               "live_pilots": played[0] if played else code == 0}, f)
+            return types.SimpleNamespace(returncode=code, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(up, "run_v2", verify), \
+                mock.patch.object(up, "tool", lambda n: n), mock.patch.object(up, "say"):
+            try:
+                out = up.selfcheck_live(types.SimpleNamespace(scratch=d), sleep=slept.append)
+            except (up.Refused, up.Retry) as e:
+                out = type(e)
+        self.assertEqual(todo, [])
+        return out, slept
+
+    def test_a_stalled_graph_gets_a_second_look(self):
+        from aurora_speaker_upgrade import upgrade as up
+        good = [("kernel", "pass"), ("hardware", "pass"), ("voicing", "pass")]
+        stalled, passed = (1, good + [("graph", "refused")]), (0, good + [("graph", "pass")])
+        self.assertEqual(self.live(passed), (True, []))
+        self.assertEqual(self.live(stalled, passed), (True, [up.LIVE_AGAIN_S]))
+        self.assertEqual(self.live(stalled, stalled), (up.GraphUnsteady, [up.LIVE_AGAIN_S]))
+
+    def test_a_second_look_that_played_nothing_does_not_clear_the_first(self):
+        # the user logged out in between, or v2's nodes left PipeWire
+        from aurora_speaker_upgrade import upgrade as up
+        good = [("kernel", "pass"), ("hardware", "pass"), ("voicing", "pass")]
+        stalled, nothing = (1, good + [("graph", "refused")]), (0, good + [("graph", "pass")], False)
+        self.assertEqual(self.live(stalled, nothing), (up.GraphUnsteady, [up.LIVE_AGAIN_S]))
+        # with no session from the start there was no refusal to clear
+        self.assertEqual(self.live(nothing), (False, []))
+
+    def test_any_other_failure_still_refuses_at_once(self):
+        from aurora_speaker_upgrade import upgrade as up
+        stalled = (1, [("kernel", "pass"), ("graph", "refused")])
+        for bad in ((1, [("kernel", "pass"), ("hardware", "refused")]), (1, [("voicing", "refused")]), (1, None),
+                    (3, [("internal", "error")]), (3, [("graph", "refused")])):
+            with self.subTest(bad):
+                self.assertEqual(self.live(bad), (up.Refused, []))
+                self.assertEqual(self.live(stalled, bad), (up.Refused, [up.LIVE_AGAIN_S]))
+
+
 class DualKernelRun(unittest.TestCase):
     """cmd_run on a dual kernel (linux 98cb6a86+): any older daemon stops, the tuning
     compiles, the interface goes to the lease right before the self-check
@@ -330,6 +387,53 @@ class DualKernelRun(unittest.TestCase):
         self.assertFalse(granted("nothing plays: protection released, granted again when a stream starts\n"))
         self.assertFalse(granted(own, active=3))
         self.assertFalse(granted(own, active=3, played=False))
+
+    def test_an_amp_fault_cancels_an_earlier_grant(self):
+        import types
+        from unittest import mock
+        from aurora_speaker_upgrade import upgrade as up
+        log = "protection granted\namp fault, protection withdrawn until restart: OverTemp\n"
+        for out in (log, log + "protection granted\n"):
+            def run(argv, **kw):
+                return types.SimpleNamespace(returncode=0, stderr="", stdout={"systemctl": "abc\n"}.get(argv[0], out))
+            with mock.patch.object(up, "run", run), mock.patch.object(up.time, "sleep", lambda s: None), \
+                    mock.patch.object(up, "v2_unit", return_value="speakerguardd-v2.service"), \
+                    self.assertRaisesRegex(up.Refused, "amplifier fault"):
+                up.wait_v2(True, wait=0.05)
+
+    def test_a_run_cut_short_in_the_live_check_is_not_on_record_as_switched(self):
+        from unittest import mock
+        from aurora_speaker_upgrade import upgrade as up
+        saved = []
+        save = up.Store.save
+
+        def keep(store, state):
+            saved.append(state.get("switched"))
+            save(store, state)
+
+        def cut(_a):
+            saved.append("live check")
+            raise KeyboardInterrupt
+        with mock.patch.object(up.Store, "save", keep), mock.patch.object(up, "selfcheck_live", cut), \
+                self.assertRaises(KeyboardInterrupt):
+            self.dual_run()
+        self.assertEqual(saved[-1], "live check")
+        self.assertNotIn(True, saved)
+        saved.clear()
+        with mock.patch.object(up.Store, "save", keep):
+            self.assertEqual(self.dual_run()[1], "ok")
+        self.assertIs(saved[-1], True)
+
+    def test_an_unsteady_graph_leaves_a_notice_and_no_refusal(self):
+        from unittest import mock
+        from aurora_speaker_upgrade import upgrade as up
+        notes = []
+        with mock.patch.object(up, "selfcheck_live", side_effect=up.GraphUnsteady("x")), \
+                mock.patch.object(up, "floor_notice", lambda a, mode, why, step: notes.append((mode, why, step))):
+            _calls, rc, iface = self.dual_run()
+        self.assertEqual((rc, iface), ("retry", None))
+        self.assertEqual([n[0] for n in notes], ["dual"])
+        self.assertIn("sudo aurora-speaker-upgrade", notes[0][2])
 
     def test_refusal_leaves_the_speakers_at_the_floor(self):
         """A refused switch stops v2 and brings the session back on the
