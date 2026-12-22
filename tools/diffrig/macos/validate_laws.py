@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Checks the spp3 behavioural laws against the spp3-law-* captures (and, where named, the
 older golden traces as held-out data). Prints one line per case and law; exit status 1 if any
-check fails. Reads private rig data; writes nothing.
+check fails or a capture is missing. Reads private rig data; writes nothing.
 
   validate_laws.py RIG_TRACES_DIR [law ...]      (laws: pdrv pcoil tcl env hold noff restore dezip)
 """
@@ -13,9 +13,12 @@ SR = 48000
 TUN = "/System/Library/Audio/Tunings/AID35/DSP/Strips/aid35-aufx-spp3-appl.plist"
 f32 = np.float32
 FAIL = []
+CHECKS = 0
 
 
 def say(ok, name, law, msg):
+    global CHECKS
+    CHECKS += 1
     print(f"{'PASS' if ok else 'FAIL'} {law:7s} {name:40s} {msg}")
     if not ok:
         FAIL.append((name, law))
@@ -296,7 +299,8 @@ def main(argv):
     for d in sorted(glob.glob(os.path.join(root, "spp3-law-*"))):
         name = os.path.basename(d)[len("spp3-law-"):]
         if not os.path.exists(os.path.join(d, "clsp.npz")) or not os.path.exists(os.path.join(d, "trace.jsonl.gz")):
-            continue  # incomplete capture
+            say(False, name, "-", "incomplete capture")
+            continue
         c = Case(d, rig)
         if name.startswith("pdrv") and laws & {"pdrv", "pcoil"}:
             law_power(c, "pdrv")
@@ -338,8 +342,8 @@ def main(argv):
                     law_hold(c)
                 if "pcoil" in laws and os.path.exists(os.path.join(d, "run.out.f32.gz")):
                     law_power(c, "pcoil")
-    print(f"{len(FAIL)} failed")
-    return 1 if FAIL else 0
+    print(f"{len(FAIL)} failed, {CHECKS} checked")
+    return 1 if FAIL or not CHECKS else 0
 
 
 if __name__ == "__main__":

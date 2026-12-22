@@ -12,7 +12,9 @@ and compare per segment and per unit lane:
 - a measurement fails above 0.05 dB in either direction.
 All comparisons use the original sample positions, with no latency
 compensation. The raw cross-correlation lag is reported for diagnosis.
-An AID PASSES only with a compiled chain, matching lane count and 0 over.
+An AID PASSES only with a compiled chain, matching lane count, something measured and 0 over.
+Without AIDs on the command line every AID of the tuning trees is gated: one without a macOS
+reference is NO-REF, never left out. Exit status 0 only when every AID passes.
 Per-box attribution compares each AU box's cumulative output (both sides
 fed by their own upstream chain): the first box over the gate is named.
 
@@ -150,89 +152,106 @@ def main():
     segs = meta["segments"]
     pink = next(s for s in segs if s["name"] == "pink_-6")
     os.makedirs(a.out, exist_ok=True)
-    aids = a.aids or sorted(int(d[3:]) for d in os.listdir(a.mac) if d.startswith("AID"))
+    aids = a.aids or sorted({int(d[3:]) for t in (a.mac, a.tunings27, a.tunings25) for d in os.listdir(t)
+                             if d.startswith("AID") and d[3:].isdigit()})
+    if not aids:
+        raise SystemExit("no AIDs to gate")
+    failed = []
     for aid in aids:
-        md = os.path.join(a.mac, f"AID{aid}")
-        res = {"aid": aid, "bin_rev": open(os.path.join(a.bin, "REV")).read().strip()}
-        st = json.load(open(os.path.join(md, "status.json")))
-        res["mac_tree"] = st["tree"]
-        if st["rc"]:
-            res.update(status="REF-FAIL", reason=open(os.path.join(md, "gr.log")).read()[-400:])
-            json.dump(res, open(os.path.join(a.out, f"AID{aid}.json"), "w"), indent=1)
-            print(aid, res["status"], flush=True)
-            continue
-        gm = json.load(open(os.path.join(md, "meta.json")))
-        nch = gm["channels"]
-        mac = np.fromfile(os.path.join(md, "unit_in.f32"), "<f4").reshape(-1, nch)
-        tree = a.tunings27 if st["tree"].startswith("macos-27") else a.tunings25
-        work = os.path.join(a.out, f"work-AID{aid}")
-        os.makedirs(work, exist_ok=True)
-        taps = []
-        for b in gm["boxes"]:
-            f = os.path.join(md, "boxes", f"{b['box']}.run.out.f32")
-            if os.path.exists(f):
-                taps.append((b["box"], f, os.path.join(work, f"{b['box']}.v2.f32")))
-        base = [os.path.join(a.bin, "voicing-render"), "--tunings-root", tree, "--aid", str(aid),
-                "--in", a.prog + ".f32", "--out", os.path.join(work, "v2.f32"),
-                "--info", os.path.join(work, "info.json"), "--mvsc", "1", "--mvol", "0"]
-        r = subprocess.run(base, capture_output=True, text=True, timeout=900)
-        if r.returncode:
-            res.update(status="V2-REFUSED", reason=(r.stderr or r.stdout)[-600:])
-            json.dump(res, open(os.path.join(a.out, f"AID{aid}.json"), "w"), indent=1)
-            print(aid, res["status"], flush=True)
-            continue
-        nodes = {n.get("name") for n in json.load(open(os.path.join(work, "info.json")))["plan"].get("nodes", [])}
-        missing = [t[0] for t in taps if t[0] not in nodes]
-        taps = [t for t in taps if t[0] in nodes]
-        res["boxes_not_in_v2_plan"] = missing
-        if taps:
-            cmd = list(base)
-            for name, _, vf in taps:
-                cmd += ["--tap", f"{name}={vf}"]
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
-            if r.returncode:
-                res["taps"] = "failed: " + r.stderr[-300:]
-        info = json.load(open(os.path.join(work, "info.json")))
-        res["stubs"] = info.get("stubs")
-        res["gaps"] = info.get("gaps")
-        v2 = np.fromfile(os.path.join(work, "v2.f32"), "<f4")
-        if v2.size % nch:
-            res.update(status="LANE-MISMATCH", reason=f"v2 samples {v2.size} not a multiple of {nch}")
-        else:
-            v2 = v2.reshape(-1, nch)
-            if not np.isfinite(v2).all():
-                res.update(status="NONFINITE")
-            else:
-                res["lag_frames"] = 0
-                res["xcorr_lag"] = lag_of(mac, v2, pink)
-                res.update(compare(mac, v2, segs, spreads.get(f"AID{aid}")))
-                res["status"] = "PASS" if res["over"] == 0 and not res["stubs"] else "FAIL"
-        # Per-box cumulative attribution.
-        boxes = []
-        for name, mf, vf in taps:
-            if not os.path.exists(vf):
-                continue
-            mb = np.fromfile(mf, "<f4")
-            vb = np.fromfile(vf, "<f4")
-            if mb.size != vb.size or mb.size == 0:
-                boxes.append({"box": name, "status": "width-mismatch", "mac": int(mb.size), "v2": int(vb.size)})
-                continue
-            ch = mb.size // mac.shape[0]
-            mb, vb = mb.reshape(-1, ch), vb.reshape(-1, ch)
-            c = compare(mb, vb, segs)
-            boxes.append({"box": name, "lag": 0, "xcorr_lag": lag_of(mb, vb, pink), "measured": c["measured"], "over": c["over"],
-                          "worst_db": c["worst"]["db"] if c["worst"] else None,
-                          "worst_seg": c["worst"]["seg"] if c["worst"] else None})
-        res["boxes"] = boxes
-        first = next((b for b in boxes if b.get("over") or b.get("status")), None)
-        res["first_diverging_box"] = first["box"] if first else None
+        res = gate_aid(a, aid, segs, pink, spreads)
         json.dump(res, open(os.path.join(a.out, f"AID{aid}.json"), "w"), indent=1)
-        for f in os.listdir(work):
-            if f.endswith(".f32"):
-                os.unlink(os.path.join(work, f))
         w = res.get("worst") or {}
         print(aid, res["status"], res.get("measured"), res.get("over"), res.get("lag_frames"),
-              w.get("db"), w.get("seg"), res["first_diverging_box"], flush=True)
+              w.get("db"), w.get("seg"), res.get("first_diverging_box"), flush=True)
+        if res["status"] != "PASS":
+            failed.append(aid)
+    print(f"{len(aids) - len(failed)}/{len(aids)} AIDs pass", flush=True)
+    return 1 if failed else 0
+
+
+def gate_aid(a, aid, segs, pink, spreads):
+    md = os.path.join(a.mac, f"AID{aid}")
+    res = {"aid": aid, "bin_rev": open(os.path.join(a.bin, "REV")).read().strip()}
+    if not all(os.path.isfile(os.path.join(md, f)) for f in ("status.json", "gr.log")):
+        res.update(status="NO-REF", reason="no macOS reference render")
+        return res
+    st = json.load(open(os.path.join(md, "status.json")))
+    res["mac_tree"] = st["tree"]
+    if st["rc"]:
+        res.update(status="REF-FAIL", reason=open(os.path.join(md, "gr.log")).read()[-400:])
+        return res
+    if not all(os.path.isfile(os.path.join(md, f)) for f in ("meta.json", "unit_in.f32")):
+        res.update(status="NO-REF", reason="the macOS reference render is incomplete")
+        return res
+    gm = json.load(open(os.path.join(md, "meta.json")))
+    nch = gm["channels"]
+    mac = np.fromfile(os.path.join(md, "unit_in.f32"), "<f4").reshape(-1, nch)
+    tree = a.tunings27 if st["tree"].startswith("macos-27") else a.tunings25
+    work = os.path.join(a.out, f"work-AID{aid}")
+    os.makedirs(work, exist_ok=True)
+    taps = []
+    for b in gm["boxes"]:
+        f = os.path.join(md, "boxes", f"{b['box']}.run.out.f32")
+        if os.path.exists(f):
+            taps.append((b["box"], f, os.path.join(work, f"{b['box']}.v2.f32")))
+    base = [os.path.join(a.bin, "voicing-render"), "--tunings-root", tree, "--aid", str(aid),
+            "--in", a.prog + ".f32", "--out", os.path.join(work, "v2.f32"),
+            "--info", os.path.join(work, "info.json"), "--mvsc", "1", "--mvol", "0"]
+    r = subprocess.run(base, capture_output=True, text=True, timeout=900)
+    if r.returncode:
+        res.update(status="V2-REFUSED", reason=(r.stderr or r.stdout)[-600:])
+        return res
+    nodes = {n.get("name") for n in json.load(open(os.path.join(work, "info.json")))["plan"].get("nodes", [])}
+    missing = [t[0] for t in taps if t[0] not in nodes]
+    taps = [t for t in taps if t[0] in nodes]
+    res["boxes_not_in_v2_plan"] = missing
+    if taps:
+        cmd = list(base)
+        for name, _, vf in taps:
+            cmd += ["--tap", f"{name}={vf}"]
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
+        if r.returncode:
+            res["taps"] = "failed: " + r.stderr[-300:]
+    info = json.load(open(os.path.join(work, "info.json")))
+    res["stubs"] = info.get("stubs")
+    res["gaps"] = info.get("gaps")
+    v2 = np.fromfile(os.path.join(work, "v2.f32"), "<f4")
+    if v2.size != mac.size:
+        res.update(status="LANE-MISMATCH", reason=f"v2 has {v2.size} samples, macOS {mac.size} ({nch} lanes)")
+    else:
+        v2 = v2.reshape(-1, nch)
+        if not np.isfinite(v2).all():
+            res.update(status="NONFINITE")
+        else:
+            res["lag_frames"] = 0
+            res["xcorr_lag"] = lag_of(mac, v2, pink)
+            res.update(compare(mac, v2, segs, spreads.get(f"AID{aid}")))
+            res["status"] = "PASS" if res["measured"] and res["over"] == 0 and not res["stubs"] else "FAIL"
+            if not res["measured"]:
+                res["reason"] = "nothing measured"
+    # Per-box cumulative attribution.
+    boxes = []
+    for name, mf, vf in taps:
+        if not os.path.exists(vf):
+            continue
+        mb = np.fromfile(mf, "<f4")
+        vb = np.fromfile(vf, "<f4")
+        if mb.size != vb.size or mb.size == 0:
+            boxes.append({"box": name, "status": "width-mismatch", "mac": int(mb.size), "v2": int(vb.size)})
+            continue
+        ch = mb.size // mac.shape[0]
+        mb, vb = mb.reshape(-1, ch), vb.reshape(-1, ch)
+        c = compare(mb, vb, segs)
+        boxes.append({"box": name, "lag": 0, "xcorr_lag": lag_of(mb, vb, pink), "measured": c["measured"], "over": c["over"],
+                      "worst_db": c["worst"]["db"] if c["worst"] else None,
+                      "worst_seg": c["worst"]["seg"] if c["worst"] else None})
+    res["boxes"] = boxes
+    first = next((b for b in boxes if b.get("over") or b.get("status")), None)
+    res["first_diverging_box"] = first["box"] if first else None
+    for f in os.listdir(work):
+        if f.endswith(".f32"):
+            os.unlink(os.path.join(work, f))
+    return res
 
 
 if __name__ == "__main__":

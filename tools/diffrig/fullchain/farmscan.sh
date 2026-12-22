@@ -3,7 +3,7 @@
 # (M1 Pro node ~/bvb-scan; aarch64 static builds from the buildbox). Run from the host.
 # macOS references: mac_refs.py output in $R/tainted/scan/macos (host, once).
 # Results: /Volumes/AuroraS500/traces/tainted/audio/20261106-spp3-fullchain-scan/NAME/<mac>/report.md
-set -eu
+set -euo pipefail
 N=$1; REF=$2; shift 2; MERGES="$*"
 R=/Volumes/AuroraS500/work/speakerguardd/BVB-research
 OUT=/Volumes/AuroraS500/traces/tainted/audio/20261106-spp3-fullchain-scan/$N
@@ -26,4 +26,8 @@ $SSH -n $NODE "cd $RD && for m in m2 m1pro j616s; do nice -n 19 python3 scan.py 
 mkdir -p $OUT && chmod 700 $(dirname $OUT)
 rsync -a --include='*/' --include='report.md' --include='scan.json' --include='chain-info.json' --exclude='*' $NODE:$RD/out/$N/ $OUT/
 $SSH -n $NODE "rm -rf $RD/out/$N/*/*/out.f32 $RD/out/$N/*/*/trace.jsonl"
-cat $OUT/*/report.md | grep -E 'RESULT|INFORMATIONAL'
+# every Mac needs a passing result from this run: a scan that stopped, or had no references, fails
+for m in m2 m1pro j616s; do
+  $SSH -n $NODE "cat $RD/out-$N-$m.log" | grep -E 'RESULT|INFORMATIONAL' || echo "RESULT $m: FAIL (no result)"
+done | tee $OUT/results.txt
+[ "$(grep -c '^RESULT .*: PASS' $OUT/results.txt)" = 3 ]

@@ -545,6 +545,8 @@ def main():
         name, path = b.split("=", 1)
         strip, prop = bundle_strips(path, a.out)
         jobs.append((name, ["--bundle", path], strip, prop, common))
+    if not jobs:
+        raise SystemExit(f"no spp3 tuning in {a.tunings_root}: nothing to compare")
     with ProcessPoolExecutor(a.jobs) as ex:
         results = list(ex.map(one, jobs))
     json.dump(results, open(os.path.join(a.out, "rig.json"), "w"))

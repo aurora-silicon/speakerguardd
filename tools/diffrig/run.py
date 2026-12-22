@@ -219,7 +219,11 @@ def main(argv):
     for case in sorted(os.listdir(macos)):
         d = os.path.join(macos, case)
         meta_path = os.path.join(d, "run.meta.json")
-        if not os.path.isfile(meta_path) or (only and not any(s in case for s in only)):
+        if not os.path.isdir(d) or (only and not any(s in case for s in only)):
+            continue
+        if not os.path.isfile(meta_path):
+            rows.append((case, False, "-", "incomplete macOS capture (no run.meta.json)"))
+            all_ok = False
             continue
         meta = json.load(open(meta_path))
         c = meta["case"]

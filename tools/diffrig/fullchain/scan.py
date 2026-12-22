@@ -147,12 +147,32 @@ def steps_levels(y, meta, sh):
     return np.array(st), np.array(tr)
 
 
+def missing_references(mac, progs):
+    """The programs without a complete macOS render: every program must be compared."""
+    def there(prog, f):
+        p = os.path.join(mac, prog, f)
+        return os.path.isfile(p) and os.path.getsize(p) > 0
+    return [p for p in progs if not (there(p, 'run.out.f32') and there(p, 'run.state.csv'))]
+
+
 def main():
     ap = argparse.ArgumentParser()
     for k in ('mac', 'progs', 'bundle', 'bins', 'ts', 'name', 'out'):
         ap.add_argument('--' + k, required=True)
     A = ap.parse_args()
     os.makedirs(A.out, exist_ok=True)
+    # A scan that stops early must not leave an earlier run's verdict behind.
+    for f in ('report.md', 'scan.json'):
+        if os.path.exists(os.path.join(A.out, f)):
+            os.remove(os.path.join(A.out, f))
+    progs = sorted(f[:-4] for f in os.listdir(A.progs) if f.endswith('.f32'))
+    missing = missing_references(A.mac, progs)
+    if missing or not progs:
+        why = 'no macOS reference for ' + ', '.join(missing) if missing else f'no programs in {A.progs}'
+        lines = [f'# spp3 full-chain safety scan: {A.name}', '', f'RESULT {A.name}: FAIL ({why})']
+        open(os.path.join(A.out, 'report.md'), 'w').write('\n'.join(lines) + '\n')
+        print('\n'.join(lines))
+        return 1
     ts = json.load(open(A.ts))[A.name]; keys = TS_KEY[A.name]; nd = len(keys)
     man = json.loads(tarfile.open(A.bundle).extractfile('audio-tuning/manifest.json').read())
     blob = os.path.join(A.out, 'unit.blob')
@@ -166,10 +186,8 @@ def main():
          '--bundle', A.bundle, '-o', blob])
     info = os.path.join(A.out, 'chain-info.json')
     rows, informational = [], False
-    for prog in sorted(f[:-4] for f in os.listdir(A.progs) if f.endswith('.f32')):
+    for prog in progs:
         md = os.path.join(A.mac, prog)
-        if not os.path.exists(os.path.join(md, 'run.out.f32')):
-            continue
         w = os.path.join(A.out, prog); os.makedirs(w, exist_ok=True)
         feeds = os.path.join(w, 'feeds.f32')
         run([os.path.join(A.bins, 'voicing-render'), '--bundle', A.bundle, '--in',
@@ -179,7 +197,12 @@ def main():
              '--out', os.path.join(w, 'trace.jsonl'), '--audio-out', os.path.join(w, 'out.f32')])
         yv = np.fromfile(os.path.join(w, 'out.f32'), '<f4').reshape(-1, nd).astype(float)
         ym = np.fromfile(os.path.join(md, 'run.out.f32'), '<f4').reshape(-1, nd).astype(float)
-        n = min(len(yv), len(ym)); yv, ym = yv[:n], ym[:n]
+        if len(yv) != len(ym):
+            raise SystemExit(f'RESULT {A.name}: FAIL ({prog}: v2 has {len(yv)} frames, the macOS reference {len(ym)})')
+        if not (np.isfinite(yv).all() and np.isfinite(ym).all()):
+            raise SystemExit(f'RESULT {A.name}: FAIL ({prog}: non-finite samples)')
+        if not ym.any():
+            raise SystemExit(f'RESULT {A.name}: FAIL ({prog}: the macOS reference is silent)')
         sh = lag(ym, yv)
         av = axes(yv, keys, ts, v2_temps(os.path.join(w, 'trace.jsonl'), nd))
         am = axes(ym, keys, ts, mac_temps(md, nd))
@@ -246,7 +269,8 @@ def main():
     json.dump({'rows': rows, 'stubs': stubs, 'pass': allpass, 'informational': informational},
               open(os.path.join(A.out, 'scan.json'), 'w'), indent=1)
     print('\n'.join(lines))
+    return 0 if allpass else 1
 
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())

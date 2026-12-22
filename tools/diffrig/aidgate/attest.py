@@ -632,6 +632,13 @@ def gate(a):
     json.dump(doc, open(a.out, "w"), indent=1)
     p = sum(e["verdict"] == "pass" for e in entries)
     print(f"{p}/{len(entries)} tunings pass", flush=True)
+    # A missing reference refuses its tuning in the file; it also fails the run, so that an
+    # incomplete reference directory is never taken for the release's verdict.
+    lost = [ref_name(e) for e in entries
+            if any("no macOS reference render" in x.get("reason", "") for x in [e] + e.get("sliders", []))]
+    if lost or not entries:
+        print(f"NOT COMPLETE: no macOS reference for {', '.join(lost) or 'anything'}", flush=True)
+        return 1
     return 0
 
 

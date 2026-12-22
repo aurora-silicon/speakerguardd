@@ -161,7 +161,7 @@ def render_row(root, row, tag='v2', force=False):
     out={**row,'planned':len(probes),'cases':len(measured),'over':len(over),
          'worst_db':worst['abs_db'] if worst else None,'worst_case':worst['case'] if worst else None,
          'worst_signed_db':worst['signed_worst_db'] if worst else None,
-         'signature':sig.most_common(1)[0][0] if sig else 'within amplitude gate',
+         'signature':sig.most_common(1)[0][0] if sig else ('within amplitude gate' if measured else 'nothing measured'),
          'status':'measured' if len(measured)==len(probes) else 'incomplete','au':macinfo,'records':records}
     dump(result,out)
     # Retain the worst paired case, plus the first case, on the buildbox.
