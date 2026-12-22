@@ -1759,6 +1759,86 @@ class BootMigrationNeedsPlaybackRows(unittest.TestCase):
         self.assertEqual(up.playback_proof(50, paths=paths), [])
 
 
+class DeadAddress(unittest.TestCase):
+    """J473, NixOS: IPv6 was up but dead; the first boot's fetch took longer
+    than six minutes and said nothing."""
+
+    def setUp(self):
+        from aurora_speaker_upgrade import ipsw
+        self.ipsw = ipsw
+        ipsw._silent.clear()
+        self.addCleanup(ipsw._silent.clear)
+
+    def dial(self, dead, addresses=("2001:db8::1", "2001:db8::2", "192.0.2.1")):
+        from unittest import mock
+        import socket
+        tries, made = [], []
+
+        class Socket:
+            def __init__(self, *_):
+                self.closed, self.timeout = False, None
+                made.append(self)
+
+            def settimeout(self, t):
+                self.timeout = t
+
+            def connect(self, to):
+                tries.append((to[0], self.timeout))
+                if to[0] in dead:
+                    raise TimeoutError("timed out")
+
+            def close(self):
+                self.closed = True
+        found = [(socket.AF_INET6 if ":" in x else socket.AF_INET, socket.SOCK_STREAM, 6, "", (x, 443)) for x in addresses]
+        said = []
+        with mock.patch.object(self.ipsw.socket, "getaddrinfo", return_value=found), \
+                mock.patch.object(self.ipsw.socket, "socket", Socket):
+            try:
+                s = self.ipsw.connect(("apple.example", 443), 60, tell=said.append)
+            except OSError as e:
+                s = e
+        return s, tries, said, made
+
+    def test_a_dead_family_costs_ten_seconds_once(self):
+        dead = {"2001:db8::1", "2001:db8::2", "2001:db8::3"}
+        s, tries, said, made = self.dial(dead)
+        self.assertEqual(tries, [("2001:db8::1", 10), ("192.0.2.1", 10)])
+        self.assertEqual(s.timeout, 60)
+        self.assertEqual([x.closed for x in made], [True, False])
+        self.assertEqual(len(said), 1)
+        self.assertIn("2001:db8::1", said[0])
+        # The next block goes straight to IPv4, also when the name now gives
+        # another IPv6 address (K114s: Apple's does at every lookup).
+        self.assertEqual(self.dial(dead, ("2001:db8::3", "192.0.2.2"))[1:3], ([("192.0.2.2", 10)], []))
+        # When IPv4 goes away too, IPv6 gets its turn again.
+        self.assertEqual([t[0] for t in self.dial({"192.0.2.1"})[1]], ["192.0.2.1", "2001:db8::1"])
+        self.assertEqual([t[0] for t in self.dial(set())[1]], ["2001:db8::1"])
+
+    def test_no_address_answers(self):
+        s, tries, _, made = self.dial({"192.0.2.1"}, ("192.0.2.1",))
+        self.assertIsInstance(s, TimeoutError)
+        self.assertEqual(len(tries), 1)
+        self.assertTrue(made[0].closed)
+
+    def test_urllib_uses_it(self):
+        from unittest import mock
+        import urllib.error
+        import urllib.request
+        self.addCleanup(urllib.request.install_opener, None)
+        self.addCleanup(setattr, urllib.request, "HTTPSHandler", urllib.request.HTTPSHandler)
+        self.ipsw.use_connect()
+        self.ipsw.use_connect()
+        with mock.patch.object(self.ipsw, "connect", side_effect=OSError("asked")) as c:
+            with self.assertRaisesRegex(urllib.error.URLError, "asked"):
+                urllib.request.urlopen("https://apple.example/x", timeout=60)
+            self.assertEqual(c.call_args.args[0], ("apple.example", 443))
+            # The key request has an opener of its own.
+            with mock.patch.object(self.ipsw.aea_ro, "key_url", lambda u: u), \
+                    self.assertRaises(self.ipsw.aea_ro.AeaUnavailable):
+                self.ipsw.aea_ro.fetch_key("https://wkms-public.apple.com/x")
+            self.assertEqual(c.call_args.args[0], ("wkms-public.apple.com", 443))
+
+
 if __name__ == "__main__":
     unittest.main()
 
