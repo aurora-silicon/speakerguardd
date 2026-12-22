@@ -101,6 +101,7 @@ EXIT_AGAIN = 4
 # What a refusal leaves: never an older speaker daemon.
 NO_SWITCH = ("nothing switched; no older speaker daemon is started (where speakerguardd v2 does not run, the kernel's "
              "own limit holds the speakers)")
+AMP_FAULT = f"speakerguardd v2 reported an amplifier fault: {NO_SWITCH}"
 REVERT_GONE = ("--revert was removed: speakerguardd v2 is the only speaker protection, so there is no older one to go "
                "back to. Nothing changed. To stop v2 now: systemctl stop speakerguardd-v2 (speakerguardd upstream); "
                "the kernel's own limit then holds the speakers")
@@ -108,6 +109,11 @@ REVERT_GONE = ("--revert was removed: speakerguardd v2 is the only speaker prote
 
 class Refused(Exception):
     """No switch; no older speaker daemon is started."""
+
+
+class AmpFault(Refused):
+    """speakerguardd v2 reported an amplifier fault in this start: a refusal
+    whatever else went wrong, also when seat0's session changed meanwhile."""
 
 
 class Retry(Exception):
@@ -947,6 +953,18 @@ def older_stop():
         systemctl("stop", u)
 
 
+def v2_log(unit):
+    """The log of the unit's current start, '' when there is none."""
+    start = systemctl("show", "-p", "InvocationID", "--value", unit).stdout.strip()
+    if not start:
+        return ""
+    return run(["journalctl", f"_SYSTEMD_INVOCATION_ID={start}", "--no-pager", "-o", "cat"]).stdout
+
+
+def amp_fault(log):
+    return re.search(r"^amp fault, protection withdrawn until restart", log, re.M) is not None
+
+
 def wait_v2(played, wait=GRANT_WAIT_S):
     """v2 runs and, once something played, its log of this start says it had
     the speakers. An idle v2 may say nothing, and the kernel also logs the
@@ -958,13 +976,11 @@ def wait_v2(played, wait=GRANT_WAIT_S):
         if systemctl("is-active", "-q", unit).returncode == 0:
             if not played:
                 return True
-            start = systemctl("show", "-p", "InvocationID", "--value", unit).stdout.strip()
-            if start:
-                r = run(["journalctl", f"_SYSTEMD_INVOCATION_ID={start}", "--no-pager", "-o", "cat"])
-                if re.search(r"^amp fault, protection withdrawn until restart", r.stdout, re.M):
-                    raise Refused(f"speakerguardd v2 reported an amplifier fault: {NO_SWITCH}")
-                if re.search(r"^protection granted$", r.stdout, re.M):
-                    return True
+            log = v2_log(unit)
+            if amp_fault(log):
+                raise AmpFault(AMP_FAULT)
+            if re.search(r"^protection granted$", log, re.M):
+                return True
         time.sleep(0.5)
     return False
 
@@ -1154,8 +1170,9 @@ def cmd_collect(a):
 def switch_failed(a, seat, e):
     """After a failed switch: raises SeatMoved when seat0's session is no
     longer `seat`, the one it started with. What the self-check looked at (the
-    session's PipeWire, its user) may have gone away under it."""
-    if seat0_session() == seat:
+    session's PipeWire, its user) may have gone away under it. An amplifier
+    fault is this Mac's own and stays a refusal."""
+    if isinstance(e, AmpFault) or seat0_session() == seat:
         clear_seat_pending(getattr(a, "seat_pending", None))
         return
     if getattr(a, "at_boot", False):
@@ -1294,13 +1311,19 @@ def _cmd_run(a):
         # The pilots first: with nothing playing v2 has nothing to grant.
         if r.returncode != 0 or not wait_v2(False) or not wait_v2(live_owed and selfcheck_live(a)):
             raise Refused(f"speakerguardd v2 did not take the speakers within {GRANT_WAIT_S} s: {NO_SWITCH}")
-    except (Refused, Retry) as e:
+    except (Refused, Retry) as failed:
+        # A fault under the pilots also fails the live check, as a stalled
+        # graph for example: v2's log decides, read before v2 stops.
+        e = failed
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            if amp_fault(v2_log(v2_unit())):
+                e = AmpFault(AMP_FAULT)
         back_to_floor(store, state, mode, card)
         switch_failed(a, seat, e)
         if isinstance(e, GraphUnsteady):
             floor_notice(a, mode, "the audio system was busy during the check, so speaker protection is not switched "
                          "on yet.", "It is tried again at the next start, or now: sudo aurora-speaker-upgrade.")
-        raise
+        raise e
     state["switched"] = True
     store.save(state)
     clear_seat_pending(getattr(a, "seat_pending", None))
