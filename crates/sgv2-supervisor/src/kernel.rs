@@ -412,6 +412,8 @@ mod alsa {
     const EBUSY: i32 = 16;
     const ENODEV: i32 = 19;
     const ETIMEDOUT: i32 = 110;
+    /// The element was added by a program, not by the driver.
+    pub(super) const ACCESS_USER: u32 = 1 << 29;
     const ELEM_TYPE_BOOLEAN: i32 = 1;
     const ELEM_TYPE_INTEGER: i32 = 2;
     const ELEM_TYPE_ENUMERATED: i32 = 3;
@@ -497,6 +499,21 @@ mod alsa {
     fn id_name(id: &ElemId) -> String {
         let end = id.name.iter().position(|&b| b == 0).unwrap_or(ID_NAME_LEN);
         String::from_utf8_lossy(&id.name[..end]).into_owned()
+    }
+
+    /// The driver's own elements among `ids`. Programs can add elements with
+    /// any name to a card: none of them is an amp, a route or a fault.
+    /// `access` gives an element's access bits, or the errno. One that is
+    /// gone by now (`ENOENT`) was a program's too, since the driver's stay as
+    /// long as the card. Any other error keeps the element: its reader
+    /// reports it.
+    pub(super) fn driver_elements(ids: Vec<ElemId>, mut access: impl FnMut(ElemId) -> Result<u32, i32>) -> Vec<ElemId> {
+        ids.into_iter()
+            .filter(|id| match access(*id) {
+                Ok(bits) => bits & ACCESS_USER == 0,
+                Err(e) => e != ENOENT,
+            })
+            .collect()
     }
 
     fn errno() -> i32 {
@@ -609,11 +626,16 @@ mod alsa {
             Ok(self.ids.clone().unwrap_or_default())
         }
 
-        fn info(&mut self, id: ElemId, item: u32) -> Result<Box<ElemInfo>, KernelError> {
+        fn elem_info(id: ElemId, item: u32) -> Box<ElemInfo> {
             let mut i =
                 Box::new(ElemInfo { id, kind: 0, access: 0, count: 0, owner: 0, value: [0; 16], reserved: [0; 64] });
             // enumerated.item: the item whose name to return
             i.value[0] = u64::from(item) << 32;
+            i
+        }
+
+        fn info(&mut self, id: ElemId, item: u32) -> Result<Box<ElemInfo>, KernelError> {
+            let mut i = Self::elem_info(id, item);
             // SAFETY: a valid fd and a live, correctly sized ElemInfo.
             if unsafe { ioctl(self.fd(), ELEM_INFO, &mut *i as *mut ElemInfo) } < 0 {
                 return Err(KernelError::Control(format!("info {}: errno {}", id_name(&id), errno())));
@@ -680,7 +702,14 @@ mod alsa {
                 return Err(KernelError::Control(format!("list: errno {}", errno())));
             }
             ids.truncate(l.used as usize);
-            Ok(ids)
+            Ok(driver_elements(ids, |id| {
+                let mut i = Self::elem_info(id, 0);
+                // SAFETY: a valid fd and a live, correctly sized ElemInfo.
+                if unsafe { ioctl(self.fd(), ELEM_INFO, &mut *i as *mut ElemInfo) } < 0 {
+                    return Err(errno());
+                }
+                Ok(i.access)
+            }))
         }
     }
 
@@ -829,6 +858,20 @@ mod alsa {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_drivers_elements_are_listed() {
+        use super::alsa::{driver_elements, elem_id, ACCESS_USER};
+        let ids: Vec<_> = (0..5).map(|n| super::alsa::ElemId { numid: n, ..elem_id("Speaker Volume") }).collect();
+        let kept = driver_elements(ids, |id| match id.numid {
+            0 => Ok(0x3),
+            1 => Ok(0x3 | ACCESS_USER),
+            2 => Err(2), // ENOENT: removed since it was listed
+            3 => Err(5), // EIO: for its reader to report
+            _ => Ok(0x13),
+        });
+        assert_eq!(kept.iter().map(|id| id.numid).collect::<Vec<_>>(), [0, 3, 4]);
+    }
 
     #[test]
     fn lease_is_inside_the_kernel_range_and_spans_three_ticks() {
