@@ -204,6 +204,8 @@ def from_ipsw(identity, a, spid, known, scratch):
     # connects only after login), a timeout or a server error is Retry, which
     # leaves no refusal record, so the next boot tries again.
     provider = getattr(a, "fill_provider", None)
+    ipsw.use_connect(say)
+    say("reading this Mac's speaker tuning from Apple's restore image")
     try:
         vol, rng, build, url = ipsw.open_system(identity.board, url=a.ipsw)
     except ipsw.IpswUnavailable as e:
@@ -269,12 +271,16 @@ def acquire_waiting(identity, a, wait, sleep=time.sleep, clock=time.monotonic):
     timeouts, not by `wait`). Anything else (a refusal, a
     retry for another reason) is passed on at once."""
     deadline = clock() + wait
+    told = False
     while True:
         try:
             return acquire(identity, a)
-        except Unreachable:
+        except Unreachable as e:
             if clock() + 5 > deadline:
                 raise
+            if not told:
+                say(f"waiting up to {wait} s for the network ({e})")
+                told = True
             sleep(5)
             if clock() > deadline:
                 # A late wake (a suspend, a loaded boot) starts no attempt

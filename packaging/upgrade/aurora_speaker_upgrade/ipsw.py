@@ -16,9 +16,12 @@ authenticated against Apple's key, so a mirror (--ipsw) cannot serve an
 altered volume under a pinned build. There is no other source: not the
 installed macOS, not an older bundle, not another build.
 """
+import http.client
 import json
 import os
 import plistlib
+import socket
+import urllib.request
 
 from .asahi_firmware import aea_ro, apfs_ro, remotezip
 from .asahi_firmware import ipsw as reader
@@ -26,6 +29,57 @@ from .asahi_firmware import ipsw as reader
 CATALOG = "/usr/share/aurora-speaker-upgrade/restore-images.json"
 IpswError = reader.IpswError
 IpswUnavailable = reader.IpswUnavailable
+
+# Every block is a connection of its own, and urllib tries a server's
+# addresses in order, each for the whole read timeout: with IPv6 up but dead,
+# each block first waited a minute or two. So an address gets this long to
+# connect, and one that did not answer goes to the end of the line.
+CONNECT_S = 10
+_HTTPSHandler = urllib.request.HTTPSHandler
+_silent = set()
+
+
+def connect(address, timeout=None, source_address=None, *, tell=None):
+    """socket.create_connection() for urllib, with the order above."""
+    host, port = address
+    found = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+    error = OSError(f"{host} has no address")
+    for family, kind, proto, _, to in sorted(found, key=lambda i: i[4] in _silent):
+        s = None
+        try:
+            s = socket.socket(family, kind, proto)
+            s.settimeout(CONNECT_S if not isinstance(timeout, (int, float)) else min(CONNECT_S, timeout))
+            if source_address:
+                s.bind(source_address)
+            s.connect(to)
+            s.settimeout(timeout if isinstance(timeout, (int, float)) else None)
+            _silent.discard(to)
+            return s
+        except OSError as e:
+            error = e
+            if s is not None:
+                s.close()
+            if to not in _silent and tell:
+                tell(f"{host} does not answer at {to[0]} ({e}); trying its next address")
+            _silent.add(to)
+    raise error
+
+
+def use_connect(tell=None):
+    """Every urllib request of this process connects through connect()."""
+    class Connection(http.client.HTTPSConnection):
+        def __init__(self, *args, **kw):
+            super().__init__(*args, **kw)
+            self._create_connection = lambda *a, **k: connect(*a, tell=tell, **k)
+
+    class Handler(_HTTPSHandler):
+        def https_open(self, req):
+            return self.do_open(Connection, req, context=self._context)
+
+    # build_opener() takes the class from there: the reader's plain urlopen()
+    # and its key request, which has an opener of its own, both get it.
+    urllib.request.HTTPSHandler = Handler
+    urllib.request.install_opener(None)
 
 
 def _pin_entries(paths=None):
