@@ -93,6 +93,8 @@ class FakeGraph(sgs.Graph):
 
 
 UNITY = {"volume": 1.0, "mute": False, "channelVolumes": [1.0] * 18}
+# what a healthy node behind the limiter reports
+PROVEN = dict(UNITY, params=["audioconvert.filter-graph.disable", True])
 
 
 def build(m="j316", carrier=UNITY, linked=True):
@@ -101,8 +103,8 @@ def build(m="j316", carrier=UNITY, linked=True):
     g = FakeGraph()
     voicing = g.node(f"effect_output.{m}-convolver")
     protect = g.node(sgs.PROTECT_INPUT, carrier)
-    pout = g.node(f"sgv2.protect.{m}.out", UNITY)
-    spk = g.node(f"sgv2.speaker.{m}", UNITY)
+    pout = g.node(f"sgv2.protect.{m}.out", PROVEN)
+    spk = g.node(f"sgv2.speaker.{m}", PROVEN)
     sn = g.node(f"sgv2.sense.{m}", UNITY) if sense else None
     p = {
         "v": [g.port(voicing, "out", f"AUX{i}") for i in range(amps)],
@@ -190,7 +192,7 @@ class Checks(unittest.TestCase):
             for name in behind:
                 g, _, s = build(m)
                 amps = MACHINES[m]["amps"]
-                unity = dict(UNITY, channelVolumes=[1.0] * amps)
+                unity = dict(PROVEN, channelVolumes=[1.0] * amps)
                 for n in behind:
                     g.objs[g.node_id(n.format(m))]["info"]["params"] = {"Props": [unity]}
                 self.assertEqual(s.check(g), (True, True), m)
@@ -202,8 +204,9 @@ class Checks(unittest.TestCase):
                     dict(unity, mute=True),
                     dict(unity, softVolumes=[3.375] * amps),
                     dict(unity, softMute=True),
-                    dict(unity, params=["channelmix.min-volume", 3.0]),
-                    dict(unity, params=["audioconvert.filter-graph", "{ nodes = [ ] }"]),
+                    dict(unity, params=unity["params"] + ["channelmix.min-volume", 3.0]),
+                    dict(unity, params=["audioconvert.filter-graph.disable", False]),
+                    dict(unity, params=[]),
                 ):
                     params["Props"] = [bad]
                     self.assertEqual(s.check(g), (True, False), (m, name, bad))
@@ -211,7 +214,7 @@ class Checks(unittest.TestCase):
                 # what a healthy node reports (PipeWire 1.6.12)
                 params["Props"] = [dict(unity, softMute=False, softVolumes=[1.0] * amps, params=[
                     "channelmix.disable", True, "channelmix.min-volume", 0.0, "channelmix.max-volume", 10.0,
-                    "channelmix.lock-volumes", True, "audioconvert.filter-graph.disable", False,
+                    "channelmix.lock-volumes", True, "audioconvert.filter-graph.disable", True,
                     "audioconvert.filter-graph", ""])]
                 self.assertEqual(s.check(g), (True, True), m)
 
@@ -222,7 +225,7 @@ class Checks(unittest.TestCase):
             for params in ({}, {"Props": []}, {"Props": [{}]}, {"Props": [{"volume": 1.0, "mute": False}]}):
                 info["params"] = params
                 self.assertEqual(s.check(g), (True, False), (name, params))
-            info["params"] = {"Props": [UNITY]}
+            info["params"] = {"Props": [PROVEN]}
             self.assertEqual(s.check(g), (True, True), name)
 
     def test_a_missing_stage_fails_closed(self):
@@ -1534,6 +1537,9 @@ check (nil, capture, false, true)
                 locked = [re.search(r'node\.name\s*=\s*"([^"]+)"', b)[1] for b in blocks
                           if re.search(r"(?m)^\s*channelmix\.lock-volumes\s*=\s*true$", b)]
                 self.assertEqual(locked, [n["speaker"], n["protect_out"]], (m, pre))
+                nograph = [re.search(r'node\.name\s*=\s*"([^"]+)"', b)[1] for b in blocks
+                           if re.search(r"(?m)^\s*audioconvert\.filter-graph\.disable\s*=\s*true$", b)]
+                self.assertEqual(nograph, locked, (m, pre))
 
     def test_voicing_sink_starts_quiet_where_no_volume_was_saved(self):
         # WirePlumber starts a sink with no device route and no saved volume

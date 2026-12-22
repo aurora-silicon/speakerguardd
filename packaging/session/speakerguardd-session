@@ -842,8 +842,8 @@ def unity(props):
 def proven_unity(props):
     """unity() for a node behind the limiter. It must report its volumes; the
     converter's own (softVolumes) must be at unity too, and no converter
-    setting may add gain while they read 1.0: a minimum volume above it, or
-    a filter graph."""
+    setting may add gain while they read 1.0: no minimum volume above it, and
+    filter graphs refused (PipeWire does not report a loaded one)."""
     if not unity(props) or not props.get("channelVolumes") or props.get("softMute", False):
         return False
     if any(abs(v - 1.0) > 1e-6 for v in props.get("softVolumes", [1.0])):
@@ -851,7 +851,7 @@ def proven_unity(props):
     params = props.get("params") or []
     params = dict(zip(params[::2], params[1::2]))
     return (params.get("channelmix.min-volume", 0.0) <= 1.0
-            and not any(v for k, v in params.items() if re.fullmatch(r"audioconvert\.filter-graph(\.\d+)?", k)))
+            and params.get("audioconvert.filter-graph.disable") is True)
 
 
 class Session:
