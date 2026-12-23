@@ -761,6 +761,32 @@ fn pilot_gates_on_drive_power_and_selects_by_t_ol() {
     assert_eq!(spp3::Unit::new(q).pilot_state(0), None);
 }
 
+/// At a threshold of 0 or below the gate `Pdrv >= PilotEnableThres` is open
+/// on silence, so the unit would play its pilot tone without a program.
+#[test]
+fn pilot_threshold_that_silence_passes_is_refused() {
+    let with = |thres: f32, enabled: u32| {
+        let mut p = cl_params(4.0, 25.0);
+        for ch in &mut p.ch[..4] {
+            ch.pilot_tone_enabled = enabled;
+        }
+        p.ch[2].pilot_enable_thres = thres;
+        p
+    };
+    for thres in [0.0, -0.0, -0.03, f32::NEG_INFINITY, f32::NAN] {
+        let p = with(thres, 1);
+        assert_eq!(spp3::Unit::init_error(&p), Some(spp3::InitError::Invalid("pilot")), "{thres}");
+        // the fail-safe plays no tone of its own
+        let mut u = spp3::Unit::new(p);
+        assert!(u.is_failsafe());
+        let (_, last) = drive(&mut u, [0.0; 4], 0.5, 512);
+        assert_eq!(last, [0.0; 4]);
+        // without the pilot the value is not used
+        assert_eq!(spp3::Unit::init_error(&with(thres, 0)), None, "{thres}");
+    }
+    assert_eq!(spp3::Unit::init_error(&with(f32::MIN_POSITIVE, 1)), None);
+}
+
 #[test]
 fn closed_loop_needs_a_calibration_inside_its_ranges() {
     let mut p = params();

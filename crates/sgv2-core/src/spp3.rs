@@ -438,7 +438,9 @@ impl Params {
                 }
                 if !(c.pilot_upper_thres.is_finite()
                     && c.pilot_lower_thres.is_finite()
-                    && c.pilot_enable_thres.is_finite()
+                    // 0 or below: a silent program passes the content gate
+                    // too, and the pilot tone never stops
+                    && pos(c.pilot_enable_thres)
                     && pos(c.pilot_decay_time_s)
                     && pos(c.pilot_decay_time_stage2_s)
                     && pos(c.pilot_freq)
