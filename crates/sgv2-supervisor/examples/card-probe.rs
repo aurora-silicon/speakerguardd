@@ -8,6 +8,7 @@ fn main() {
     let card: u32 = std::env::args().nth(1).and_then(|a| a.parse().ok()).expect("usage: card-probe <card index>");
     let mut k = Macaudio::open_unowned(card).expect("open the control device");
     println!("speaker mux: {:?}", k.speaker_route());
+    println!("speaker switch: {:?}", k.speaker_switch());
     for suffix in [GAIN_CONTROL_SUFFIX, "Speaker Volume", "Speaker Playback Volume"] {
         for l in k.levels(suffix).unwrap_or_default() {
             println!("{suffix}: {:<16} value {:>4}  {:?} cdB", l.amp, l.value, l.centi_db);

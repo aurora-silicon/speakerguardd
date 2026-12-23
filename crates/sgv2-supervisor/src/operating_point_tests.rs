@@ -137,6 +137,12 @@ impl Kernel for StepPerAmp {
     fn free_route(&mut self) -> Result<(), KernelError> {
         self.0.free_route()
     }
+    fn speaker_switch(&mut self) -> Result<Option<bool>, KernelError> {
+        self.0.speaker_switch()
+    }
+    fn speaker_switch_on(&mut self) -> Result<(), KernelError> {
+        self.0.speaker_switch_on()
+    }
 }
 
 #[test]

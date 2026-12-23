@@ -10,6 +10,9 @@
 //!     locks the mux, reads it again and grants only the route it read
 //!     under that lock, so no other file can re-route between the check
 //!     and the grant (under a live grant the kernel refuses re-routes);
+//!   - the speakers are switched on ("Speaker Switch"): the supervisor owns
+//!     that switch and puts it back on itself, whoever switched it off;
+//!     where it stays off nothing is granted;
 //!   - on amps with fault reporting, every amp has its fault control (a
 //!     missing or short list is a fault, never "no faults");
 //!   - the operating point (KERNEL.md 2.3): every amp's analog gain, read
@@ -29,7 +32,7 @@
 //!   the process exits and the kernel's floor holds (the control file
 //!   closes, which withdraws protection at once).
 
-use crate::kernel::{Kernel, KernelError, GAIN_CONTROL_SUFFIX};
+use crate::kernel::{Kernel, KernelError, GAIN_CONTROL_SUFFIX, SPEAKER_SWITCH};
 use crate::lease::{Action, Lease, Observation};
 use crate::machine::{
     full_scale_mv, gain_tolerance_db, same_operating_point_within, Amp, Machine, OPERATING_POINT_TOLERANCE_DB,
@@ -104,11 +107,12 @@ pub struct Supervisor {
     lease: Lease,
     latched: Option<String>,
     problem: Option<String>,
+    switched_on: bool,
 }
 
 impl Supervisor {
     pub fn new(expect: Expect) -> Self {
-        Supervisor { expect, lease: Lease::default(), latched: None, problem: None }
+        Supervisor { expect, lease: Lease::default(), latched: None, problem: None, switched_on: false }
     }
 
     /// Whether the last tick left protection granted.
@@ -125,8 +129,14 @@ impl Supervisor {
         self.problem.as_deref()
     }
 
+    /// Whether the speakers were found switched off and are on again, since
+    /// the last call.
+    pub fn take_switched_on(&mut self) -> bool {
+        std::mem::take(&mut self.switched_on)
+    }
+
     /// The kernel-side checks: `Ok(None)` when they all hold.
-    fn card_problem(&self, kernel: &mut dyn Kernel, faults: usize) -> Result<Option<String>, KernelError> {
+    fn card_problem(&mut self, kernel: &mut dyn Kernel, faults: usize) -> Result<Option<String>, KernelError> {
         let x = &self.expect;
         if x.amp.reports_faults() && faults != x.amps {
             return Ok(Some(format!("fault reporting on {faults} of {} amps", x.amps)));
@@ -134,6 +144,17 @@ impl Supervisor {
         match kernel.speaker_route()? {
             Some(r) if r == x.route => {}
             r => return Ok(Some(format!("the speaker mux selects {r:?}, not \"{}\"", x.route))),
+        }
+        if kernel.speaker_switch()? == Some(false) {
+            // a failed write is a reason not to grant, not a dead kernel:
+            // the next tick tries again
+            if let Err(e) = kernel.speaker_switch_on() {
+                return Ok(Some(format!("\"{SPEAKER_SWITCH}\" is off and cannot be switched on: {e:?}")));
+            }
+            if kernel.speaker_switch()? != Some(true) {
+                return Ok(Some(format!("\"{SPEAKER_SWITCH}\" stays off")));
+            }
+            self.switched_on = true;
         }
         let (measured, tolerance) = if x.amp.has_gain_control() {
             let gains = kernel.levels(GAIN_CONTROL_SUFFIX)?;
@@ -674,6 +695,12 @@ mod tests {
             fn free_route(&mut self) -> Result<(), KernelError> {
                 self.0.free_route()
             }
+            fn speaker_switch(&mut self) -> Result<Option<bool>, KernelError> {
+                self.0.speaker_switch()
+            }
+            fn speaker_switch_on(&mut self) -> Result<(), KernelError> {
+                self.0.speaker_switch_on()
+            }
         }
         let two = &Machine { board: "j873g", card_id: "AppleJ873", amps: 2, amp: Amp::Sn012776 };
         let mut k = Split(k);
@@ -775,6 +802,60 @@ mod tests {
         assert_eq!(s.tick(CLEAN, &mut k), Ok(Event::Granted));
     }
 
+    #[test]
+    fn speakers_found_switched_off_are_switched_on_before_the_grant() {
+        // off at the start (restored from asound.state): on again on the
+        // first tick, idle or not, and the grant comes as usual
+        let mut k = Recorder { speakers_on: Some(false), ..Recorder::healthy(6) };
+        let mut s = j316();
+        assert_eq!(s.tick(Observation { demand: false, ..CLEAN }, &mut k), Ok(Event::StayedReleased));
+        assert_eq!((k.speakers_on, k.switched_on, s.problem()), (Some(true), 1, None));
+        assert!(s.take_switched_on());
+        assert!(!s.take_switched_on());
+        s.tick(CLEAN, &mut k).unwrap();
+        assert!(k.held);
+        // switched off under a grant: on again on the next tick, and the
+        // grant goes on
+        k.speakers_on = Some(false);
+        assert_eq!(s.tick(CLEAN, &mut k), Ok(Event::Renewed));
+        assert_eq!((k.speakers_on, k.switched_on), (Some(true), 2));
+        // left on, it is never written
+        assert_eq!(s.tick(CLEAN, &mut k), Ok(Event::Renewed));
+        assert_eq!(k.switched_on, 2);
+    }
+
+    #[test]
+    fn speakers_that_stay_off_are_not_granted() {
+        for (stuck, refused, why) in [(true, false, "stays off"), (false, true, "cannot be switched on")] {
+            let mut k = Recorder {
+                speakers_on: Some(false),
+                switch_stuck: stuck,
+                switch_refused: refused,
+                ..Recorder::healthy(6)
+            };
+            let mut s = j316();
+            for _ in 0..4 {
+                assert_eq!(s.tick(CLEAN, &mut k), Ok(Event::StayedReleased));
+            }
+            assert!(s.problem().unwrap().contains(why), "{:?}", s.problem());
+            assert!(!s.take_switched_on());
+            assert_eq!(k.renewals, 0);
+            // the obstacle goes away: two clean ticks, as after any refusal
+            (k.switch_stuck, k.switch_refused) = (false, false);
+            assert_eq!(s.tick(CLEAN, &mut k), Ok(Event::StayedReleased));
+            assert_eq!(s.tick(CLEAN, &mut k), Ok(Event::Granted));
+        }
+    }
+
+    #[test]
+    fn a_card_without_the_speaker_switch_is_granted() {
+        let mut k = Recorder { speakers_on: None, ..Recorder::healthy(6) };
+        let mut s = j316();
+        s.tick(CLEAN, &mut k).unwrap();
+        assert_eq!(s.tick(CLEAN, &mut k), Ok(Event::Granted));
+        assert_eq!(k.switched_on, 0);
+    }
+
     struct OneOff(Recorder);
     impl Kernel for OneOff {
         fn renew(&mut self) -> Result<(), KernelError> {
@@ -810,6 +891,12 @@ mod tests {
         }
         fn free_route(&mut self) -> Result<(), KernelError> {
             self.0.free_route()
+        }
+        fn speaker_switch(&mut self) -> Result<Option<bool>, KernelError> {
+            self.0.speaker_switch()
+        }
+        fn speaker_switch_on(&mut self) -> Result<(), KernelError> {
+            self.0.speaker_switch_on()
         }
     }
 
@@ -915,6 +1002,12 @@ mod tests {
             fn free_route(&mut self) -> Result<(), KernelError> {
                 self.0.free_route()
             }
+            fn speaker_switch(&mut self) -> Result<Option<bool>, KernelError> {
+                self.0.speaker_switch()
+            }
+            fn speaker_switch_on(&mut self) -> Result<(), KernelError> {
+                self.0.speaker_switch_on()
+            }
         }
         let mut k = OtherStep(Recorder::healthy(6));
         let mut s = j316();
@@ -981,6 +1074,12 @@ mod tests {
         }
         fn free_route(&mut self) -> Result<(), KernelError> {
             self.0.free_route()
+        }
+        fn speaker_switch(&mut self) -> Result<Option<bool>, KernelError> {
+            self.0.speaker_switch()
+        }
+        fn speaker_switch_on(&mut self) -> Result<(), KernelError> {
+            self.0.speaker_switch_on()
         }
     }
 
@@ -1057,6 +1156,12 @@ mod tests {
         fn free_route(&mut self) -> Result<(), KernelError> {
             self.0.free_route()
         }
+        fn speaker_switch(&mut self) -> Result<Option<bool>, KernelError> {
+            self.0.speaker_switch()
+        }
+        fn speaker_switch_on(&mut self) -> Result<(), KernelError> {
+            self.0.speaker_switch_on()
+        }
     }
 
     #[test]
@@ -1100,6 +1205,12 @@ mod tests {
             Ok(true)
         }
         fn free_route(&mut self) -> Result<(), KernelError> {
+            Ok(())
+        }
+        fn speaker_switch(&mut self) -> Result<Option<bool>, KernelError> {
+            Ok(Some(true))
+        }
+        fn speaker_switch_on(&mut self) -> Result<(), KernelError> {
             Ok(())
         }
     }

@@ -1611,6 +1611,9 @@ mod linux {
                 }
             }
             let event = sup.tick(obs, &mut kernel);
+            if sup.take_switched_on() {
+                eprintln!("the speakers were switched off (\"Speaker Switch\"); switched on again");
+            }
             // the observer leaves the kernel-side checks to the supervisor,
             // which records any failure as its problem
             let card_ok = sup.problem().is_none() && sup.latched_fault().is_none();

@@ -36,6 +36,10 @@
 //!   another file write the mux since its last grant decision refuses the
 //!   next grant with `EBUSY` too, as during a sleep: nothing is granted, and
 //!   the route is read again on the clean ticks before the next grant.
+//! - "Speaker Switch" (boolean) connects the speakers. It starts on, but any
+//!   mixer program may switch it off, and `alsactl` saves and restores what
+//!   it finds. The supervisor owns it: it switches it on before a grant, and
+//!   grants nothing while it stays off (silent speakers under a grant).
 //! - "Speaker Protection Crossover" (boolean): the owner declares, before a
 //!   grant, that the engine runs the Mac's own crossover and high-pass ahead
 //!   of the amps (the plugin's pre-stage, compiled from the tuning). The
@@ -68,6 +72,8 @@ pub const SLEEPS_CONTROL: &str = "Speaker Protection Sleeps";
 pub const GAIN_CONTROL_SUFFIX: &str = "Amp Gain Volume";
 /// The mux that picks the front-end driving the speakers.
 pub const SPEAKER_MUX: &str = "Speaker Playback Mux";
+/// The switch that connects the speakers.
+pub const SPEAKER_SWITCH: &str = "Speaker Switch";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum KernelError {
@@ -170,6 +176,11 @@ pub trait Kernel {
     /// The front-end "Speaker Playback Mux" selects ("Primary", "Secondary"),
     /// or `None` if the card has no such mux.
     fn speaker_route(&mut self) -> Result<Option<String>, KernelError>;
+    /// Whether [`SPEAKER_SWITCH`] is on, or `None` if the card has no such
+    /// switch.
+    fn speaker_switch(&mut self) -> Result<Option<bool>, KernelError>;
+    /// Switch the speakers on.
+    fn speaker_switch_on(&mut self) -> Result<(), KernelError>;
     /// The kernel's sleep count ([`SLEEPS_CONTROL`]), or `None` on a kernel
     /// without it.
     fn sleeps(&mut self) -> Result<Option<u32>, KernelError> {
@@ -208,6 +219,14 @@ pub struct Recorder {
     /// maximum is the released level, the kernel's floor.
     pub ceiling: Option<Option<i32>>,
     pub route: Option<String>,
+    /// "Speaker Switch"; `None`: a card without it.
+    pub speakers_on: Option<bool>,
+    /// Writes of the switch.
+    pub switched_on: u32,
+    /// The switch takes a write and stays as it is.
+    pub switch_stuck: bool,
+    /// Every write of the switch fails.
+    pub switch_refused: bool,
     /// The kernel's sleep count; `None`: a kernel without the control.
     pub sleeps: Option<u32>,
     /// The route at each renewal, in order.
@@ -242,6 +261,7 @@ impl Recorder {
             // the tas2764 and macaudio TLVs: 0.5 dB a step
             step_centi_db: Some(50),
             route: Some("Secondary".into()),
+            speakers_on: Some(true),
             ..Default::default()
         }
     }
@@ -318,6 +338,19 @@ impl Kernel for Recorder {
     fn free_route(&mut self) -> Result<(), KernelError> {
         assert!(self.route_held, "the mux is unlocked without its lock");
         self.route_held = false;
+        Ok(())
+    }
+    fn speaker_switch(&mut self) -> Result<Option<bool>, KernelError> {
+        Ok(self.speakers_on)
+    }
+    fn speaker_switch_on(&mut self) -> Result<(), KernelError> {
+        self.switched_on += 1;
+        if self.switch_refused {
+            return Err(KernelError::Control("write: errno 1".into()));
+        }
+        if !self.switch_stuck {
+            self.speakers_on = Some(true);
+        }
         Ok(())
     }
     fn sleeps(&mut self) -> Result<Option<u32>, KernelError> {
@@ -802,6 +835,20 @@ mod alsa {
             let item = self.read(id)?.value[0] as u32;
             Ok(names.get(item as usize).cloned())
         }
+        fn speaker_switch(&mut self) -> Result<Option<bool>, KernelError> {
+            let Some(id) = self.switch()? else { return Ok(None) };
+            Ok(Some(self.read(id)?.value[0] != 0))
+        }
+        fn speaker_switch_on(&mut self) -> Result<(), KernelError> {
+            let Some(id) = self.switch()? else { return Ok(()) };
+            let mut v = Self::value(id);
+            v.value[0] = 1;
+            // SAFETY: the owning fd and a live, correctly sized ElemValue.
+            if unsafe { ioctl(self.fd(), ELEM_WRITE, &mut *v as *mut ElemValue) } < 0 {
+                return Err(KernelError::Control(format!("write {SPEAKER_SWITCH}: errno {}", errno())));
+            }
+            Ok(())
+        }
         fn hold_route(&mut self) -> Result<bool, KernelError> {
             let Some((id, _)) = self.mux()? else { return Ok(true) };
             // SAFETY: the owning fd and a pointer to a live, correctly sized ElemId.
@@ -824,6 +871,11 @@ mod alsa {
     }
 
     impl Macaudio {
+        /// The speaker switch's id.
+        fn switch(&mut self) -> Result<Option<ElemId>, KernelError> {
+            Ok(self.ids()?.into_iter().find(|id| id_name(id) == SPEAKER_SWITCH && id.iface == IFACE_MIXER))
+        }
+
         /// The mux's id and item names, looked up once.
         fn mux(&mut self) -> Result<Option<(ElemId, Vec<String>)>, KernelError> {
             if self.mux.is_none() {
