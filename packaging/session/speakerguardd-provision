@@ -2078,6 +2078,22 @@ def upgrade_seat_pending(path=None):
     return stat.S_ISREG(st.st_mode) and st.st_uid in (0, os.geteuid())
 
 
+def upgrade_switches_for(user, unit, path=None):
+    """True while `unit` (aurora-speaker-upgrade's boot unit) runs and its
+    marker names `user` as the one it switches for. The marker alone is not
+    enough: a run that was killed leaves it behind. Waiting for its next
+    start (auto-restart) is not running."""
+    try:
+        with open(path or SEAT_PENDING) as f:
+            if f"switching={user}" not in f.read().splitlines():
+                return False
+        r = subprocess.run(["systemctl", "show", "--property=SubState", "--value", unit],
+                           capture_output=True, text=True, timeout=10)
+    except (OSError, UnicodeError, subprocess.TimeoutExpired):
+        return False
+    return r.stdout.strip() == "start"
+
+
 SEAT_ACL_WAIT_S = 2.0
 
 
@@ -2578,6 +2594,12 @@ def seat_round(args, p):
             unit = getattr(args, "upgrade_unit", UPGRADE_UNIT)
             if not starts_at_boot(unit):
                 log(f"{user} is on seat0; nothing starts {unit} (not enabled, not wanted, or masked), so not retrying it")
+                return False
+            if upgrade_switches_for(user, unit, getattr(args, "seat_pending", None)):
+                # The first-run wizard's session ends seconds after the login.
+                # A restart would stop the user's audio session again, and
+                # rtkit refuses PipeWire real-time priority after a few.
+                log(f"{unit} already runs for {user}: left alone")
                 return False
             log(f"{user} is on seat0 now and {unit} waited for a seat user: restarting {unit}")
             subprocess.run(["systemctl", "restart", "--no-block", unit])

@@ -689,6 +689,27 @@ class Seat(Base):
         self.assertEqual([c for c in calls if c[1] == "restart"],
                          [["systemctl", "restart", "--no-block", prov.UPGRADE_UNIT]])
 
+    def test_a_run_for_the_same_user_is_not_restarted(self):
+        """speakerguardd#493: the first-run wizard's session ended seconds
+        after the login and restarted the switch that was already running."""
+        marker = os.path.join(self.t, "seat-pending")
+        for note, sub, restarts in (("switching=alice", "start", 0), ("switching=alice", "auto-restart", 1),
+                                    ("switching=alice", "dead", 1), ("switching=alice", "", 1),
+                                    ("switching=alic", "start", 1), ("switching=bob", "start", 1), ("", "start", 1)):
+            with self.subTest(note=note, sub=sub):
+                calls = []
+                prov.write_atomic(marker, f"then\n{note}\n")
+                self.patch(prov, "seat0_user", lambda rng: "alice")
+                self.patch(prov, "starts_at_boot", lambda u: True)
+                self.patch(prov, "SEAT_QUIET_S", 0.01)
+                self.patch(prov.subprocess, "run", lambda c, **k: calls.append(c) or prov.subprocess.CompletedProcess(
+                    c, 0, sub + "\n" if "show" in c else "", ""))
+                os.makedirs(self.p.state, exist_ok=True)
+                a = self.args("seat", seat_pending=marker, upgrade_unit=prov.UPGRADE_UNIT)
+                self.assertEqual(prov.cmd_seat(a, self.p), 0)
+                self.assertEqual([c for c in calls if "restart" in c],
+                                 [["systemctl", "restart", "--no-block", prov.UPGRADE_UNIT]] * restarts)
+
     def test_follower_ends_when_seat0_stays_quiet(self):
         calls, looks = self.first_login(5, False)
         self.assertEqual((calls, looks), ([], 1))

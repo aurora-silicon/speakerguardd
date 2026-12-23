@@ -147,6 +147,16 @@ A switch that fails while `seat0`'s session changes (the first-run wizard
 ends and the new user logs in) says nothing about the Mac: no refusal is
 recorded, and the boot run exits 4 as above.
 
+While a retry switches for the user on `seat0`, the marker names them, and
+further `seat0` changes (the wizard's session ends a few seconds after the
+login) do not restart it.
+
+An audio graph that is not steady also says nothing lasting about the Mac.
+For example, several quick restarts of the audio session use up rtkit's
+budget, and PipeWire then gets no real-time priority. The boot run exits 4
+then too, at most three times in one boot; after that the next boot tries
+again.
+
 A boot run that stored the tuning but did not switch (no seat user yet) does
 not fetch it again: the next one uses the stored bundle, without network, as
 long as it is intact and nothing it was made from changed (this unit's own
