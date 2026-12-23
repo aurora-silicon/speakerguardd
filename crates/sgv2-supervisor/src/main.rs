@@ -35,7 +35,8 @@
 //!   suspended stream or a new owner is released within the reader's 1 ms
 //!   poll instead of at the next 10 ms tick (B2 measured 11.7 ms from XRUN
 //!   to release, 31.0 ms to the floor, on 0d7ee6c). An XRUN is now held
-//!   for the sink's recovery, up to the heartbeat bound (see `observe`).
+//!   for the sink's recovery, up to the heartbeat bound and a short grace
+//!   (see `observe`).
 //! - With nothing playing (no grant, no demand) for half a second it goes
 //!   idle (see `pace`): the pollers read every second and the loop ticks
 //!   every 250 ms or when the helper renames a new report into place. A demand

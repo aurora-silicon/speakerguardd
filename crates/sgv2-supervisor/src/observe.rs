@@ -111,8 +111,17 @@
 //! Only a start can make it play again, and the kernel admits one only
 //! within the lease. So an XRUN is held for at most the heartbeat bound
 //! from when it is first seen, with every other check as strict as ever.
-//! An engine that stopped feeding the sink leaves a stale heartbeat
-//! within the same bound.
+//!
+//! The stall that caused the XRUN also stops the engine's beats, because
+//! both run on the same thread: one that lasts longer than the heartbeat
+//! bound (31 ms) was released before the sink could recover, and the settle
+//! after the release turned it into 0.3 s of silence (M5 Pro and M5 Max,
+//! #380). So an XRUN entered from a fresh heartbeat adds [`XRUN_GRACE_NS`]
+//! to both bounds. Each beat gets this once: leaving the XRUN ends it, and a
+//! beat that already carried a prepare gets none, so a stream that restarts
+//! without the engine cannot collect it again. A beat made during the XRUN
+//! gets none either: the graph runs, but the sink does not recover. No bound
+//! of a RUNNING PCM changes.
 //!
 //! A dead or stopped engine therefore releases within one staleness bound,
 //! and nothing renews without it.
@@ -346,6 +355,10 @@ pub const OPENING_GRACE_NS: u64 = 500_000_000;
 /// second, while driver/firmware prepare round trips do not read as an
 /// engine stall.
 pub const PREPARE_GRACE_NS: u64 = OPENING_GRACE_NS;
+/// Extra heartbeat age, and extra time in the state, tolerated while the
+/// engine's own PCM is in an XRUN entered from a fresh heartbeat. ALSA has
+/// stopped the DMA, so nothing plays (see the module notes).
+pub const XRUN_GRACE_NS: u64 = 100_000_000;
 /// Extra heartbeat age tolerated, after the first grant that follows a
 /// system sleep, while the engine's PCM is opening or open but not running
 /// and the engine has not beaten since that grant (see the module notes).
@@ -401,6 +414,10 @@ pub struct Observer {
     prepare_stopped_ns: u64,
     /// When the current XRUN was first seen.
     xrun_since: Option<u64>,
+    /// The engine beat `(pid, seq)` that has had its [`XRUN_GRACE_NS`], and
+    /// whether the XRUN it was given for is over.
+    xrun_beat: Option<(u32, u64)>,
+    xrun_left: bool,
     granted_at: Option<u64>,
     /// The wiring the self-check proved; a graph built with any other is
     /// not the protected path.
@@ -452,6 +469,8 @@ impl Observer {
             prepare_running_since: None,
             prepare_stopped_ns: 0,
             xrun_since: None,
+            xrun_beat: None,
+            xrun_left: false,
             granted_at: None,
             expected_wiring: None,
             wrong_wiring: None,
@@ -657,6 +676,32 @@ impl Observer {
                 0
             }
         };
+        // before prepare_grace, which forgets its beat in an XRUN
+        let xrun_grace = match p {
+            PcmState::Xrun { owner } if owned_by_engine(owner) && !settling_now => {
+                let beat = Some((e.pid, e.seq));
+                if self.xrun_beat == beat {
+                    if self.xrun_left {
+                        0
+                    } else {
+                        XRUN_GRACE_NS
+                    }
+                } else if self.xrun_since.is_none()
+                    && self.prepare_beat != beat
+                    && (strict_fresh || (!restarted && self.last_fresh_engine == Some(e.pid)))
+                {
+                    self.xrun_beat = beat;
+                    self.xrun_left = false;
+                    XRUN_GRACE_NS
+                } else {
+                    0
+                }
+            }
+            _ => {
+                self.xrun_left = true;
+                0
+            }
+        };
         let prepare_grace = match p {
             PcmState::Setup { owner } if owned_by_engine(owner) && !settling_now => {
                 if self.prepare_beat == Some((e.pid, e.seq)) {
@@ -754,7 +799,8 @@ impl Observer {
                 0
             }
         };
-        let grace = start_grace.max(grant_grace).max(opening_handoff).max(prepare_grace).max(resume_grace);
+        let grace =
+            start_grace.max(grant_grace).max(opening_handoff).max(prepare_grace).max(resume_grace).max(xrun_grace);
 
         let heartbeat_fresh = match self.quantum.filter(|q| (1..=MAX_QUANTUM).contains(q)) {
             Some(q) => {
@@ -817,13 +863,14 @@ impl Observer {
             None => closed || matches!(p, PcmState::Opening),
         };
         // an underrun the sink recovers from, for at most the heartbeat bound
+        // (and the grace, if this beat has it)
         if matches!(p, PcmState::Xrun { .. }) {
             self.xrun_since.get_or_insert(now_ns);
         } else {
             self.xrun_since = None;
         }
         let recovering = match (self.xrun_since, self.quantum.filter(|q| (1..=MAX_QUANTUM).contains(q))) {
-            (Some(t), Some(q)) => now_ns.saturating_sub(t) <= stale_ns(q, self.rate, self.tick_ns),
+            (Some(t), Some(q)) => now_ns.saturating_sub(t) <= stale_ns(q, self.rate, self.tick_ns) + xrun_grace,
             _ => false,
         };
         let pcm_state_ok = matches!(
@@ -1891,14 +1938,15 @@ mod tests {
         mono += q512;
         let obs = obs_at(&mut o, mono + 1_000, seq, frames, mono, PcmState::Stopped { owner: PID });
         assert!(obs.heartbeat_fresh && !obs.pcm_state_ok);
-        // an XRUN is the sink's recovery: held up to the strict bound from
-        // when it is first seen, then a fault (J316s, lad3: 9-24 ms dropouts)
+        // an XRUN is the sink's recovery: held up to the strict bound plus
+        // the grace from when it is first seen, then a fault (J316s, lad3:
+        // 9-24 ms dropouts)
         let xrun = PcmState::Xrun { owner: PID };
         let x0 = mono + 2_000;
-        let strict = stale_ns(512, 48_000, TICK);
+        let held = stale_ns(512, 48_000, TICK) + XRUN_GRACE_NS;
         assert!(obs_at(&mut o, x0, seq, frames, mono, xrun).pcm_state_ok);
-        assert!(obs_at(&mut o, x0 + strict, seq, frames, mono, xrun).pcm_state_ok);
-        assert!(!obs_at(&mut o, x0 + strict + 1, seq, frames, mono, xrun).pcm_state_ok);
+        assert!(obs_at(&mut o, x0 + held, seq, frames, mono, xrun).pcm_state_ok);
+        assert!(!obs_at(&mut o, x0 + held + 1, seq, frames, mono, xrun).pcm_state_ok);
         // and never on another owner's stream
         let foreign = obs_at(&mut o, x0 + 1_000, seq, frames, mono, PcmState::Xrun { owner: PID + 1 });
         assert!(!foreign.pcm_owner_ok);
@@ -1916,6 +1964,105 @@ mod tests {
         assert!(!obs_at(&mut o, mono + 2_000, seq, frames, mono, PcmState::Open { owner: 1 }).pcm_owner_ok);
         let bound = stale_ns(1024, 48_000, TICK) + START_GRACE_NS;
         assert!(!obs_at(&mut o, mono + bound + 1_000_000, seq, frames, mono, open).heartbeat_fresh);
+    }
+
+    /// An observer whose engine has beaten steadily on a RUNNING PCM, well
+    /// past every start grace, and its last beat `(seq, mono_ns)`.
+    fn running_steadily() -> (Observer, u64, u64) {
+        let mut o = Observer::new(7, 48_000, TICK);
+        let q = 10_666_666u64;
+        let run = PcmState::Running { owner: PID };
+        for k in 1..=60u64 {
+            let obs =
+                o.observe(&mut || k * q + 1_000, &mut E(beat(k, 512, k * q)), &mut P(run), &mut S(session(k * q)));
+            assert!(k < 3 || obs.heartbeat_fresh, "beat {k}");
+        }
+        (o, 60, 60 * q)
+    }
+
+    fn xrun_tick(o: &mut Observer, now: u64, seq: u64, mono: u64, pcm: PcmState) -> bool {
+        let obs = o.observe(&mut || now, &mut E(beat(seq, 512, mono)), &mut P(pcm), &mut S(session(now)));
+        obs.heartbeat_fresh && obs.pcm_state_ok && obs.pcm_owner_ok
+    }
+
+    /// #380 (M5 Pro, M5 Max): the audio thread stalls, the PCM underruns and
+    /// the beat ages past the bound before the sink recovers. Nothing plays
+    /// in an XRUN, so the lease outlasts the stall; the restart is held to
+    /// the same bounds as every other one.
+    #[test]
+    fn a_stall_that_ends_in_an_xrun_recovers_under_the_same_grant() {
+        let (mut o, seq, last) = running_steadily();
+        let own = |p: fn(u32) -> PcmState| p(PID);
+        let xrun = own(|owner| PcmState::Xrun { owner });
+        let setup = own(|owner| PcmState::Setup { owner });
+        let open = own(|owner| PcmState::Open { owner });
+        let run = own(|owner| PcmState::Running { owner });
+        let ms = 1_000_000;
+        assert!(xrun_tick(&mut o, last + 20 * ms, seq, last, run));
+        for t in (30..=80).step_by(10) {
+            assert!(xrun_tick(&mut o, last + t * ms, seq, last, xrun), "stalled for {t} ms");
+        }
+        // the sink drops, prepares and starts again, then the engine beats
+        assert!(xrun_tick(&mut o, last + 90 * ms, seq, last, setup));
+        assert!(xrun_tick(&mut o, last + 100 * ms, seq, last, setup));
+        assert!(xrun_tick(&mut o, last + 110 * ms, seq, last, open));
+        assert!(xrun_tick(&mut o, last + 120 * ms, seq, last, run));
+        assert!(xrun_tick(&mut o, last + 130 * ms, seq + 1, last + 129 * ms, run));
+    }
+
+    #[test]
+    fn a_dead_engine_in_an_xrun_is_released_when_the_grace_ends() {
+        let (mut o, seq, last) = running_steadily();
+        let xrun = PcmState::Xrun { owner: PID };
+        let end = last + stale_ns(512, 48_000, TICK) + XRUN_GRACE_NS;
+        assert!(xrun_tick(&mut o, last + TICK, seq, last, xrun));
+        assert!(xrun_tick(&mut o, end, seq, last, xrun));
+        assert!(!xrun_tick(&mut o, end + 1, seq, last, xrun));
+        assert!(!xrun_tick(&mut o, end + TICK, seq, last, xrun), "and it stays released");
+    }
+
+    #[test]
+    fn the_xrun_grace_is_never_given_to_a_stale_beat_or_another_owner() {
+        let strict = stale_ns(512, 48_000, TICK);
+        // stale while RUNNING: that is a release, and an XRUN after it stays one
+        let (mut o, seq, last) = running_steadily();
+        assert!(!xrun_tick(&mut o, last + strict + 1, seq, last, PcmState::Running { owner: PID }));
+        assert!(!xrun_tick(&mut o, last + strict + TICK, seq, last, PcmState::Xrun { owner: PID }));
+        // another process holds the PCM
+        let (mut o, seq, last) = running_steadily();
+        assert!(!xrun_tick(&mut o, last + TICK, seq, last, PcmState::Xrun { owner: PID + 1 }));
+        assert!(!xrun_tick(&mut o, last + strict + 1, seq, last, PcmState::Xrun { owner: PID + 1 }));
+        // a sleep in between
+        let (mut o, seq, last) = running_steadily();
+        o.note_sleep();
+        assert!(!xrun_tick(&mut o, last + TICK, seq, last, PcmState::Xrun { owner: PID }));
+        assert!(!xrun_tick(&mut o, last + 2 * TICK, seq, last, PcmState::Xrun { owner: PID }));
+    }
+
+    /// A stream that keeps restarting without a beat of the engine gets the
+    /// grace once, whichever way it left the first XRUN.
+    #[test]
+    fn a_restart_without_a_beat_does_not_get_the_xrun_grace_again() {
+        let xrun = PcmState::Xrun { owner: PID };
+        let run = PcmState::Running { owner: PID };
+        for between in [PcmState::Setup { owner: PID }, PcmState::Open { owner: PID }, run] {
+            let (mut o, seq, last) = running_steadily();
+            assert!(xrun_tick(&mut o, last + TICK, seq, last, xrun));
+            assert!(xrun_tick(&mut o, last + 4 * TICK, seq, last, xrun));
+            xrun_tick(&mut o, last + 5 * TICK, seq, last, between);
+            assert!(!xrun_tick(&mut o, last + 6 * TICK, seq, last, xrun), "after {between:?}");
+        }
+        // nor after a prepare that began on the same beat
+        let (mut o, seq, last) = running_steadily();
+        assert!(xrun_tick(&mut o, last + TICK, seq, last, PcmState::Setup { owner: PID }));
+        assert!(xrun_tick(&mut o, last + 4 * TICK, seq, last, PcmState::Setup { owner: PID }));
+        assert!(!xrun_tick(&mut o, last + 5 * TICK, seq, last, xrun));
+        // a new beat gets it again
+        let (mut o, seq, last) = running_steadily();
+        assert!(xrun_tick(&mut o, last + 2 * TICK, seq, last, xrun));
+        assert!(xrun_tick(&mut o, last + 3 * TICK, seq + 1, last + 3 * TICK, run));
+        assert!(xrun_tick(&mut o, last + 5 * TICK, seq + 1, last + 3 * TICK, xrun));
+        assert!(xrun_tick(&mut o, last + 9 * TICK, seq + 1, last + 3 * TICK, xrun));
     }
 
     #[test]
