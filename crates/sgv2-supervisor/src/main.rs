@@ -1414,6 +1414,8 @@ mod linux {
         let _ = std::fs::remove_file(user_dir.join("session"));
         let _ = std::fs::remove_file(run_dir.join("granted"));
         let _ = std::fs::remove_file(run_dir.join(".granted.new"));
+        // the last run's fault: one that is still there latches again below
+        let _ = std::fs::remove_file(user_dir.join(FAULT_FILE));
         let Ok(session_path) = std::ffi::CString::new(helper.join("session").to_string_lossy().into_owned()) else {
             return EX_UNAVAILABLE;
         };
@@ -1668,7 +1670,13 @@ mod linux {
                         );
                     }
                 }
-                Ok(Event::HardFault(f)) => eprintln!("amp fault, protection withdrawn until restart: {f}"),
+                Ok(Event::HardFault(f)) => {
+                    eprintln!("amp fault, protection withdrawn until restart: {f}");
+                    // protection is already withdrawn: only the message depends on this
+                    if let Err(e) = write_fault(&user_dir, &f) {
+                        eprintln!("fault note for the session: {e}");
+                    }
+                }
                 Ok(Event::Lapsed) => {
                     regrant.released(now_ns(), false);
                     // the counters again, as late as possible: a sleep that
@@ -1819,9 +1827,32 @@ mod linux {
         }
     }
 
+    /// The latched fault, for the session helper's desktop message:
+    /// `/run/speakerguardd/<uid>/fault`, in a directory only root writes.
+    const FAULT_FILE: &str = "fault";
+
+    /// Write the fault note whole (a rename), so it is never read in part.
+    fn write_fault(user_dir: &Path, why: &str) -> std::io::Result<()> {
+        let tmp = user_dir.join(".fault.new");
+        std::fs::write(&tmp, format!("{why}\n"))?;
+        std::fs::rename(&tmp, user_dir.join(FAULT_FILE))
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn the_fault_note_is_whole_and_replaced_by_the_next() {
+            let dir = std::env::temp_dir().join(format!("sgv2-fault-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            for why in ["Left Tweeter (bits 0x01, group off false)", "Left Woofer (bits 0x00, group off true)"] {
+                write_fault(&dir, why).unwrap();
+                assert_eq!(std::fs::read_to_string(dir.join(FAULT_FILE)).unwrap(), format!("{why}\n"));
+                assert!(!dir.join(".fault.new").exists());
+            }
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
 
         #[test]
         fn a_freeze_for_a_sleep_is_not_a_hang() {

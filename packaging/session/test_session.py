@@ -3,9 +3,11 @@
 
     python3 -I packaging/session/test_session.py
 """
+import contextlib
 import errno
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 import re
@@ -2097,6 +2099,86 @@ class FakePopen:
 
     def running(self):
         return [c for c in self.children if c.returncode is None]
+
+
+class FaultMessage(unittest.TestCase):
+    class Proc:
+        def __init__(self, rc):
+            self.rc = rc
+
+        def poll(self):
+            return self.rc
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.path = os.path.join(self.dir.name, "fault")
+        self.rc = 0
+        self.calls = []
+        self.m = sgs.FaultMessage(self.path, popen=self.popen)
+
+    def popen(self, argv, **kw):
+        self.calls.append(argv)
+        return self.Proc(self.rc)
+
+    def write(self, why):
+        with open(self.path, "w") as f:
+            f.write(why + "\n")
+
+    def test_nothing_is_shown_without_a_fault(self):
+        for t in range(10):
+            self.m.step(float(t))
+        self.assertEqual(self.calls, [])
+
+    def test_a_fault_is_shown_once_and_again_only_when_it_is_another(self):
+        self.write("Left Tweeter (bits 0x01, group off false)")
+        for t in range(20):
+            self.m.step(float(t))
+        self.assertEqual(len(self.calls), 1)
+        # the supervisor starts again after a sleep and latches the same fault
+        os.unlink(self.path)
+        self.m.step(20.0)
+        self.write("Left Tweeter (bits 0x01, group off false)")
+        self.m.step(21.0)
+        self.assertEqual(len(self.calls), 1)
+        self.write("Left Woofer (bits 0x00, group off true)")
+        self.m.step(22.0)
+        self.assertEqual(len(self.calls), 2)
+
+    def test_it_is_tried_again_until_the_desktop_can_show_it_but_not_forever(self):
+        self.rc = 1
+        self.write("x")
+        self.m.step(0.0)
+        self.m.step(1.0)
+        self.assertEqual(len(self.calls), 1)
+        self.rc = 0
+        self.m.step(sgs.FAULT_RETRY_S)
+        self.m.step(100.0)
+        self.assertEqual(len(self.calls), 2)
+        self.rc = 1
+        self.write("y")
+        with contextlib.redirect_stderr(io.StringIO()):
+            for t in range(200, 200 + int(sgs.FAULT_RETRY_S) * (sgs.FAULT_TRIES + 20)):
+                self.m.step(float(t))
+        self.assertEqual(len(self.calls), 2 + sgs.FAULT_TRIES)
+
+    def test_it_never_waits_for_a_message_in_progress(self):
+        self.rc = None
+        self.write("x")
+        for t in range(100):
+            self.m.step(float(t))
+        self.assertEqual(len(self.calls), 1)
+
+    def test_a_desktop_without_busctl_is_no_error(self):
+        def missing(*a, **kw):
+            raise FileNotFoundError("busctl")
+
+        self.write("x")
+        m = sgs.FaultMessage(self.path, popen=missing)
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            m.step(0.0)
+            m.step(10.0)
+        self.assertEqual(err.getvalue().count("\n"), 1)
 
 
 class MicJackFollow(unittest.TestCase):
