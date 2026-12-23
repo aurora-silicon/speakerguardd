@@ -1477,6 +1477,18 @@ class Graph(Base):
         prov.write_atomic(self.p.bind, "voicing_pre=true\nparams_sha256=bbb\n")
         self.assertNotEqual(first, prov.graph_digest(self.p))
 
+    def test_speaker_target_hook_tracked_in_digest_and_cleared(self):
+        import gen
+
+        self.provisioned()
+        hook = os.path.join(self.p.graph, "wireplumber", gen.SPEAKER_TARGET)
+        prov.write_atomic(hook, gen.speaker_target_hook())
+        first = prov.graph_digest(self.p)
+        prov.write_atomic(hook, gen.speaker_target_hook() + "-- changed\n")
+        self.assertNotEqual(first, prov.graph_digest(self.p))
+        prov.clear_graph(self.p)
+        self.assertFalse(os.path.exists(hook))
+
 
     def provisioned(self):
         self.assertEqual(self.run_(), 0)
@@ -3124,11 +3136,15 @@ class Gate(Base):
                 self.assertIn("sgv2#voicing", text)
                 self.assertIn("DEV=7", text)
                 self.assertNotIn("DEV=1", text)
+            hook = os.path.abspath(os.path.join(args.wireplumber_dir, gen.SPEAKER_TARGET))
+            with open(hook) as f:
+                self.assertEqual(f.read(), gen.speaker_target_hook())
             with open(os.path.join(args.wireplumber_dir, "60-sgv2-j999.conf")) as f:
                 text = f.read()
                 self.assertIn("node.software-dsp.rules = []", text)
                 self.assertIn("alsa.device = 7", text)
                 self.assertNotIn("alsa.device = 1", text)
+                self.assertIn(json.dumps(hook), text)
             self.assertIn("--pcm 7", prov.read_kv(self.p.conf)["SGV2_ARGS"])
             with open(os.path.join(self.p.raw, gen.RAW_RULES)) as f:
                 self.assertIn("alsa.device = 7", f.read())
