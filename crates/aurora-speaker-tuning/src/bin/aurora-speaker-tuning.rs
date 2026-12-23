@@ -54,6 +54,7 @@ use aurora_speaker_tuning::bundle::Bundle;
 use aurora_speaker_tuning::compile::{self, Provenance};
 use aurora_speaker_tuning::machine::{self, Machine};
 use aurora_speaker_tuning::mechanisms;
+use aurora_speaker_tuning::reference;
 use aurora_speaker_tuning::tuning::{Options, Tuning};
 use aurora_speaker_tuning::{plist, units, Diagnostics, Severity};
 use std::path::PathBuf;
@@ -217,6 +218,21 @@ fn write_atomic(out: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&tmp);
     }
     r
+}
+
+/// The reader warns about every macOS build but the reference one before it
+/// has looked at the files. When the speaker files turn out to be the
+/// reference build's ([`reference::law_build`]), the tuning is a validated
+/// one: a note, not a warning. Done here and not in the reader, whose source
+/// the parity attestations are bound to (`build.rs`).
+fn settle_build_warning(macos_build: Option<&str>, law_build: Option<&str>, d: &mut Diagnostics) {
+    let Some(b) = macos_build.filter(|_| law_build == Some(reference::BUILD)) else { return };
+    for x in d.items.iter_mut().filter(|x| x.code == "macos-build-unvalidated") {
+        x.severity = Severity::Info;
+        x.code = "macos-build-reference-files";
+        x.message =
+            format!("macOS {b}: the speaker files are byte-identical to {}'s, the validated build", reference::BUILD);
+    }
 }
 
 fn print_diags(d: &Diagnostics) {
@@ -582,6 +598,9 @@ fn main() {
     };
     let opts = Options { speaker_id: a.speaker_id, device_tree_speaker_id, buzzkill_matrix: buzzkill_override(&a) };
     let result = bundle.and_then(|b| Tuning::load(&b, &opts, &mut diags));
+    if let Ok(t) = &result {
+        settle_build_warning(t.macos_build.as_deref(), t.law_build.as_deref(), &mut diags);
+    }
     match result {
         Ok(t) => {
             if a.cmd == "compile" {
@@ -899,4 +918,28 @@ fn default_bundle() -> aurora_speaker_tuning::Result<Bundle> {
         return Bundle::from_dir(run);
     }
     Bundle::discover()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn after(macos: Option<&str>, law: Option<&str>) -> Vec<(Severity, &'static str)> {
+        let mut d = Diagnostics::default();
+        aurora_speaker_tuning::versions::check(macos, &mut d);
+        d.warn("other", "x", "stays");
+        settle_build_warning(macos, law, &mut d);
+        d.items.iter().map(|x| (x.severity, x.code)).collect()
+    }
+
+    #[test]
+    fn a_new_build_with_the_reference_speaker_files_is_no_warning() {
+        let other = (Severity::Warning, "other");
+        assert_eq!(after(Some("26B123"), Some("25G83")), [(Severity::Info, "macos-build-reference-files"), other]);
+        // its own files: still a warning
+        assert_eq!(after(Some("26B123"), Some("26B123")), [(Severity::Warning, "macos-build-unvalidated"), other]);
+        assert_eq!(after(Some("25G83"), Some("25G83")), [other]);
+        // no build recorded: that stays a warning, whatever the files are
+        assert_eq!(after(None, Some("25G83")), [(Severity::Warning, "macos-build-unknown"), other]);
+    }
 }
