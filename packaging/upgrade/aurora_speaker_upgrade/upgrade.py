@@ -58,6 +58,9 @@ log = logging.getLogger("aurora-speaker-upgrade")
 STORE = "/var/lib/aurora-speaker-upgrade"
 LOCK = "/run/aurora-speaker-upgrade.lock"
 SEAT_PENDING = "/run/aurora-speaker-upgrade/seat-pending"
+# How often the boot unit starts again in one boot after an unsteady graph.
+# Each try stops and starts the user's audio session, so not without end.
+UNSTEADY_TRIES = 3
 # What the boot unit tells a person who logs in on a terminal (pam_motd reads
 # /run/motd.d) while it leaves the speakers at the kernel's floor: why, and
 # what to do. Gone after a switch, and with every reboot (/run).
@@ -97,9 +100,9 @@ GATE = "/usr/share/speakerguardd/gate.json"
 MARK = "# aurora-speaker-upgrade: the bundle collected for this Mac"
 
 EXIT_OK, EXIT_REFUSED, EXIT_RETRY, EXIT_ERROR = 0, 1, 2, 3
-# --at-boot only: the restore image was not reachable, or seat0 changed hands
-# during the switch. The boot unit starts again after a while on this one
-# (RestartForceExitStatus).
+# --at-boot only: the restore image was not reachable, seat0 changed hands
+# during the switch, or the audio graph was not steady. The boot unit starts
+# again after a while on this one (RestartForceExitStatus).
 EXIT_AGAIN = 4
 # What a refusal leaves: never an older speaker daemon.
 NO_SWITCH = ("nothing switched; no older speaker daemon is started (where speakerguardd v2 does not run, the kernel's "
@@ -150,7 +153,9 @@ class SeatMoved(Retry):
 class GraphUnsteady(Retry):
     """The audio graph was not steady, before v2 started or under the live
     check, and the second look did not clear it. That says nothing lasting
-    about this Mac: no refusal is recorded."""
+    about this Mac: no refusal is recorded. `again`: the boot unit runs the
+    switch again in this boot (unsteady_again)."""
+    again = False
 
 
 def say(msg):
@@ -485,9 +490,12 @@ def playback_proof(acoustic, paths=None):
     return []
 
 
-def mark_seat_pending(path=None):
+def mark_seat_pending(path=None, switching=None):
     """Record that this boot's upgrade deferred until the first seat0 login.
-    Lives in /run (root-only 0700/0600) so it clears automatically on reboot."""
+    Lives in /run (root-only 0700/0600) so it clears automatically on reboot.
+    `switching`: the seat user this run switches for now. seat0 changes again
+    while it runs (the first-run wizard's session ends a few seconds after
+    the login), and speakerguardd-seat leaves a run for the same user alone."""
     path = path or SEAT_PENDING
     d = os.path.dirname(path)
     if d:
@@ -497,6 +505,8 @@ def mark_seat_pending(path=None):
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "w") as f:
         f.write(time.strftime("%Y-%m-%dT%H:%M:%S%z") + "\n")
+        if switching:
+            f.write(f"switching={switching}\n")
     os.rename(tmp, path)
 
 
@@ -546,6 +556,36 @@ def boot_mode():
 def clear_seat_pending(path=None):
     with contextlib.suppress(FileNotFoundError):
         os.unlink(path or SEAT_PENDING)
+
+
+def note_switching(a):
+    """In a boot run that a login may restart (the marker is there): name the
+    seat user it runs for."""
+    path = getattr(a, "seat_pending", None) or SEAT_PENDING
+    if getattr(a, "at_boot", False) and os.path.lexists(path):
+        mark_seat_pending(path, seat0_user())
+
+
+def unsteady_again(a):
+    """Whether the boot unit tries once more after an unsteady graph, counted
+    in /run. A login's quick restarts of the audio session can use up rtkit's
+    budget: PipeWire then has no real-time priority until it starts again
+    later (speakerguardd#493)."""
+    if not getattr(a, "at_boot", False):
+        return False
+    path = os.path.join(os.path.dirname(getattr(a, "seat_pending", None) or SEAT_PENDING), "unsteady-tries")
+    try:
+        tries = int(read_text(path) or 0)
+    except (OSError, ValueError):
+        tries = UNSTEADY_TRIES
+    if tries >= UNSTEADY_TRIES:
+        return False
+    try:
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        write_file(path, f"{tries + 1}\n", 0o600)
+    except OSError:
+        return False  # without a count there is no end to it
+    return True
 
 
 def _uid_range(path="/etc/login.defs"):
@@ -1211,9 +1251,11 @@ def switch_failed(a, seat, e):
     raise SeatMoved(f"seat0's session changed during the switch ({str(e).splitlines()[0]})") from None
 
 
-def unsteady_notice(a, mode):
+def unsteady_notice(a, mode, e):
+    e.again = unsteady_again(a)
+    when = "in about a minute" if e.again else "at the next start"
     floor_notice(a, mode, "the audio system was busy during the check, so speaker protection is not switched "
-                 "on yet.", "It is tried again at the next start, or now: sudo aurora-speaker-upgrade.")
+                 "on yet.", f"It is tried again {when}, or now: sudo aurora-speaker-upgrade.")
 
 
 def _cmd_run(a):
@@ -1264,6 +1306,7 @@ def _cmd_run(a):
     # against a run by hand; the unit starts it again.
     wait = NET_WAIT_S if getattr(a, "at_boot", False) \
         and not os.path.lexists(getattr(a, "seat_pending", None) or SEAT_PENDING) else 0
+    note_switching(a)
     try:
         b, prov = stored or acquire_waiting(identity, a, wait)
     except NoDecoder:
@@ -1306,6 +1349,7 @@ def _cmd_run(a):
                       "and the kernel's own limit holds the speakers (the bundle is stored; run again on a newer kernel)")
     for attempt in range(2):
         seat = seat0_session()
+        note_switching(a)  # the login may have come during the download
         write_file(PROVISION_CONF, provision_conf_with(read_text(PROVISION_CONF), store.bundle))
         try:
             if mode == "dual":
@@ -1341,7 +1385,7 @@ def _cmd_run(a):
             back_to_floor(store, state, mode, card)
             switch_failed(a, seat, e)
             if isinstance(e, GraphUnsteady):
-                unsteady_notice(a, mode)
+                unsteady_notice(a, mode, e)
             raise
     # v2's gate reads this when v2 starts. The switch itself is on record only
     # after the live check: a run cut short before that is done again.
@@ -1363,7 +1407,7 @@ def _cmd_run(a):
         back_to_floor(store, state, mode, card)
         switch_failed(a, seat, e)
         if isinstance(e, GraphUnsteady):
-            unsteady_notice(a, mode)
+            unsteady_notice(a, mode, e)
         raise e
     state["switched"] = True
     store.save(state)
@@ -1623,7 +1667,8 @@ def main(argv=None):
         return EXIT_REFUSED
     except Retry as e:
         say(f"not now: {e}")
-        return EXIT_AGAIN if isinstance(e, (Unreachable, SeatMoved)) and a.at_boot else EXIT_RETRY
+        again = isinstance(e, (Unreachable, SeatMoved)) or getattr(e, "again", False)
+        return EXIT_AGAIN if again and a.at_boot else EXIT_RETRY
     except collect.CollectError as e:
         say(f"REFUSED: {e}")
         return EXIT_REFUSED

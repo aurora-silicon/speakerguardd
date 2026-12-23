@@ -982,9 +982,9 @@ class FirstBootNoSeatRetry(unittest.TestCase):
                 events.append("back_to_floor")
                 return real_back(*args, **kw)
 
-            def spy_mark(path=None):
-                events.append("mark_seat_pending")
-                return real_mark(path)
+            def spy_mark(path=None, switching=None):
+                events.append(f"switching:{switching}" if switching else "mark_seat_pending")
+                return real_mark(path, switching)
 
             acquire_waits = []
 
@@ -1046,6 +1046,7 @@ class FirstBootNoSeatRetry(unittest.TestCase):
                     "refused_exists": os.path.exists(os.path.join(store, "refused.json")),
                     "interface_exists": os.path.exists(os.path.join(store, "interface")),
                     "marker_exists": os.path.exists(marker),
+                    "marker_text": open(marker).read() if os.path.exists(marker) else None,
                     "marker_mode": stat.S_IMODE(os.stat(marker).st_mode) if os.path.exists(marker) else None,
                     "marker_dir_mode": stat.S_IMODE(os.stat(os.path.dirname(marker)).st_mode) if os.path.exists(marker) else None,
                     "switched": up.Store(store).state().get("switched"),
@@ -1136,9 +1137,13 @@ class FirstBootNoSeatRetry(unittest.TestCase):
         import contextlib
         from unittest import mock
         from aurora_speaker_upgrade import upgrade as up
+        again = up.GraphUnsteady("busy")
+        again.again = True
         for argv, err, want in ((["run", "--at-boot"], up.Unreachable("dns"), up.EXIT_AGAIN),
                                 (["run", "--at-boot"], up.SeatMoved("moved"), up.EXIT_AGAIN),
                                 (["run"], up.SeatMoved("moved"), up.EXIT_RETRY),
+                                (["run", "--at-boot"], up.GraphUnsteady("busy"), up.EXIT_RETRY),
+                                (["run", "--at-boot"], again, up.EXIT_AGAIN),
                                 (["run"], up.Unreachable("dns"), up.EXIT_RETRY),
                                 (["run", "--at-boot"], up.NoSeatUser("nobody"), up.EXIT_RETRY),
                                 (["run", "--at-boot"], up.Retry("busy"), up.EXIT_RETRY),
@@ -1176,6 +1181,50 @@ class FirstBootNoSeatRetry(unittest.TestCase):
         self.assertNotIsInstance(res["exc"], up.SeatMoved)
         self.assertTrue(res["refused_exists"])
         self.assertFalse(res["marker_exists"])
+
+    def test_a_login_s_run_names_the_user_it_switches_for(self):
+        """speakerguardd#493: speakerguardd-seat leaves that run alone. The
+        name is there before provisioning, and gone when the run waits again."""
+        from aurora_speaker_upgrade import upgrade as up
+        res = self.run_upgrade(at_boot=True, prov_rc=0, existing_marker=True, seat_after_mark="alice")
+        self.assertIsNone(res["exc"])
+        self.assertLess(res["events"].index("switching:alice"), res["events"].index("provision:1"))
+        self.assertFalse(res["marker_exists"])
+        res = self.run_upgrade(at_boot=True, prov_rc=0, existing_marker=True, seat_after_mark="alice",
+                               acquire_exc=up.Unreachable("dns"))
+        self.assertTrue(res["marker_exists"])
+        self.assertNotIn("switching", res["marker_text"])
+        # No marker (the boot's first run), or by hand: nothing is written.
+        for args in ({"at_boot": True}, {"at_boot": False, "existing_marker": True}):
+            res = self.run_upgrade(prov_rc=0, seat_after_mark="alice", **args)
+            self.assertNotIn("switching:alice", res["events"])
+
+    def test_an_unsteady_graph_is_tried_again_a_few_times_in_one_boot(self):
+        """speakerguardd#493: rtkit refused PipeWire real-time priority after
+        a login's quick restarts, and nothing tried again in that session."""
+        import tempfile
+        import types
+        from aurora_speaker_upgrade import upgrade as up
+        with tempfile.TemporaryDirectory() as d:
+            a = types.SimpleNamespace(at_boot=True, seat_pending=os.path.join(d, "run", "seat-pending"))
+            self.assertEqual([up.unsteady_again(a) for _ in range(up.UNSTEADY_TRIES + 1)],
+                             [True] * up.UNSTEADY_TRIES + [False])
+            a.at_boot = False
+            self.assertFalse(up.unsteady_again(a))
+            # A count that cannot be read or written: no endless retries.
+            a.at_boot = True
+            with open(os.path.join(d, "run", "unsteady-tries"), "w") as f:
+                f.write("x")
+            self.assertFalse(up.unsteady_again(a))
+            a.seat_pending = os.path.join(d, "run", "unsteady-tries", "seat-pending")
+            self.assertFalse(up.unsteady_again(a))
+        user = ("2", "alice", "user")
+        for args in ({"selfcheck_err": up.GraphUnsteady("x")}, {"v2_err": up.GraphUnsteady("x")}):
+            res = self.run_upgrade(at_boot=True, prov_rc=0, sessions=(user, user), **args)
+            self.assertTrue(res["exc"].again)
+            self.assertFalse(res["refused_exists"])
+            self.assertFalse(res["switched"])
+            self.assertIn("in about a minute", res["notice"])
 
     def test_an_amp_fault_stays_a_refusal_when_someone_logs_in(self):
         """The fault is the Mac's own: from v2's grant, or behind a live check
@@ -1357,7 +1406,8 @@ class FirstBootNoSeatRetry(unittest.TestCase):
         self.assertEqual(res["back_calls"], 1)
         self.assertEqual(
             res["events"],
-            ["provision:1", "back_to_floor", "mark_seat_pending", "seat0_user:marker=True", "provision:2", "selfcheck"],
+            ["provision:1", "back_to_floor", "mark_seat_pending", "seat0_user:marker=True",
+             "seat0_user:marker=True", "switching:alice", "provision:2", "selfcheck"],
         )
         self.assertTrue(res["interface_exists"])
         self.assertTrue(res["switched"])
