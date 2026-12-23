@@ -77,7 +77,7 @@ mod linux {
     };
     use sgv2_supervisor::pace::{self, Change, Pace, ReadyNote, Spell};
     use sgv2_supervisor::selfcheck;
-    use sgv2_supervisor::supervise::{Event, Expect, Fatal, Supervisor};
+    use sgv2_supervisor::supervise::{Corrected, Event, Expect, Fatal, Supervisor};
 
     const TICK_NS: u64 = 10_000_000;
     // The idle tick refreshes the engine page's Amps::Held word; keep it
@@ -1611,6 +1611,14 @@ mod linux {
                 }
             }
             let event = sup.tick(obs, &mut kernel);
+            for c in sup.take_corrected() {
+                match c {
+                    Corrected::Route(to) => eprintln!("the speaker mux selected another PCM; set to \"{to}\" again"),
+                    Corrected::Switch => {
+                        eprintln!("the speakers were switched off (\"Speaker Switch\"); switched on again")
+                    }
+                }
+            }
             // the observer leaves the kernel-side checks to the supervisor,
             // which records any failure as its problem
             let card_ok = sup.problem().is_none() && sup.latched_fault().is_none();
