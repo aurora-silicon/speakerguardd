@@ -10,6 +10,8 @@
 //!     locks the mux, reads it again and grants only the route it read
 //!     under that lock, so no other file can re-route between the check
 //!     and the grant (under a live grant the kernel refuses re-routes);
+//!     Before a grant the supervisor corrects a wrong route itself: the
+//!     sound profiles leave the mux alone while it owns the speakers;
 //!   - the speakers are switched on ("Speaker Switch"): the supervisor owns
 //!     that switch and puts it back on itself, whoever switched it off;
 //!     where it stays off nothing is granted;
@@ -102,17 +104,27 @@ impl Expect {
     }
 }
 
+/// A control of the speaker path that another program had changed, and that
+/// the supervisor put back.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Corrected {
+    /// The mux, to this front-end.
+    Route(String),
+    /// "Speaker Switch", to on.
+    Switch,
+}
+
 pub struct Supervisor {
     expect: Expect,
     lease: Lease,
     latched: Option<String>,
     problem: Option<String>,
-    switched_on: bool,
+    corrected: Vec<Corrected>,
 }
 
 impl Supervisor {
     pub fn new(expect: Expect) -> Self {
-        Supervisor { expect, lease: Lease::default(), latched: None, problem: None, switched_on: false }
+        Supervisor { expect, lease: Lease::default(), latched: None, problem: None, corrected: Vec::new() }
     }
 
     /// Whether the last tick left protection granted.
@@ -129,20 +141,29 @@ impl Supervisor {
         self.problem.as_deref()
     }
 
-    /// Whether the speakers were found switched off and are on again, since
-    /// the last call.
-    pub fn take_switched_on(&mut self) -> bool {
-        std::mem::take(&mut self.switched_on)
+    /// What the supervisor corrected on the card since the last call.
+    pub fn take_corrected(&mut self) -> Vec<Corrected> {
+        std::mem::take(&mut self.corrected)
     }
 
     /// The kernel-side checks: `Ok(None)` when they all hold.
     fn card_problem(&mut self, kernel: &mut dyn Kernel, faults: usize) -> Result<Option<String>, KernelError> {
         let x = &self.expect;
+        let held = self.lease.held();
         if x.amp.reports_faults() && faults != x.amps {
             return Ok(Some(format!("fault reporting on {faults} of {} amps", x.amps)));
         }
         match kernel.speaker_route()? {
             Some(r) if r == x.route => {}
+            Some(r) if !held => {
+                if let Err(e) = kernel.set_speaker_route(&x.route) {
+                    return Ok(Some(format!("the speaker mux selects \"{r}\" and cannot be set: {e:?}")));
+                }
+                match kernel.speaker_route()? {
+                    Some(r) if r == x.route => self.corrected.push(Corrected::Route(r)),
+                    r => return Ok(Some(format!("the speaker mux selects {r:?}, not \"{}\"", x.route))),
+                }
+            }
             r => return Ok(Some(format!("the speaker mux selects {r:?}, not \"{}\"", x.route))),
         }
         if kernel.speaker_switch()? == Some(false) {
@@ -154,7 +175,7 @@ impl Supervisor {
             if kernel.speaker_switch()? != Some(true) {
                 return Ok(Some(format!("\"{SPEAKER_SWITCH}\" stays off")));
             }
-            self.switched_on = true;
+            self.corrected.push(Corrected::Switch);
         }
         let (measured, tolerance) = if x.amp.has_gain_control() {
             let gains = kernel.levels(GAIN_CONTROL_SUFFIX)?;
@@ -695,6 +716,9 @@ mod tests {
             fn free_route(&mut self) -> Result<(), KernelError> {
                 self.0.free_route()
             }
+            fn set_speaker_route(&mut self, route: &str) -> Result<(), KernelError> {
+                self.0.set_speaker_route(route)
+            }
             fn speaker_switch(&mut self) -> Result<Option<bool>, KernelError> {
                 self.0.speaker_switch()
             }
@@ -715,19 +739,39 @@ mod tests {
 
     #[test]
     fn the_speaker_mux_must_select_the_watched_pcm() {
-        let mut k = Recorder::healthy(6);
-        k.route = Some("Primary".into());
+        // another program holds the mux on the other PCM: never granted
+        let mut k = Recorder { route: Some("Primary".into()), route_refused: true, ..Recorder::healthy(6) };
         let mut s = j316();
         for _ in 0..4 {
             assert_eq!(s.tick(CLEAN, &mut k), Ok(Event::StayedReleased));
         }
-        k.route = Some("Secondary".into());
+        assert!(s.problem().unwrap().contains("Primary"), "{:?}", s.problem());
+        assert_eq!((k.renewals, s.take_corrected()), (0, vec![]));
+        // it lets go: the supervisor sets the route itself, then grants
+        k.route_refused = false;
         s.tick(CLEAN, &mut k).unwrap();
+        assert_eq!(s.problem(), None);
+        assert_eq!(s.take_corrected(), [Corrected::Route("Secondary".into())]);
         assert_eq!(s.tick(CLEAN, &mut k), Ok(Event::Granted));
-        // switched under a running grant: released at once
+        // switched under a running grant: released at once, and not written
+        // before the release
+        let writes = k.routes_set.len();
         k.route = Some("Primary".into());
         assert!(matches!(s.tick(CLEAN, &mut k), Ok(Event::Released { .. })));
         assert!(!k.held);
+        assert_eq!(k.routes_set.len(), writes);
+        // then corrected, also with nothing playing, and granted again
+        s.tick(Observation { demand: false, ..CLEAN }, &mut k).unwrap();
+        assert_eq!(k.route.as_deref(), Some("Secondary"));
+        s.tick(CLEAN, &mut k).unwrap();
+        assert!(k.held);
+        // a card without the mux has nothing to correct, and is not granted
+        let mut k = Recorder { route: None, ..Recorder::healthy(6) };
+        let mut s = j316();
+        for _ in 0..3 {
+            assert_eq!(s.tick(CLEAN, &mut k), Ok(Event::StayedReleased));
+        }
+        assert!(k.routes_set.is_empty());
     }
 
     #[test]
@@ -742,11 +786,8 @@ mod tests {
         assert_eq!(k.renewals, 0);
         assert!(s.problem().unwrap().contains("Primary"), "{:?}", s.problem());
         assert!(!k.route_held);
-        for _ in 0..3 {
-            assert_eq!(s.tick(CLEAN, &mut k), Ok(Event::StayedReleased));
-        }
-        // switched back: granted on the second clean tick, on that route
-        k.route = Some("Secondary".into());
+        // the next tick corrects the route: granted on the second clean tick,
+        // on that route
         assert_eq!(s.tick(CLEAN, &mut k), Ok(Event::StayedReleased));
         assert_eq!(s.tick(CLEAN, &mut k), Ok(Event::Granted));
         assert_eq!(k.renewed_routes, vec![Some("Secondary".to_owned())]);
@@ -810,8 +851,8 @@ mod tests {
         let mut s = j316();
         assert_eq!(s.tick(Observation { demand: false, ..CLEAN }, &mut k), Ok(Event::StayedReleased));
         assert_eq!((k.speakers_on, k.switched_on, s.problem()), (Some(true), 1, None));
-        assert!(s.take_switched_on());
-        assert!(!s.take_switched_on());
+        assert_eq!(s.take_corrected(), [Corrected::Switch]);
+        assert_eq!(s.take_corrected(), []);
         s.tick(CLEAN, &mut k).unwrap();
         assert!(k.held);
         // switched off under a grant: on again on the next tick, and the
@@ -838,7 +879,7 @@ mod tests {
                 assert_eq!(s.tick(CLEAN, &mut k), Ok(Event::StayedReleased));
             }
             assert!(s.problem().unwrap().contains(why), "{:?}", s.problem());
-            assert!(!s.take_switched_on());
+            assert_eq!(s.take_corrected(), []);
             assert_eq!(k.renewals, 0);
             // the obstacle goes away: two clean ticks, as after any refusal
             (k.switch_stuck, k.switch_refused) = (false, false);
@@ -891,6 +932,9 @@ mod tests {
         }
         fn free_route(&mut self) -> Result<(), KernelError> {
             self.0.free_route()
+        }
+        fn set_speaker_route(&mut self, route: &str) -> Result<(), KernelError> {
+            self.0.set_speaker_route(route)
         }
         fn speaker_switch(&mut self) -> Result<Option<bool>, KernelError> {
             self.0.speaker_switch()
@@ -1002,6 +1046,9 @@ mod tests {
             fn free_route(&mut self) -> Result<(), KernelError> {
                 self.0.free_route()
             }
+            fn set_speaker_route(&mut self, route: &str) -> Result<(), KernelError> {
+                self.0.set_speaker_route(route)
+            }
             fn speaker_switch(&mut self) -> Result<Option<bool>, KernelError> {
                 self.0.speaker_switch()
             }
@@ -1074,6 +1121,9 @@ mod tests {
         }
         fn free_route(&mut self) -> Result<(), KernelError> {
             self.0.free_route()
+        }
+        fn set_speaker_route(&mut self, route: &str) -> Result<(), KernelError> {
+            self.0.set_speaker_route(route)
         }
         fn speaker_switch(&mut self) -> Result<Option<bool>, KernelError> {
             self.0.speaker_switch()
@@ -1156,6 +1206,9 @@ mod tests {
         fn free_route(&mut self) -> Result<(), KernelError> {
             self.0.free_route()
         }
+        fn set_speaker_route(&mut self, route: &str) -> Result<(), KernelError> {
+            self.0.set_speaker_route(route)
+        }
         fn speaker_switch(&mut self) -> Result<Option<bool>, KernelError> {
             self.0.speaker_switch()
         }
@@ -1205,6 +1258,9 @@ mod tests {
             Ok(true)
         }
         fn free_route(&mut self) -> Result<(), KernelError> {
+            Ok(())
+        }
+        fn set_speaker_route(&mut self, _: &str) -> Result<(), KernelError> {
             Ok(())
         }
         fn speaker_switch(&mut self) -> Result<Option<bool>, KernelError> {

@@ -176,6 +176,9 @@ pub trait Kernel {
     /// The front-end "Speaker Playback Mux" selects ("Primary", "Secondary"),
     /// or `None` if the card has no such mux.
     fn speaker_route(&mut self) -> Result<Option<String>, KernelError>;
+    /// Select the front-end `route` on the mux. Only while nothing is
+    /// granted: the kernel refuses it under a grant.
+    fn set_speaker_route(&mut self, route: &str) -> Result<(), KernelError>;
     /// Whether [`SPEAKER_SWITCH`] is on, or `None` if the card has no such
     /// switch.
     fn speaker_switch(&mut self) -> Result<Option<bool>, KernelError>;
@@ -219,6 +222,10 @@ pub struct Recorder {
     /// maximum is the released level, the kernel's floor.
     pub ceiling: Option<Option<i32>>,
     pub route: Option<String>,
+    /// The routes this file wrote, in order.
+    pub routes_set: Vec<String>,
+    /// Every write of the mux fails.
+    pub route_refused: bool,
     /// "Speaker Switch"; `None`: a card without it.
     pub speakers_on: Option<bool>,
     /// Writes of the switch.
@@ -338,6 +345,15 @@ impl Kernel for Recorder {
     fn free_route(&mut self) -> Result<(), KernelError> {
         assert!(self.route_held, "the mux is unlocked without its lock");
         self.route_held = false;
+        Ok(())
+    }
+    fn set_speaker_route(&mut self, route: &str) -> Result<(), KernelError> {
+        assert!(!self.held, "the mux is written under a grant");
+        self.routes_set.push(route.to_owned());
+        if self.route_refused {
+            return Err(KernelError::Control("write: errno 1".into()));
+        }
+        self.route = Some(route.to_owned());
         Ok(())
     }
     fn speaker_switch(&mut self) -> Result<Option<bool>, KernelError> {
@@ -834,6 +850,22 @@ mod alsa {
             // enumerated.item[0]: the low word of the first value
             let item = self.read(id)?.value[0] as u32;
             Ok(names.get(item as usize).cloned())
+        }
+        fn set_speaker_route(&mut self, route: &str) -> Result<(), KernelError> {
+            let Some((id, names)) = self.mux()? else {
+                return Err(KernelError::Control(format!("no {SPEAKER_MUX}")));
+            };
+            let Some(item) = names.iter().position(|n| n == route) else {
+                return Err(KernelError::Control(format!("{SPEAKER_MUX} has no \"{route}\"")));
+            };
+            let mut v = Self::value(id);
+            // enumerated.item[0]: the low word of the first value
+            v.value[0] = item as i64;
+            // SAFETY: the owning fd and a live, correctly sized ElemValue.
+            if unsafe { ioctl(self.fd(), ELEM_WRITE, &mut *v as *mut ElemValue) } < 0 {
+                return Err(KernelError::Control(format!("write {SPEAKER_MUX}: errno {}", errno())));
+            }
+            Ok(())
         }
         fn speaker_switch(&mut self) -> Result<Option<bool>, KernelError> {
             let Some(id) = self.switch()? else { return Ok(None) };
