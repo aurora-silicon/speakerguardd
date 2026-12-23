@@ -1910,6 +1910,12 @@ class DeadAddress(unittest.TestCase):
         self.ipsw = ipsw
         ipsw._silent.clear()
         self.addCleanup(ipsw._silent.clear)
+        # With a proxy in the environment, urllib asks for the proxy's address.
+        from unittest import mock
+        import urllib.request
+        proxies = mock.patch.object(urllib.request, "getproxies", return_value={})
+        proxies.start()
+        self.addCleanup(proxies.stop)
 
     def dial(self, dead, addresses=("2001:db8::1", "2001:db8::2", "192.0.2.1")):
         from unittest import mock
@@ -1979,6 +1985,22 @@ class DeadAddress(unittest.TestCase):
                     self.assertRaises(self.ipsw.aea_ro.AeaUnavailable):
                 self.ipsw.aea_ro.fetch_key("https://wkms-public.apple.com/x")
             self.assertEqual(c.call_args.args[0], ("wkms-public.apple.com", 443))
+
+    def test_the_image_readers_use_it(self):
+        # aurora-installer's newer readers open their own connections: a
+        # refresh of the vendored copy must not go around connect().
+        from unittest import mock
+        import urllib.request
+        self.addCleanup(urllib.request.install_opener, None)
+        self.addCleanup(setattr, urllib.request, "HTTPSHandler", urllib.request.HTTPSHandler)
+        self.ipsw.use_connect()
+        for reader in (self.ipsw.aea_ro.Ranges, self.ipsw.remotezip.RemoteZip):
+            with self.subTest(reader.__name__), \
+                    mock.patch.object(self.ipsw, "connect", side_effect=OSError("asked")) as c, \
+                    mock.patch.object(self.ipsw.socket, "create_connection", side_effect=OSError("went around it")):
+                with self.assertRaisesRegex(Exception, "asked"):
+                    reader("https://updates.cdn-apple.com/x.ipsw")
+                self.assertEqual(c.call_args.args[0], ("updates.cdn-apple.com", 443))
 
 
 if __name__ == "__main__":
