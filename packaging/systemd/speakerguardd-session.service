@@ -21,6 +21,7 @@ ExecStart=/usr/libexec/speakerguardd/speakerguardd-session --machine ${SGV2_MACH
 # Promote to SCHED_FIFO 5 / nice -10 directly under user@.service's RT ceiling.
 LimitRTPRIO=20
 LimitNICE=-11
+LimitRTTIME=200ms
 Restart=always
 RestartSec=1s
 

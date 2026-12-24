@@ -1830,6 +1830,9 @@ def wait_preparing(p, limit=PREPARING_WAIT_S, etc="/etc"):
         if st is None:
             log(f"speaker preparation finished ({time.monotonic() - t0:.1f} s)")
             return
+        if read_kv(p.graph_state).get("result") == "pass" and read_kv(p.conf).get("SGV2_UID") == str(uid):
+            log(f"speaker graph ready for this session's PipeWire ({time.monotonic() - t0:.1f} s)")
+            return
         if st.get("stage") in ("need-session", "verify-user") and st.get("uid") == str(uid):
             log(f"speaker graph ready for this session's PipeWire ({time.monotonic() - t0:.1f} s)")
             return
