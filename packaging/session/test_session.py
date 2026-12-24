@@ -293,11 +293,8 @@ class MachineFromReport(unittest.TestCase):
             self._machine("j473", dict(report, machine=dict(c, key="j413")))
 
 
-class AmpsUnity(unittest.TestCase):
-    def _run(self, props):
-        g, _, s = build("j316")
-        spk = g.node_id("sgv2.speaker.j316")
-        g.objs[spk]["info"].setdefault("params", {})["Props"] = [props] if props is not None else []
+class CarrierUnity(unittest.TestCase):
+    def _patch_popen(self, poll_rc=0):
         ran = []
 
         class P:
@@ -305,16 +302,23 @@ class AmpsUnity(unittest.TestCase):
                 ran.append(argv)
 
             def poll(self):
-                return 0
+                return poll_rc
 
         orig = sgs.subprocess.Popen
         sgs.subprocess.Popen = lambda argv, **kw: P(argv)
+        return ran, orig
+
+    def _run(self, props, m="j316", node="sgv2.speaker.j316"):
+        g, _, s = build(m)
+        nid = g.node_id(node)
+        g.objs[nid]["info"].setdefault("params", {})["Props"] = [props] if props is not None else []
+        ran, orig = self._patch_popen()
         try:
-            started = s.pin_amps_unity(g)
-            again = s.pin_amps_unity(g)
+            started = s.pin_carrier_unity(g, now=10.0)
+            again = s.pin_carrier_unity(g, now=10.5)
         finally:
             sgs.subprocess.Popen = orig
-        return started, again, ran, spk
+        return started, again, ran, nid
 
     def test_a_volume_on_the_amps_sink_is_put_back_to_unity(self):
         started, again, ran, spk = self._run({"volume": 1.0, "mute": False, "channelVolumes": [0.027] * 6})
@@ -330,6 +334,97 @@ class AmpsUnity(unittest.TestCase):
             started, _, ran, _ = self._run(props)
             self.assertFalse(started, props)
             self.assertEqual(ran, [], props)
+
+    def test_protect_input_muted_resets_all_channels_and_restores_carrier(self):
+        # Live J616C failure: RawSpeakers (6 program + 12 sense = 18 channels)
+        # stuck muted at channelVolumes=[0.0]*18 while voicing is unmuted.
+        g, _, s = build("j616")
+        protect = g.node_id(sgs.PROTECT_INPUT)
+        g.objs[protect]["info"]["params"] = {
+            "Props": [{"volume": 1.0, "mute": True, "channelVolumes": [0.0] * 18}]
+        }
+        self.assertEqual(s.check(g), (True, False))
+        ran, orig = self._patch_popen()
+        try:
+            self.assertTrue(s.pin_carrier_unity(g, now=10.0))
+            # Grant stays withheld until PipeWire actually reports unity.
+            self.assertEqual(s.check(g), (True, False))
+            self.assertEqual(len(ran), 1)
+            self.assertEqual(ran[0][:4], ["pw-cli", "set-param", str(protect), "Props"])
+            expected_vols = ", ".join(["1.0"] * 18)
+            self.assertEqual(ran[0][4], f"{{ mute: false, volume: 1.0, channelVolumes: [ {expected_vols} ] }}")
+            # Rate-limited within 1 s, retried once 1 s has elapsed.
+            self.assertFalse(s.pin_carrier_unity(g, now=10.5))
+            self.assertEqual(len(ran), 1)
+            self.assertTrue(s.pin_carrier_unity(g, now=11.0))
+            self.assertEqual(len(ran), 2)
+            # Once PipeWire applies unity, carrier returns to 1 and no reset runs.
+            g.objs[protect]["info"]["params"] = {
+                "Props": [{"volume": 1.0, "mute": False, "channelVolumes": [1.0] * 18}]
+            }
+            self.assertEqual(s.check(g), (True, True))
+            self.assertFalse(s.pin_carrier_unity(g, now=12.5))
+            self.assertEqual(len(ran), 2)
+        finally:
+            sgs.subprocess.Popen = orig
+
+    def test_sense_and_protect_output_reset_with_own_channel_counts(self):
+        g, _, s = build("j616")
+        sense = g.node_id("sgv2.sense.j616")
+        pout = g.node_id("sgv2.protect.j616.out")
+        g.objs[sense]["info"]["params"] = {
+            "Props": [{"volume": 1.0, "mute": True, "channelVolumes": [0.0] * 12}]
+        }
+        g.objs[pout]["info"]["params"] = {
+            "Props": [dict(PROVEN, channelVolumes=[1.0] * 6, softMute=True)]
+        }
+        self.assertEqual(s.check(g), (True, False))
+        ran, orig = self._patch_popen()
+        try:
+            # Independent per-node rate limits: both nodes reset on the same tick.
+            self.assertTrue(s.pin_carrier_unity(g, now=10.0))
+            self.assertEqual(len(ran), 2)
+            by_id = {cmd[2]: cmd[4] for cmd in ran}
+            self.assertEqual(by_id[str(sense)], f"{{ mute: false, volume: 1.0, channelVolumes: [ {', '.join(['1.0'] * 12)} ] }}")
+            self.assertEqual(by_id[str(pout)], f"{{ mute: false, volume: 1.0, channelVolumes: [ {', '.join(['1.0'] * 6)} ] }}")
+            self.assertFalse(s.pin_carrier_unity(g, now=10.5))
+            # Filter-graph misconfiguration behind the limiter cannot be fixed by
+            # a volume reset: carrier stays False without spamming pw-cli.
+            g.objs[sense]["info"]["params"] = {"Props": [dict(UNITY, channelVolumes=[1.0] * 12)]}
+            g.objs[pout]["info"]["params"] = {
+                "Props": [dict(PROVEN, channelVolumes=[1.0] * 6, params=["audioconvert.filter-graph.disable", False])]
+            }
+            self.assertEqual(s.check(g), (True, False))
+            self.assertFalse(s.pin_carrier_unity(g, now=12.0))
+            self.assertEqual(len(ran), 2)
+        finally:
+            sgs.subprocess.Popen = orig
+
+    def test_missing_recreated_or_inflight_carrier_nodes_are_safe(self):
+        # Machine without sense (j700): protect input uses self.amps channels.
+        g, _, s = build("j700")
+        protect = g.node_id(sgs.PROTECT_INPUT)
+        amps = MACHINES["j700"]["amps"]
+        g.objs[protect]["info"]["params"] = {"Props": [{"volume": 0.5, "mute": False}]}
+        ran, orig = self._patch_popen(poll_rc=None)
+        try:
+            self.assertTrue(s.pin_carrier_unity(g, now=0.0))
+            self.assertEqual(len(ran), 1)
+            self.assertEqual(ran[0][4], f"{{ mute: false, volume: 1.0, channelVolumes: [ {', '.join(['1.0'] * amps)} ] }}")
+            # Still in flight after 1 s: do not spawn a duplicate.
+            self.assertFalse(s.pin_carrier_unity(g, now=2.0))
+            self.assertEqual(len(ran), 1)
+            # Disappearing node does not crash and clears its rate-limit slot.
+            del g.objs[protect]
+            self.assertFalse(s.pin_carrier_unity(g, now=2.1))
+            self.assertEqual(s.last_unity, {})
+            # Recreated node with a new id resets immediately without waiting 1 s.
+            new_protect = g.node(sgs.PROTECT_INPUT, props={"volume": 1.0, "mute": True, "channelVolumes": [0.0] * amps})
+            self.assertTrue(s.pin_carrier_unity(g, now=2.2))
+            self.assertEqual(len(ran), 2)
+            self.assertEqual(ran[1][:4], ["pw-cli", "set-param", str(new_protect), "Props"])
+        finally:
+            sgs.subprocess.Popen = orig
 
 
 class VoicingVolume(unittest.TestCase):
@@ -1197,19 +1292,24 @@ class Memo(unittest.TestCase):
 
 
 class Generated(unittest.TestCase):
-    def test_only_internal_speaker_streams_opt_out_of_saved_mixer_state(self):
+    def test_only_internal_speaker_nodes_opt_out_of_saved_mixer_state(self):
         for m in gen.machines():
             c, w = voiced(m)
+            n = gen.names(m)
             for pre in (False, True):
                 text = gen.pipewire_conf(m, c, w, voicing_pre=pre)
-                outputs = re.findall(r"playback\.props = \{([^}]*)\}", text)
-                expected = [gen.names(m)["protect_out"]]
+                blocks = re.findall(r"(?:args|capture\.props|playback\.props) = \{(.*?)\n\s*\}", text, re.S)
+                opted_out = [re.search(r'node\.name\s*=\s*"([^"]+)"', b)[1] for b in blocks
+                             if re.search(r"(?m)^\s*state\.restore-props\s*=\s*false$", b)]
+                expected = [n["speaker"]]
+                if c["sense"]:
+                    expected.append(n["sense"])
+                expected.extend([n["protect"], n["protect_out"]])
                 if pre:
                     expected.extend([f"sgv2.voicing.{m}.out"] * (1 + int(gen.spatial_variant(c))))
-                self.assertEqual([re.search(r'node.name\s*= "([^"]+)"', o)[1] for o in outputs], expected, m)
-                self.assertEqual(text.count("state.restore-props"), len(outputs), m)
-                for output in outputs:
-                    self.assertIn("state.restore-props = false", output, m)
+                self.assertEqual(opted_out, expected, (m, pre))
+                self.assertEqual(text.count("state.restore-props"), len(expected), (m, pre))
+                self.assertNotIn(f"sgv2.voicing.{m}", opted_out, (m, pre))
 
     @unittest.skipUnless(os.environ.get("SGV2_TEST_WIREPLUMBER") == "1",
                          "set SGV2_TEST_WIREPLUMBER=1 to replay with WirePlumber 0.5 and PipeWire")
@@ -1527,9 +1627,11 @@ check (nil, capture, false, true)
                 self.assertIn("channelmix.max-volume = 1.0", voicing, m)
 
 
-    def test_no_volume_applies_behind_the_protection(self):
-        # channelmix.disable still applies volumes (up to +20 dB): the two
-        # nodes behind the limiter, and only those, refuse them.
+    def test_no_volume_applies_to_carrier_or_behind_the_protection(self):
+        # channelmix.disable still applies volumes (up to +20 dB): every
+        # carrier node locks volumes so nothing can mute or scale it and drop
+        # the carrier, while the two nodes behind the limiter also refuse any
+        # audioconvert filter graph.
         for m in gen.machines():
             c, w = voiced(m)
             n = gen.names(m)
@@ -1538,10 +1640,15 @@ check (nil, capture, false, true)
                 blocks = re.findall(r"(?:args|capture\.props|playback\.props) = \{(.*?)\n\s*\}", conf, re.S)
                 locked = [re.search(r'node\.name\s*=\s*"([^"]+)"', b)[1] for b in blocks
                           if re.search(r"(?m)^\s*channelmix\.lock-volumes\s*=\s*true$", b)]
-                self.assertEqual(locked, [n["speaker"], n["protect_out"]], (m, pre))
+                expected_locked = [n["speaker"]]
+                if c["sense"]:
+                    expected_locked.append(n["sense"])
+                expected_locked.extend([n["protect"], n["protect_out"]])
+                self.assertEqual(locked, expected_locked, (m, pre))
+                self.assertNotIn(f"sgv2.voicing.{m}", locked, (m, pre))
                 nograph = [re.search(r'node\.name\s*=\s*"([^"]+)"', b)[1] for b in blocks
                            if re.search(r"(?m)^\s*audioconvert\.filter-graph\.disable\s*=\s*true$", b)]
-                self.assertEqual(nograph, locked, (m, pre))
+                self.assertEqual(nograph, [n["speaker"], n["protect_out"]], (m, pre))
 
     def test_voicing_sink_starts_quiet_where_no_volume_was_saved(self):
         # WirePlumber starts a sink with no device route and no saved volume

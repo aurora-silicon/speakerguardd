@@ -540,6 +540,7 @@ def pipewire_conf(m, c, w, source=None, voicing_pre=None):
         args = {{
             factory.name           = api.alsa.pcm.source
             node.name              = "{n['sense']}"
+            state.restore-props    = false
             node.description       = "{c['name']} speaker sense (protection only)"
             media.class            = "Audio/Source/Internal"
             node.link-group        = "{n['group']}"
@@ -560,6 +561,9 @@ def pipewire_conf(m, c, w, source=None, voicing_pre=None):
             node.pause-on-idle     = false
             resample.disable       = true
             channelmix.disable     = true
+            # Any volume or mute on the sense source drops the carrier and
+            # withdraws the grant: refuse them.
+            channelmix.lock-volumes = true
             monitor.channel-volumes = false
         }}
     }}"""
@@ -596,6 +600,7 @@ context.objects = [
         args = {{
             factory.name           = api.alsa.pcm.sink
             node.name              = "{n['speaker']}"
+            state.restore-props    = false
             node.description       = "{c['name']} speaker amps (protected path only)"
             media.class            = "Audio/Sink/Internal"
             # One link group with the sense (the same set as node.group, so
@@ -691,6 +696,7 @@ context.modules = [
             }}
             capture.props = {{
                 node.name          = "{n['protect']}"
+                state.restore-props = false
                 node.description   = "{c['name']} speaker protection input (internal)"
                 # Internal, like the amps' sink: desktops neither offer it as
                 # an output nor resolve their volume keys through the voicing
@@ -718,6 +724,10 @@ context.modules = [
                 # engine after the last client.
                 stream.dont-remix  = true
                 channelmix.disable = true
+                # Its name is the legacy raw speaker sink, so WirePlumber or a
+                # mixer may target it; any volume or mute drops the carrier and
+                # withdraws the grant: refuse them.
+                channelmix.lock-volumes = true
                 resample.disable   = true
                 sgv2.stage         = "protect"
                 sgv2.machine       = "{m}"

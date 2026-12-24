@@ -864,6 +864,17 @@ def proven_unity(props):
             and params.get("audioconvert.filter-graph.disable") is True)
 
 
+def _needs_unity_reset(props):
+    """Whether a carrier node's reported Props has a volume or mute away from
+    unity that a Props reset can clear. Empty/unreported Props are left alone."""
+    if not props:
+        return False
+    if not unity(props) or props.get("softMute", False):
+        return True
+    sv = props.get("softVolumes")
+    return isinstance(sv, list) and any(abs(v - 1.0) > 1e-6 for v in sv)
+
+
 class Session:
     def __init__(self, m, c):
         self.m, self.c = m, c
@@ -899,7 +910,7 @@ class Session:
         self.ds_asked_at = -10.0
         self.ds_marked = False
         self.last_suspend = -10.0
-        self.last_unity = -10.0
+        self.last_unity = {}
         self.pending = {}
         # the persistent connection for unlinks, and when each link was
         # last asked to go through it
@@ -985,28 +996,54 @@ class Session:
             carrier = carrier and proven_unity(g.node_props(nid))
         return ok, carrier
 
-    def pin_amps_unity(self, g):
-        """The amps' sink carries no volume: the protect stage models exactly
-        what reaches the amps, and the user's volume lives in the voicing in
-        front of it. A volume or mute set on it (by a session restore, a
-        mixer or a script) is put back to unity, at most once a second.
-        Returns True when a reset was started."""
-        spk = g.node_id(self.speaker)
-        props = g.node_props(spk) if spk is not None else {}
-        if not props or unity(props):
-            return False
-        now = time.monotonic()
-        if now - self.last_unity < 1.0:
-            return False
-        self.last_unity = now
-        n = max(len(props.get("channelVolumes", [])), self.amps)
-        vols = ", ".join(["1.0"] * n)
-        log(f"amps sink volume {props.get('volume')} {props.get('channelVolumes')} mute={props.get('mute')}: reset to unity")
-        self._spawn(
-            ("unity", spk),
-            ["pw-cli", "set-param", str(spk), "Props", f"{{ mute: false, volume: 1.0, channelVolumes: [ {vols} ] }}"],
-        )
-        return True
+    def pin_carrier_unity(self, g, now=None):
+        """The carrier nodes (protect stage input, sense source, protect
+        output, and amps sink) carry no user volume: the user's volume lives
+        in the voicing in front of the protect stage, and any volume or mute
+        on a carrier node drops the carrier and withholds the grant. Put any
+        non-unity or muted carrier node back to unity, at most once a second
+        per node. Returns True when any reset was started."""
+        self._reap()
+        now = time.monotonic() if now is None else now
+        targets = [
+            ("protect input", PROTECT_INPUT, self.amps + self.sense),
+            ("protect output", self.protect_out, self.amps),
+            ("amps sink", self.speaker, self.amps),
+        ]
+        if self.sense:
+            targets.insert(1, ("sense source", self.sense_name, self.sense))
+        active = set()
+        started = False
+        for label, name, min_ch in targets:
+            nid = g.node_id(name)
+            if nid is None:
+                continue
+            active.add(nid)
+            props = g.node_props(nid)
+            if not _needs_unity_reset(props):
+                continue
+            if ("unity", nid) in self.pending or now - self.last_unity.get(nid, -10.0) < 1.0:
+                continue
+            self.last_unity[nid] = now
+            cv = props.get("channelVolumes")
+            n = max(len(cv) if isinstance(cv, list) else 0, min_ch)
+            vols = ", ".join(["1.0"] * n)
+            sv = props.get("softVolumes")
+            soft = (
+                f" softMute={props.get('softMute')} softVolumes={sv}"
+                if props.get("softMute", False)
+                or (isinstance(sv, list) and any(abs(v - 1.0) > 1e-6 for v in sv))
+                else ""
+            )
+            log(f"{label} volume {props.get('volume')} {cv} mute={props.get('mute')}{soft}: reset to unity")
+            self._spawn(
+                ("unity", nid),
+                ["pw-cli", "set-param", str(nid), "Props", f"{{ mute: false, volume: 1.0, channelVolumes: [ {vols} ] }}"],
+            )
+            started = True
+        if self.last_unity:
+            self.last_unity = {k: v for k, v in self.last_unity.items() if k in active}
+        return started
 
     def load_volume(self, n):
         try:
@@ -1925,7 +1962,7 @@ def main():
         # while the stage still beats
         s.keep_hold(g, reported or s.reported_play or priming)
         s.reported_play = reported
-        s.pin_amps_unity(g)
+        s.pin_carrier_unity(g, now)
         s.keep_voicing_volume(g, now)
         s.keep_default_sink(g, now)
         fault.step(now)
