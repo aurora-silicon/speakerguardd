@@ -1472,6 +1472,222 @@ check (nil, capture, false, true)
             restored = wait_for(default | {(name, "call")})
             self.assertEqual(original["call"], restored["call"])
 
+    @unittest.skipUnless(shutil.which("lua"), "requires Lua for the WirePlumber hook")
+    def test_speaker_target_hook_refuses_internal_nodes_only(self):
+        stub = """
+local hooks = {}
+function SimpleEventHook (t)
+  hooks[t.name] = t
+  return { register = function () end }
+end
+function Constraint (t) return t end
+function EventInterest (t) return t end
+Log = { open_topic = function () return { info = function () end } end }
+package.loaded["common-utils"] = {
+  parseBool = function (v) return v == true or v == "true" or v == "1" end
+}
+local client_errors = {}
+package.loaded["linking-utils"] = {
+  unwrap_select_target_event = function (_, e)
+    return nil, nil, e.si, e.props, e.flags, e.target
+  end,
+  sendClientError = function (_, node, code, msg)
+    table.insert (client_errors, { node = node, code = code, msg = msg })
+  end
+}
+"""
+        cases = """
+local function run_hook (hook_name, target_name, props)
+  client_errors = {}
+  local destroyed = false
+  local stopped = false
+  local node = { request_destroy = function () destroyed = true end }
+  local si = { get_associated_proxy = function (_, kind) assert (kind == "node"); return node end }
+  local flags = {
+    has_defined_target = true,
+    has_node_defined_target = true,
+    can_passthrough = true,
+  }
+  local event = {
+    si = si,
+    props = props or {},
+    flags = flags,
+    target = target_name and { properties = { ["node.name"] = target_name, ["node.id"] = "42" } } or nil,
+    set_data = function (self, k, v) if k == "target" then self.target = v end end,
+    stop_processing = function () stopped = true end,
+  }
+  hooks[hook_name].execute (event)
+  return event, flags, destroyed, stopped, client_errors
+end
+
+for _, hook_name in ipairs ({ "linking/sgv2-speaker-target-defined", "linking/sgv2-speaker-target" }) do
+  for _, blocked in ipairs ({ "sgv2.speaker.j316", "sgv2.sense.j316", "sgv2.hold.j316" }) do
+    local ev, flags, destroyed, stopped, errs = run_hook (hook_name, blocked, {})
+    assert (ev.target == nil, hook_name .. ":" .. blocked)
+    assert (flags.has_defined_target == false and flags.has_node_defined_target == false and flags.can_passthrough == false)
+    assert (not destroyed and not stopped and #errs == 0)
+  end
+  for _, allowed in ipairs ({
+    "sgv2.voicing.j316",
+    "sgv2.mic.j316",
+    "sgv2.mic.raw.j316",
+    "alsa_output.platform-sound.RawSpeakers",
+    "alsa_output.usb-headset",
+    "sgv2.speakers.j316",
+  }) do
+    local ev, flags, destroyed, stopped, errs = run_hook (hook_name, allowed, {})
+    assert (ev.target ~= nil and ev.target.properties["node.name"] == allowed, hook_name .. ":" .. allowed)
+    assert (flags.has_defined_target == true and flags.has_node_defined_target == true and flags.can_passthrough == true)
+    assert (not destroyed and not stopped and #errs == 0)
+  end
+end
+
+local ev, _, destroyed, stopped, errs = run_hook (
+  "linking/sgv2-speaker-target-defined", "sgv2.speaker.j316", { ["node.dont-fallback"] = "true" })
+assert (ev.target == nil and destroyed and stopped and #errs == 1 and errs[1].code == -2)
+
+local ev2, _, destroyed2, stopped2, errs2 = run_hook (
+  "linking/sgv2-speaker-target-defined", "sgv2.hold.j316", { ["node.dont-fallback"] = "true", ["node.linger"] = "true" })
+assert (ev2.target == nil and not destroyed2 and stopped2 and #errs2 == 0)
+"""
+        subprocess.run(["lua", "-"], input=stub + gen.speaker_target_hook() + cases, text=True, check=True)
+
+    @unittest.skipUnless(os.environ.get("SGV2_TEST_WIREPLUMBER") == "1",
+                         "set SGV2_TEST_WIREPLUMBER=1 to replay with WirePlumber 0.5 and PipeWire")
+    def test_internal_speaker_nodes_never_picked_as_target(self):
+        # Policy only, on a private server with silent loopbacks. No ALSA monitor.
+        c, _ = gen.machine("j316")
+        mic_desc = gen.mic_machine("j316")
+        with tempfile.TemporaryDirectory() as root, ExitStack() as stack:
+            env = dict(PATH=os.environ["PATH"], HOME=root, XDG_RUNTIME_DIR=root,
+                       PIPEWIRE_RUNTIME_DIR=root, DBUS_SESSION_BUS_ADDRESS=f"unix:path={root}/no-bus")
+            conf = Path(root, ".config/wireplumber/wireplumber.conf.d")
+            conf.mkdir(parents=True)
+            (conf / "00-policy.conf").write_text(
+                "wireplumber.profiles = { policy = { support.dbus = disabled "
+                "support.portal-permissionstore = disabled support.logind = disabled } }\n")
+            spk_hook = Path(root, gen.SPEAKER_TARGET)
+            spk_hook.write_text(gen.speaker_target_hook())
+            (conf / "60-sgv2-j316.conf").write_text(gen.wireplumber_conf("j316", c, hook=str(spk_hook)))
+            mic_hook = Path(root, gen.MIC_TARGET)
+            mic_hook.write_text(gen.mic_target_hook(mic_desc))
+            (conf / "61-sgv2-mic-j316.conf").write_text(gen.mic_wireplumber_conf(mic_desc, hook=str(mic_hook)))
+
+            def launch(*args):
+                proc = stack.enter_context(subprocess.Popen(
+                    args, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+                stack.callback(proc.kill)
+                return proc
+
+            def sink(node, media_class, priority):
+                return launch(
+                    "pw-loopback", "-n", node,
+                    "-i", f"node.name={node} media.class={media_class} priority.session={priority} node.virtual=false",
+                    "-o", "node.autoconnect=false node.passive=true",
+                )
+
+            def source(node, media_class, priority):
+                return launch(
+                    "pw-loopback", "-n", node,
+                    "-i", "node.autoconnect=false node.passive=true",
+                    "-o", f"node.name={node} media.class={media_class} priority.session={priority} node.virtual=false",
+                )
+
+            def snapshot():
+                objects = json.loads(subprocess.check_output(["pw-dump"], env=env, timeout=5))
+                self.assertFalse(any(o["type"].endswith(":Device") for o in objects))
+                nodes = {}
+                serials = {}
+                for o in objects:
+                    if o["type"].endswith(":Node"):
+                        props = o["info"]["props"]
+                        name = props.get("node.name")
+                        if name:
+                            nodes[o["id"]] = name
+                            serials[name] = (o["id"], props.get("object.serial"))
+                links = {(nodes.get(o["info"]["output-node-id"]), nodes.get(o["info"]["input-node-id"]))
+                         for o in objects if o["type"].endswith(":Link")}
+                return serials, links
+
+            def wait_for(predicate, desc_msg):
+                deadline = time.monotonic() + 5
+                last = None
+                while True:
+                    last = snapshot()
+                    if predicate(*last):
+                        return last
+                    self.assertLess(time.monotonic(), deadline, (desc_msg, last))
+                    time.sleep(0.05)
+
+            launch("pipewire")
+            deadline = time.monotonic() + 5
+            while not Path(root, "pipewire-0").exists():
+                self.assertLess(time.monotonic(), deadline, "PipeWire failed to start")
+                time.sleep(0.05)
+            launch("wireplumber", "-p", "policy")
+
+            sink("sgv2.speaker.j316", "Audio/Sink/Internal", 0)
+            sink("sgv2.hold.j316", "Audio/Sink/Internal", 0)
+            sink(gen.PROTECT_INPUT, "Audio/Sink/Internal", 0)
+            source("sgv2.sense.j316", "Audio/Source/Internal", 0)
+            voicing = sink("sgv2.voicing.j316", "Audio/Sink", 1000)
+            source("sgv2.mic.j316", "Audio/Source", 1000)
+            ids, _ = wait_for(
+                lambda s, _: {"sgv2.speaker.j316", "sgv2.hold.j316", gen.PROTECT_INPUT,
+                              "sgv2.sense.j316", "sgv2.voicing.j316", "sgv2.mic.j316"} <= set(s),
+                "nodes registered",
+            )
+
+            # Voicing's own link to RawSpeakers (the protection input) still works.
+            launch("pw-play", "--raw", "--target", gen.PROTECT_INPUT, "-P", "node.name=voicing-out", "/dev/zero")
+            # Explicit client targets on internal protection-boundary nodes fall back to safe defaults.
+            launch("pw-play", "--raw", "--target", "sgv2.speaker.j316", "-P", "node.name=direct-spk", "/dev/zero")
+            launch("pw-play", "--raw", "--target", "sgv2.hold.j316", "-P", "node.name=direct-hold", "/dev/zero")
+            launch("pw-record", "--raw", "--target", "sgv2.sense.j316", "-P", "node.name=direct-sense", "-")
+            ids, links = wait_for(
+                lambda _, l: {
+                    ("voicing-out", gen.PROTECT_INPUT),
+                    ("direct-spk", "sgv2.voicing.j316"),
+                    ("direct-hold", "sgv2.voicing.j316"),
+                    ("sgv2.mic.j316", "direct-sense"),
+                } <= l,
+                "explicit internal targets redirected",
+            )
+            for out_n, in_n in links:
+                self.assertNotIn(in_n, ("sgv2.speaker.j316", "sgv2.hold.j316"))
+                self.assertNotEqual(out_n, "sgv2.sense.j316")
+
+            # Explicit target by serial with node.dont-fallback=true is rejected without linking.
+            spk_id, spk_serial = ids["sgv2.speaker.j316"]
+            strict = subprocess.run(
+                ["pw-play", "--raw", "--target", str(spk_serial),
+                 "-P", "node.name=strict-spk node.dont-fallback=true", "/dev/zero"],
+                env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=5,
+            )
+            self.assertNotEqual(strict.returncode, 0)
+
+            # Moving an already-playing stream to sgv2.speaker.j316 via metadata leaves it on voicing.
+            direct_id = ids["direct-spk"][0]
+            subprocess.run(["pw-metadata", "-n", "default", "--", str(direct_id), "target.object", str(spk_serial)],
+                           env=env, check=True, timeout=5)
+            subprocess.run(["pw-metadata", "-n", "default", "--", str(direct_id), "target.node", str(spk_id), "Spa:Id"],
+                           env=env, check=True, timeout=5)
+            time.sleep(0.3)
+            _, links = snapshot()
+            self.assertIn(("direct-spk", "sgv2.voicing.j316"), links)
+            self.assertNotIn(("direct-spk", "sgv2.speaker.j316"), links)
+
+            # With no normal Audio/Sink present, find-best-target still never picks internal speaker/hold sinks.
+            voicing.terminate()
+            voicing.wait(timeout=5)
+            wait_for(lambda s, _: "sgv2.voicing.j316" not in s, "voicing removed")
+            launch("pw-play", "--raw", "-P", "node.name=orphan-play node.linger=true", "/dev/zero")
+            time.sleep(0.4)
+            _, links = snapshot()
+            for _, in_n in links:
+                self.assertNotIn(in_n, ("sgv2.speaker.j316", "sgv2.hold.j316"))
+
     def test_voicing_gate_is_per_physical_board_and_default_off(self):
         self.assertFalse(gen.voicing_enabled("j616s", {}))
         self.assertTrue(gen.voicing_enabled("j616s", {"voicing_pre": {"j616s": True}}))

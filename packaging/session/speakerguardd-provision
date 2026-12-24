@@ -1347,6 +1347,8 @@ def clear_graph(p, result="fail"):
     for d in ("pipewire", "wireplumber"):
         for f in glob.glob(os.path.join(p.graph, d, "*.conf")):
             unlink(f)
+    for f in glob.glob(os.path.join(p.graph, "wireplumber", "*.lua")):
+        unlink(f)
     if os.path.isdir(p.graph):
         try:
             write_atomic(p.graph_state, f"result={result}\n")
@@ -1360,7 +1362,11 @@ def graph_digest(p):
     # topology is identical (for example a new volume curve).
     if read_kv(p.bind).get("voicing_pre") == "true":
         h.update(read_kv(p.bind).get("params_sha256", "").encode())
-    for f in sorted(glob.glob(os.path.join(p.graph, "*", "*.conf"))):
+    files = sorted(
+        glob.glob(os.path.join(p.graph, "*", "*.conf"))
+        + glob.glob(os.path.join(p.graph, "wireplumber", "*.lua"))
+    )
+    for f in files:
         h.update(os.path.relpath(f, p.graph).encode() + b"\0")
         with open(f, "rb") as fh:
             h.update(fh.read())
