@@ -18,6 +18,9 @@ ExecCondition=/usr/libexec/speakerguardd/speakerguardd-provision is-seat
 # Written by speakerguardd-provision: SGV2_MACHINE, the machine.
 EnvironmentFile=-/etc/speakerguardd/speakerguardd.conf
 ExecStart=/usr/libexec/speakerguardd/speakerguardd-session --machine ${SGV2_MACHINE}
+# Promote to SCHED_FIFO 5 / nice -10 directly under user@.service's RT ceiling.
+LimitRTPRIO=20
+LimitNICE=-11
 Restart=always
 RestartSec=1s
 
