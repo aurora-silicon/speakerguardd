@@ -162,6 +162,7 @@ class Base(unittest.TestCase):
         # The live machine's card, seat and users are stand-ins.
         self.patch(prov, "find_card", lambda hw, want, wait, **kw: (0, want))
         self.patch(prov.wiring, "speaker_devices", lambda idx, *args: {"speaker_dev": 1, "sense_dev": 2})
+        self.patch(prov, "seat0_greeter", lambda: None)
         self.patch(prov, "seat0_user", lambda rng: None)
         self.patch(prov, "autologin_user", lambda etc: None)
         self.patch(prov, "regular_users", lambda rng: [ME.pw_name])
@@ -781,6 +782,8 @@ class Seat(Base):
 
 
 REAL_SEAT0_USER = prov.seat0_user
+REAL_SEAT0_GREETER = prov.seat0_greeter
+REAL_AUTOLOGIN_USER = prov.autologin_user
 REAL_REFRESH_SEAT = prov.refresh_seat_session
 
 
@@ -798,6 +801,7 @@ class Handover(Base):
             pw_shell="/usr/bin/nologin" if n == "gdm-greeter" else "/bin/bash") if n in self.users else None)
         self.patch(prov, "_seat0_active_session", lambda: tuple(self.seat) if self.seat else None)
         self.patch(prov, "seat0_user", REAL_SEAT0_USER)
+        self.patch(prov, "seat0_greeter", REAL_SEAT0_GREETER)
         self.patch(prov, "starts_at_boot", lambda u: True)
         self.unit = ("active", False, 77)
         self.patch(prov, "unit_state", lambda u: self.unit)
@@ -1089,6 +1093,7 @@ class HandoverStoppedSockets(Base):
             pw_shell="/usr/bin/nologin" if n == "gdm-greeter" else "/bin/bash") if n in self.users else None)
         self.patch(prov, "_seat0_active_session", lambda: tuple(self.seat) if self.seat else None)
         self.patch(prov, "seat0_user", REAL_SEAT0_USER)
+        self.patch(prov, "seat0_greeter", REAL_SEAT0_GREETER)
         self.patch(prov, "starts_at_boot", lambda u: True)
         self.patch(prov, "unit_state", lambda u: ("active", False, 77))
         self.patch(prov, "refresh_session", lambda p, u, c, g: self.session.append(("refresh", u)))
@@ -4468,22 +4473,41 @@ class Units(unittest.TestCase):
         # them all with one rewrite.
         for name in ("speakerguardd-provision.service", "speakerguardd-selfcheck.service", "speakerguardd-switchtest.service",
                      "speakerguardd-session.service", "speakerguardd-seat.service", "speakerguardd-graph.service",
-                     "speakerguardd-sleep.service"):
+                     "speakerguardd-ready.service", "speakerguardd-sleep.service"):
             for l in self.unit(name):
                 if l.startswith(("ExecStart=", "ExecStartPost=", "ExecStop=", "ExecStopPost=", "ExecCondition=")):
                     self.assertTrue(l.split("=", 1)[1].startswith("/usr/libexec/speakerguardd/"), l)
         self.assertIn("Before=pipewire.service wireplumber.service", self.unit("speakerguardd-graph.service"))
         self.assertIn("WantedBy=pipewire.service", self.unit("speakerguardd-graph.service"))
         self.assertNotIn("RequiredBy=pipewire.service", self.unit("speakerguardd-graph.service"))
+        ready = self.unit("speakerguardd-ready.service")
+        self.assertIn("ConditionPathExists=/run/speakerguardd-graph/preparing.state", ready)
+        self.assertIn("Before=gnome-session-pre.target plasma-workspace-pre.target graphical-session-pre.target", ready)
+        self.assertIn("WantedBy=graphical-session-pre.target", ready)
+        # RT priority drop-ins for PipeWire / WirePlumber / user@.service
+        units = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "systemd")
+        with open(os.path.join(units, "user@.service.d", "50-speakerguardd-rt.conf")) as f:
+            rt_user = f.read()
+        self.assertIn("LimitRTPRIO=0:20", rt_user)
+        self.assertIn("LimitNICE=20:-11", rt_user)
+        self.assertIn("LimitRTTIME=200ms", rt_user)
+        for svc in ("pipewire.service.d", "wireplumber.service.d"):
+            with open(os.path.join(units, svc, "50-speakerguardd-rt.conf")) as f:
+                rt_svc = f.read()
+            self.assertIn("LimitRTPRIO=20", rt_svc)
+            self.assertIn("LimitNICE=-11", rt_svc)
+        self.assertIn("LimitRTPRIO=20", ses)
+        self.assertIn("LimitNICE=-11", ses)
         # No unit or drop-in of this tree starts, enables or gates an older
         # speaker daemon: there is no fallback to speakersafetyd or 0.1.
-        units = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "systemd")
         self.assertFalse(os.path.exists(os.path.join(units, "legacy-gate.conf")))
-        for name in os.listdir(units):
-            with open(os.path.join(units, name)) as f:
-                text = f.read()
-            self.assertNotIn("speakersafetyd", text, name)
-            self.assertNotIn("speakerguardd-gate legacy", text, name)
+        for dirpath, _, filenames in os.walk(units):
+            for name in filenames:
+                path = os.path.join(dirpath, name)
+                with open(path) as f:
+                    text = f.read()
+                self.assertNotIn("speakersafetyd", text, path)
+                self.assertNotIn("speakerguardd-gate legacy", text, path)
         for u in (sup, chk, prv, swt):
             self.assertFalse([l for l in u if l.startswith(("OnFailure=", "OnSuccess="))])
         # A unit the gate skips must not fail first on the configuration that
@@ -4617,6 +4641,104 @@ class SpeakerDefault(Base):
         os.unlink(path)
         os.makedirs(path)
         self.assertFalse(prov.migrate_speaker_default())
+
+class OotbFirstbootTests(Base):
+    def test_setup_sessions_provision_without_regular_users(self):
+        # GNOME Initial Setup (greeter) and Plasma Setup (plasma-setup user)
+        # both admit first-boot provisioning before any regular user exists.
+        self.patch(prov, "regular_users", lambda rng: [])
+        users = {"gnome-initial-setup": 60578, "plasma-setup": 977}
+        self.patch(prov, "by_name", lambda n: types.SimpleNamespace(
+            pw_name=n, pw_uid=users[n], pw_gid=1, pw_dir="/run/x", pw_shell="/bin/sh") if n in users else None)
+        self.patch(prov, "seat0_greeter", REAL_SEAT0_GREETER)
+        for name, cls in (("gnome-initial-setup", "greeter"), ("plasma-setup", "user")):
+            with self.subTest(name=name):
+                self.patch(prov, "_seat0_active_session", lambda n=name, c=cls: (n, c, 5))
+                self.assertEqual(prov.seat0_greeter(), name)
+                self.assertEqual(prov.resolve_seat_user(self.p, {}, etc=os.path.join(self.t, "etc")), (name, "greeter"))
+                self.assertEqual(self.run_(), 0)
+                self.assertEqual(prov.read_kv(self.p.conf)["SGV2_USER"], name)
+
+    def test_plasmalogin_autologin_is_recognized(self):
+        d = os.path.join(self.t, "etc", "plasmalogin.conf.d")
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "99-plasma-setup.conf"), "w") as f:
+            f.write("[Autologin]\nUser=plasma-setup\nSession=plasma\n")
+        self.assertEqual(REAL_AUTOLOGIN_USER(os.path.join(self.t, "etc")), "plasma-setup")
+
+    def test_seat_leaves_inflight_fetch_alone(self):
+        marker = os.path.join(self.t, "seat-pending")
+        prov.write_atomic(marker, "then\n")
+        os.makedirs(os.path.dirname(self.p.upgrade_preparing), exist_ok=True)
+        prov.write_atomic(self.p.upgrade_preparing, f"stage=fetch\npid={os.getpid()}\n")
+        calls = []
+        self.patch(prov, "seat0_user", lambda rng: "alice")
+        self.patch(prov, "starts_at_boot", lambda u: True)
+        self.patch(prov.subprocess, "run", lambda c, **k: calls.append(c) or prov.subprocess.CompletedProcess(
+            c, 0, "start\n" if "show" in c else "", ""))
+        os.makedirs(self.p.state, exist_ok=True)
+        a = self.args("seat", seat_pending=marker, upgrade_unit=prov.UPGRADE_UNIT)
+        self.assertEqual(prov.cmd_seat(a, self.p), 0)
+        self.assertEqual([c for c in calls if "restart" in c], [])
+
+    def test_preparing_placeholder_links_when_pending_and_unlinks_when_ready(self):
+        import gen
+        home = os.path.join(self.t, "home")
+        old_xdg = os.environ.get("XDG_CONFIG_HOME")
+        os.environ["XDG_CONFIG_HOME"] = home
+        try:
+            self.assertEqual(prov.cmd_preparing_on(self.args("preparing-on"), self.p), 0)
+            chain = os.path.join(self.p.preparing_dir, gen.PREPARING_CHAIN)
+            conf = os.path.join(self.p.preparing_dir, gen.PREPARING_PIPEWIRE)
+            self.assertIn("Speakers are being prepared", open(chain).read())
+            self.assertIn("node.virtual        = false", open(chain).read())
+            self.assertIn("preparing-sink", open(conf).read())
+            # Retry pending, no speaker graph yet -> placeholder linked
+            prov.write_atomic(self.p.upgrade_retry, "next=30\nreason=network\n")
+            self.patch(prov, "_is_regular_uid", lambda uid, etc="/etc": True)
+            self.assertEqual(prov.cmd_graph_user(self.args("graph-user", switch_test_wait=0), self.p), 0)
+            link = os.path.join(home, "pipewire", "pipewire.conf.d", gen.PREPARING_PIPEWIRE)
+            self.assertTrue(os.path.islink(link))
+            # Speaker graph passes -> real graph linked and placeholder removed
+            os.makedirs(self.p.etc, exist_ok=True)
+            os.makedirs(os.path.join(self.p.raw), exist_ok=True)
+            os.makedirs(os.path.join(self.p.graph, "pipewire"), exist_ok=True)
+            os.makedirs(os.path.join(self.p.graph, "wireplumber"), exist_ok=True)
+            prov.write_atomic(os.path.join(self.p.raw, gen.RAW_RULES), "# raw\n")
+            prov.write_atomic(os.path.join(self.p.graph, "pipewire", "sgv2-j316.conf"), "# spk\n")
+            prov.write_atomic(self.p.conf, f"SGV2_UID={os.getuid()}\nSGV2_USER={ME.pw_name}\n")
+            prov.write_atomic(self.p.graph_state, f"result=pass\nuser={ME.pw_name}\nuid={os.getuid()}\n")
+            self.assertEqual(prov.cmd_graph_user(self.args("graph-user", switch_test_wait=0), self.p), 0)
+            self.assertFalse(os.path.lexists(link))
+            self.assertTrue(os.path.islink(os.path.join(home, "pipewire", "pipewire.conf.d", "sgv2-j316.conf")))
+            self.assertEqual(prov.cmd_preparing_off(self.args("preparing-off"), self.p), 0)
+            self.assertFalse(os.path.exists(conf))
+        finally:
+            if old_xdg is None:
+                os.environ.pop("XDG_CONFIG_HOME", None)
+            else:
+                os.environ["XDG_CONFIG_HOME"] = old_xdg
+
+    def test_wait_preparing_releases_on_need_session_and_skips_greeter(self):
+        os.makedirs(self.p.graph, exist_ok=True)
+        prov.write_atomic(self.p.upgrade_preparing, f"stage=fetch\npid={os.getpid()}\n")
+        # Non-regular UID (greeter/setup) never waits
+        self.patch(prov, "_is_regular_uid", lambda uid, etc="/etc": False)
+        t0 = prov.time.monotonic()
+        prov.wait_preparing(self.p, limit=5.0)
+        self.assertEqual(prov.cmd_wait_ready(self.args("wait-ready", timeout=5.0), self.p), 0)
+        self.assertLess(prov.time.monotonic() - t0, 0.5)
+        # Regular user releases immediately when stage switches to need-session for their UID
+        self.patch(prov, "_is_regular_uid", lambda uid, etc="/etc": True)
+        naps = []
+        def nap(s):
+            naps.append(s)
+            if len(naps) == 2:
+                prov.write_atomic(self.p.upgrade_preparing, f"stage=need-session\npid={os.getpid()}\nuid={os.getuid()}\n")
+        self.patch(prov.time, "sleep", nap)
+        prov.wait_preparing(self.p, limit=5.0)
+        self.assertEqual(len(naps), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -32,8 +32,9 @@ class UpgradeUnit(unittest.TestCase):
             if key in ("After", "Wants", "Requires", "BindsTo"):
                 self.assertNotIn("network-online.target", value.split())
                 self.assertNotIn("NetworkManager-wait-online.service", value.split())
-        self.assertTrue({"multi-user.target", "aurora-stage2-commit.service",
-                         "sound.target", "local-fs.target", "network.target"} <= after)
+        self.assertTrue({"basic.target", "sound.target", "local-fs.target", "network.target"} <= after)
+        self.assertIn("DefaultDependencies=no", lines)
+        self.assertIn("Before=shutdown.target", lines)
         self.assertIn("WantedBy=multi-user.target", lines)
         self.assertIn("ExecStart=/usr/bin/aurora-speaker-upgrade run --at-boot", lines)
         self.assertIn("SuccessExitStatus=1 2", lines)
@@ -41,7 +42,7 @@ class UpgradeUnit(unittest.TestCase):
         # RestartForceExitStatus= for a oneshot unit's successful exit, so the
         # code must not be in SuccessExitStatus= too.
         self.assertIn(f"RestartForceExitStatus={up.EXIT_AGAIN}", lines)
-        self.assertIn("RestartSec=60", lines)
+        self.assertIn("RestartSec=30", lines)
 
 
 class StartsAtBoot(unittest.TestCase):

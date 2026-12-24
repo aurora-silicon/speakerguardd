@@ -2639,5 +2639,31 @@ class CardAccess(unittest.TestCase):
                 sgs.os.open = real_open
 
 
+class PreparingSinkTest(unittest.TestCase):
+    def test_preparing_sink_is_replaced_as_default_sink(self):
+        self.assertIsNotNone(sgs.REPLACED_SPEAKER_SINK.fullmatch("sgv2.preparing"))
+
+    def test_preparing_wanted_stops_on_pass_or_clear(self):
+        with tempfile.TemporaryDirectory() as td:
+            prep = os.path.join(td, "preparing.state")
+            retry = os.path.join(td, "retry.state")
+            gstate = os.path.join(td, "state")
+            self.assertFalse(sgs.preparing_wanted((prep, retry), gstate))
+            with open(prep, "w") as f:
+                f.write("stage=fetch\n")
+            self.assertTrue(sgs.preparing_wanted((prep, retry), gstate))
+            with open(gstate, "w") as f:
+                f.write("result=pass\n")
+            self.assertFalse(sgs.preparing_wanted((prep, retry), gstate))
+            with open(gstate, "w") as f:
+                f.write("result=off\n")
+            os.unlink(prep)
+            with open(retry, "w") as f:
+                f.write("next=30\n")
+            self.assertTrue(sgs.preparing_wanted((prep, retry), gstate))
+            os.unlink(retry)
+            self.assertFalse(sgs.preparing_wanted((prep, retry), gstate))
+
+
 if __name__ == "__main__":
     unittest.main()
