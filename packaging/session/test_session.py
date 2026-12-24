@@ -397,6 +397,37 @@ class VoicingVolume(unittest.TestCase):
         with open(s.volume_file) as f:
             self.assertEqual(sgs.json.load(f), {"channelVolumes": [0.027, 0.027], "mute": False})
 
+    def test_generated_default_does_not_overwrite_saved_volume(self):
+        g, s = self.session()
+        s.save_volume([0.008, 0.008], False)
+        nid = self.sink(g, [0.064, 0.064])
+        g.objs[nid]["info"]["props"]["state.default-volume"] = "0.064"
+        self.assertIsNone(s.keep_voicing_volume(g, 0.0))
+        self.assertEqual(s.keep_voicing_volume(g, 1.0), "restore")
+        self.assertIn("channelVolumes: [ 0.008, 0.008 ]", self.ran[-1][4])
+
+    def test_generated_default_with_no_record_and_a_later_user_change(self):
+        g, s = self.session()
+        nid = self.sink(g, [0.064, 0.064])
+        g.objs[nid]["info"]["props"]["state.default-volume"] = 0.064
+        self.assertIsNone(s.keep_voicing_volume(g, 0.0))
+        self.assertEqual(s.keep_voicing_volume(g, 1.0), "restore")
+        self.assertIn("channelVolumes: [ 0.027, 0.027 ]", self.ran[-1][4])
+        self.set(g, nid, [0.027, 0.027])
+        s.keep_voicing_volume(g, 1.1)
+        self.set(g, nid, [0.064, 0.064])
+        self.assertIsNone(s.keep_voicing_volume(g, 2.0))
+        self.assertEqual(s.load_volume(2)["channelVolumes"], [0.064, 0.064])
+
+    def test_muted_default_is_a_user_choice(self):
+        g, s = self.session()
+        nid = self.sink(g, [0.064, 0.064], mute=True)
+        g.objs[nid]["info"]["props"]["state.default-volume"] = 0.064
+        s.keep_voicing_volume(g, 0.0)
+        s.keep_voicing_volume(g, 1.0)
+        self.assertEqual(self.ran, [])
+        self.assertTrue(s.load_volume(2)["mute"])
+
     def test_a_stored_volume_is_restored_on_every_new_sink(self):
         g, s = self.session()
         os.makedirs(os.path.dirname(s.volume_file))

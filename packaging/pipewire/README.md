@@ -58,7 +58,7 @@ through the saved relay. Offline hosts can supply an explicit nonpositive
 `volume_db` control to match `voicing-render --mvsc S --mvol DB` exactly
 (`--mvol auto` applies the artifact's law).
 WirePlumber's record for this sink depends on which key it picks, and a
-first start has none, so the sink would come up at 100 %.
+first start has none, so the sink uses its configured default (40 %).
 `speakerguardd-session` stores the sink's channel volumes and mute in
 `$XDG_STATE_HOME/speakerguardd/voicing-<machine>.json`. A new sink that
 WirePlumber restored keeps that volume; one still at the default after a

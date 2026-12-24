@@ -78,7 +78,7 @@ It runs in the user's session, beside PipeWire, and does three things:
    carries the user's volume (filter-chain maps its channel volumes onto
    the plugin's `voicing:volume` control, cubic). WirePlumber may or may not
    hold a record for this sink (its key depends on the node's names), and on
-   a first start it has none, so the sink would start at PipeWire's 100 %.
+   a first start it has none, so the sink starts at its configured default.
    The helper stores the sink's channel volumes and mute itself
    (`$XDG_STATE_HOME/speakerguardd/voicing-<m>.json`). A new sink that
    WirePlumber restored keeps that volume; one still at the default after
@@ -171,7 +171,7 @@ FIRST_START_VOLUME = 0.027
 RESTORE_RETRY_S = 2.0
 # How long a new sink is left to WirePlumber's own restore before the
 # session's store (or the first-start volume) applies: a sink still at
-# PipeWire's default (100 %, unmuted) after this has had no restore.
+# its configured default or PipeWire's unity gain is treated as unrestored.
 RESTORE_GRACE_S = 1.0
 # How long a new voicing sink is up before the helper may make it the chosen
 # default sink (7): WirePlumber restores the chosen sink when it starts.
@@ -1049,7 +1049,17 @@ class Session:
             self.vs_seen_at = now
         if not self.vs_settled:
             if self.vs_restored is None:
-                default = not mute and all(abs(v - 1.0) <= 1e-6 for v in vols)
+                # Read the value gen.py put on this node. Before WirePlumber
+                # applies it we can also see PipeWire's initial unity gain.
+                props = g.objs[nid]["info"].get("props") or {}
+                try:
+                    initial = float(props.get("state.default-volume", 1.0))
+                except (ValueError, TypeError, OverflowError):
+                    initial = 1.0
+                default = not mute and any(
+                    level > 0 and all(abs(v - level) <= 1e-6 for v in vols)
+                    for level in (1.0, initial)
+                )
                 if not default:
                     # the session (WirePlumber) restored a volume: it is the
                     # user's latest, keep it and store it
