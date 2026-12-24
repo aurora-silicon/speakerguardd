@@ -816,14 +816,67 @@ def read_v2_uid(conf=None):
     return None
 
 
+def _user_pipewire_state(uid):
+    """Query `uid`'s user systemd manager for `pipewire.service`'s ActiveState,
+    or None when the user has no running user bus or the query fails.
+
+    Uses setpriv directly on the user's own bus rather than
+    `systemctl --user --machine=USER@` (which fails under piped stdout from a
+    system unit), matching speakerguardd-provision's user_systemctl()."""
+    if uid is None:
+        return None
+    rt = f"/run/user/{uid}"
+    if not os.path.exists(os.path.join(rt, "bus")):
+        return None
+    try:
+        pw = pwd.getpwuid(uid)
+    except KeyError:
+        return None
+    env = {
+        "PATH": os.environ.get("PATH") or "/usr/bin:/bin",
+        "HOME": pw.pw_dir,
+        "USER": pw.pw_name,
+        "LOGNAME": pw.pw_name,
+        "XDG_RUNTIME_DIR": rt,
+        "DBUS_SESSION_BUS_ADDRESS": f"unix:path={rt}/bus",
+    }
+    cmd = [
+        "setpriv", f"--reuid={pw.pw_uid}", f"--regid={pw.pw_gid}", "--init-groups", "--",
+        "systemctl", "--user", "show", "--property=ActiveState", "--value", "pipewire.service",
+    ]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=5, env=env, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if r.returncode != 0:
+        return None
+    return (r.stdout or "").strip() or None
+
+
 def session_pipewire_running(uid):
-    """Whether `uid`'s PipeWire socket is already live."""
-    return uid is not None and os.path.exists(f"/run/user/{uid}/pipewire-0")
+    """Whether `uid`'s `pipewire.service` is active and its socket exists.
+
+    Checking only `/run/user/<uid>/pipewire-0` is not enough under socket
+    activation: `pipewire.socket` creates that file before `pipewire.service`
+    starts, while `speakerguardd-graph.service` is still holding PipeWire."""
+    if uid is None:
+        return False
+    return _user_pipewire_state(uid) == "active" and os.path.exists(f"/run/user/{uid}/pipewire-0")
+
+
+def session_pipewire_waiting(uid):
+    """Whether `uid` has a running user systemd manager whose `pipewire.service`
+    has not started yet (inactive/failed/deactivating, e.g. held behind
+    `speakerguardd-graph.service` even though `pipewire.socket` already created
+    `/run/user/<uid>/pipewire-0`)."""
+    state = _user_pipewire_state(uid)
+    return state is not None and state not in ("active", "activating")
 
 
 def wait_session_pipewire(uid, limit=SESSION_APPEAR_WAIT_S, sleep=time.sleep, clock=time.monotonic):
-    """Wait up to `limit` s for `uid`'s PipeWire socket to appear after
-    speakerguardd-graph.service links the generated graph (zero-restart path)."""
+    """Wait up to `limit` s for `uid`'s `pipewire.service` to become active
+    (and its socket to exist) after `speakerguardd-graph.service` links the
+    generated graph (zero-restart path)."""
     if uid is None or session_pipewire_running(uid):
         return True
     deadline = clock() + limit
@@ -1644,7 +1697,7 @@ def _cmd_run(a):
                 provision(store, a)
                 target_uid = read_v2_uid() if getattr(a, "at_boot", False) else None
                 need_session_uid = (target_uid if target_uid is not None
-                                    and not session_pipewire_running(target_uid) else None)
+                                    and session_pipewire_waiting(target_uid) else None)
                 if mode == "dual":
                     # Only skip session_stop when a freshly logged-in user's
                     # speakerguardd-graph.service is waiting on us (their
@@ -1659,7 +1712,6 @@ def _cmd_run(a):
                 back_to_floor(store, state, mode, card)
                 if getattr(a, "at_boot", False):
                     mark_seat_pending(getattr(a, "seat_pending", None))
-                    mark_retry_pending(a, RETRY_DELAYS_S[0], "no-seat")
                     # Reconcile after publishing seat-pending: a first login or
                     # setup session that landed between provision() and
                     # mark_seat_pending() may have already fired seat.service,
@@ -1667,8 +1719,15 @@ def _cmd_run(a):
                     if attempt == 0 and seat0_host():
                         say("seat0 session started while deferring; retrying now")
                         continue
+                    clear_retry_pending(a)
                 raise
             except (Refused, Retry) as e:
+                retrying_seat = (
+                    attempt == 0 and getattr(a, "at_boot", False)
+                    and not isinstance(e, AmpFault) and seat0_session() != seat and bool(seat0_host())
+                )
+                if not retrying_seat:
+                    clear_preparing(a)
                 back_to_floor(store, state, mode, card)
                 try:
                     switch_failed(a, seat, e)
@@ -1701,6 +1760,7 @@ def _cmd_run(a):
             with contextlib.suppress(OSError, subprocess.SubprocessError):
                 if amp_fault(v2_log(v2_unit())):
                     e = AmpFault(AMP_FAULT)
+            clear_preparing(a)
             back_to_floor(store, state, mode, card)
             switch_failed(a, seat, e)
             if isinstance(e, GraphUnsteady):
@@ -1964,12 +2024,14 @@ def main(argv=None):
     os.umask(0o077)
     cmds = {"run": cmd_run, "check": cmd_check, "collect": cmd_collect, "status": cmd_status,
             "interface-apply": cmd_interface_apply}
+    held_lock = False
     try:
         if a.cmd in ("status", "interface-apply"):
             # Never behind the lock: status only reads, and interface-apply
             # only repeats the gate's switch; neither waits for a run.
             return cmds[a.cmd](a)
         with locked():
+            held_lock = True
             try:
                 return cmds[a.cmd](a)
             finally:
@@ -1990,7 +2052,11 @@ def main(argv=None):
                     return EXIT_RETRY
                 return EXIT_AGAIN
             again = isinstance(e, (Unreachable, SeatMoved)) or getattr(e, "again", False)
-            return EXIT_AGAIN if again else EXIT_RETRY
+            if again:
+                return EXIT_AGAIN
+            if held_lock:
+                clear_retry_pending(a)
+            return EXIT_RETRY
         return EXIT_RETRY
     except collect.CollectError as e:
         say(f"REFUSED: {e}")

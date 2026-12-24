@@ -4487,17 +4487,19 @@ class Units(unittest.TestCase):
         # RT priority drop-ins for PipeWire / WirePlumber / user@.service
         units = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "systemd")
         with open(os.path.join(units, "user@.service.d", "50-speakerguardd-rt.conf")) as f:
-            rt_user = f.read()
+            rt_user = [l.strip() for l in f if l.strip() and not l.lstrip().startswith("#")]
         self.assertIn("LimitRTPRIO=0:20", rt_user)
         self.assertIn("LimitNICE=20:-11", rt_user)
-        self.assertIn("LimitRTTIME=200ms", rt_user)
+        self.assertFalse([l for l in rt_user if l.startswith("LimitRTTIME=")])
         for svc in ("pipewire.service.d", "wireplumber.service.d"):
             with open(os.path.join(units, svc, "50-speakerguardd-rt.conf")) as f:
                 rt_svc = f.read()
             self.assertIn("LimitRTPRIO=20", rt_svc)
             self.assertIn("LimitNICE=-11", rt_svc)
+            self.assertIn("LimitRTTIME=200ms", rt_svc)
         self.assertIn("LimitRTPRIO=20", ses)
         self.assertIn("LimitNICE=-11", ses)
+        self.assertIn("LimitRTTIME=200ms", ses)
         # No unit or drop-in of this tree starts, enables or gates an older
         # speaker daemon: there is no fallback to speakersafetyd or 0.1.
         self.assertFalse(os.path.exists(os.path.join(units, "legacy-gate.conf")))
@@ -4738,6 +4740,18 @@ class OotbFirstbootTests(Base):
         self.patch(prov.time, "sleep", nap)
         prov.wait_preparing(self.p, limit=5.0)
         self.assertEqual(len(naps), 2)
+        # Also releases if graph_state passes for this user while waiting
+        prov.write_atomic(self.p.upgrade_preparing, f"stage=compile\npid={os.getpid()}\n")
+        os.makedirs(self.p.etc, exist_ok=True)
+        prov.write_atomic(self.p.conf, f"SGV2_UID={os.getuid()}\nSGV2_USER={ME.pw_name}\n")
+        naps2 = []
+        def nap2(s):
+            naps2.append(s)
+            if len(naps2) == 2:
+                prov.write_atomic(self.p.graph_state, f"result=pass\nuser={ME.pw_name}\nuid={os.getuid()}\n")
+        self.patch(prov.time, "sleep", nap2)
+        prov.wait_preparing(self.p, limit=5.0)
+        self.assertEqual(len(naps2), 2)
 
 
 if __name__ == "__main__":

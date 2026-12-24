@@ -124,8 +124,8 @@ set as the default output before the desktop is shown.
 Real-time priority for PipeWire's speaker loop (`sgv2-speakers`), WirePlumber,
 and `speakerguardd-session` is granted directly via systemd resource limits
 (`user@.service.d/50-speakerguardd-rt.conf` ceiling `LimitRTPRIO=0:20`,
-`LimitNICE=20:-11`, `LimitRTTIME=200ms`, and matching soft limits on
-`pipewire.service`, `wireplumber.service`, and `speakerguardd-session.service`),
+`LimitNICE=20:-11`, and `LimitRTPRIO=20`, `LimitNICE=-11`, `LimitRTTIME=200ms`
+on `pipewire.service`, `wireplumber.service`, and `speakerguardd-session.service`),
 avoiding dependence on `rtkit-daemon`'s D-Bus burst limit.
 
 Once v2 runs, the whole self-check runs again with silent streams. If only

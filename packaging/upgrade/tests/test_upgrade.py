@@ -2249,7 +2249,7 @@ class OotbFirstbootAndRetry(unittest.TestCase):
                 mock.patch.object(up, "same_speaker_card"),
                 mock.patch.object(up, "older_stop"),
                 mock.patch.object(up, "provision"),
-                mock.patch.object(up, "session_pipewire_running", return_value=True),
+                mock.patch.object(up, "session_pipewire_waiting", return_value=False),
                 mock.patch.object(up, "session_stop"),
                 mock.patch.object(up, "interface_set"),
                 mock.patch.object(up, "selfcheck", return_value=False),
@@ -2268,5 +2268,125 @@ class OotbFirstbootAndRetry(unittest.TestCase):
             self.assertEqual(rc, up.EXIT_OK)
             self.assertEqual(handed, ["speakerguardd-v2.service"])
             self.assertFalse(os.path.exists(os.path.join(up.graph_dir_of(a), "preparing.state")))
+
+    def test_socket_activated_pipewire_takes_zero_restart_path(self):
+        import tempfile
+        import types
+        from unittest import mock
+        from aurora_speaker_upgrade import collect, upgrade as up
+
+        # pipewire.socket creates /run/user/<uid>/pipewire-0 before
+        # pipewire.service starts: session_pipewire_running() must be False
+        # and session_pipewire_waiting() True while pipewire.service is inactive.
+        with mock.patch.object(up, "_user_pipewire_state", return_value="inactive"), \
+                mock.patch.object(os.path, "exists", return_value=True):
+            self.assertFalse(up.session_pipewire_running(1000))
+            self.assertTrue(up.session_pipewire_waiting(1000))
+        with mock.patch.object(up, "_user_pipewire_state", return_value="activating"), \
+                mock.patch.object(os.path, "exists", return_value=True):
+            self.assertFalse(up.session_pipewire_running(1000))
+            self.assertFalse(up.session_pipewire_waiting(1000))
+        with mock.patch.object(up, "_user_pipewire_state", return_value="active"), \
+                mock.patch.object(os.path, "exists", return_value=True):
+            self.assertTrue(up.session_pipewire_running(1000))
+            self.assertFalse(up.session_pipewire_waiting(1000))
+        with mock.patch.object(up, "_user_pipewire_state", return_value=None):
+            self.assertFalse(up.session_pipewire_running(1000))
+            self.assertFalse(up.session_pipewire_waiting(1000))
+
+        # wait_session_pipewire() must keep waiting while socket exists but
+        # pipewire.service is still inactive/activating, and return True once active.
+        states = iter(["inactive", "inactive", "activating", "active"])
+        slept = []
+        now = [0.0]
+        def fake_sleep(dt):
+            slept.append(dt)
+            now[0] += dt
+        with mock.patch.object(up, "_user_pipewire_state", side_effect=lambda _u: next(states)), \
+                mock.patch.object(os.path, "exists", return_value=True):
+            self.assertTrue(up.wait_session_pipewire(1000, limit=5.0, sleep=fake_sleep, clock=lambda: now[0]))
+        self.assertEqual(len(slept), 2)
+
+        # End-to-end _cmd_run: socket-activated inactive pipewire.service
+        # skips session_stop() and passes need_session_uid=1000 to selfcheck().
+        with tempfile.TemporaryDirectory() as d:
+            store = os.path.join(d, "store")
+            pconf = os.path.join(d, "etc", "provision.conf")
+            v2conf = os.path.join(d, "etc", "speakerguardd.conf")
+            os.makedirs(os.path.dirname(v2conf), exist_ok=True)
+            with open(v2conf, "w") as f:
+                f.write("SGV2_USER=alice\nSGV2_UID=1000\n")
+            a = types.SimpleNamespace(
+                store=store, adt=None, at_boot=True, force=False, ipsw=None, no_switch=False,
+                chosen=collect.CHOSEN_SPID, installer_dirs=[], scratch=os.path.join(d, "s"),
+                seat_pending=os.path.join(d, "run", "seat-pending"), notice=os.path.join(d, "run", "notice"),
+            )
+            fake_bundle = {up.audio_tuning.MANIFEST: b'{"unit_id":"u1","aid":"AID44","macos_build":"26B123"}'}
+            fake_prov = {"source": "ipsw", "macos_build": "26B123", "aid": "AID44"}
+            stopped, sc_calls = [], []
+            patches = [
+                mock.patch.object(up, "PROVISION_CONF", pconf),
+                mock.patch.object(up, "V2_CONF", v2conf),
+                mock.patch.object(collect, "Identity", lambda _=None: types.SimpleNamespace(
+                    unit="u1", acoustic="44", board="j700", matches_dt=lambda: True)),
+                mock.patch.object(up, "wait_interface_mode", return_value=("dual", "1")),
+                mock.patch.object(up, "playback_proof", return_value=[{"covers": ["x"]}]),
+                mock.patch.object(up, "card_identity", return_value="AppleJ700"),
+                mock.patch.object(up, "collect_key", return_value="k1"),
+                mock.patch.object(up, "acquire_waiting", return_value=(fake_bundle, fake_prov)),
+                mock.patch.object(up, "same_speaker_card"),
+                mock.patch.object(up, "older_stop"),
+                mock.patch.object(up, "provision"),
+                mock.patch.object(up, "_user_pipewire_state", return_value="inactive"),
+                mock.patch.object(up, "session_stop", lambda: stopped.append(1)),
+                mock.patch.object(up, "interface_set"),
+                mock.patch.object(up, "selfcheck", lambda _a, mode=None, **kw: sc_calls.append(kw) or False),
+                mock.patch.object(up, "systemctl", return_value=types.SimpleNamespace(returncode=0, stdout="")),
+                mock.patch.object(up, "wait_v2", return_value=True),
+                mock.patch.object(up, "v2_unit", return_value="speakerguardd-v2.service"),
+                mock.patch.object(up, "seat0_session", return_value=("c1", "alice", "user")),
+                mock.patch.object(up, "seat0_host", return_value="alice"),
+                mock.patch.object(up, "preparing_sink_off"),
+            ]
+            with contextlib.ExitStack() as stack:
+                for p in patches:
+                    stack.enter_context(p)
+                rc = up._cmd_run(a)
+            self.assertEqual(rc, up.EXIT_OK)
+            self.assertEqual(stopped, [])
+            self.assertEqual(sc_calls, [{"need_session_uid": 1000}])
+
+    def test_retry_state_cleared_when_no_retry_planned(self):
+        import tempfile
+        import types
+        from unittest import mock
+        from aurora_speaker_upgrade import upgrade as up
+
+        with tempfile.TemporaryDirectory() as d:
+            sp = os.path.join(d, "run", "seat-pending")
+            a = types.SimpleNamespace(at_boot=True, seat_pending=sp)
+            retry_path = os.path.join(up.graph_dir_of(a), "retry.state")
+            with mock.patch.object(up, "preparing_sink_on"), \
+                    mock.patch.object(up, "preparing_sink_off") as sink_off:
+                # Seed stale retry.state from an earlier attempt
+                up.mark_retry_pending(a, 30, "network")
+                self.assertTrue(os.path.exists(retry_path))
+                # Plain Retry with no scheduled timer clears retry.state
+                with mock.patch.object(up, "cmd_run", side_effect=up.Retry("cannot run")), \
+                        mock.patch.object(up, "locked", contextlib.nullcontext), \
+                        mock.patch.object(os, "geteuid", return_value=0):
+                    with contextlib.redirect_stderr(__import__("io").StringIO()):
+                        rc = up.main(["run", "--at-boot", "--seat-pending", sp, "--scratch", os.path.join(d, "s")])
+                self.assertEqual(rc, up.EXIT_RETRY)
+                self.assertFalse(os.path.exists(retry_path))
+                self.assertEqual(sink_off.call_count, 1)
+                # Lock-busy Retry must NOT clear the active holder's retry.state
+                up.mark_retry_pending(a, 30, "network")
+                with mock.patch.object(up, "locked", side_effect=up.Retry("another aurora-speaker-upgrade is running")), \
+                        mock.patch.object(os, "geteuid", return_value=0):
+                    with contextlib.redirect_stderr(__import__("io").StringIO()):
+                        rc = up.main(["run", "--at-boot", "--seat-pending", sp, "--scratch", os.path.join(d, "s")])
+                self.assertEqual(rc, up.EXIT_RETRY)
+                self.assertTrue(os.path.exists(retry_path))
 
 
