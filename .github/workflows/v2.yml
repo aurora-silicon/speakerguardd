@@ -46,6 +46,7 @@ jobs:
           [ "$got" = "$WANT" ] || { echo "::error::refs/pull merge ref is for head $got, this event is for $WANT (the PR moved or this is a stale re-run; the newest run covers the current head)"; exit 1; }
       - run: tools/check-clean.sh
       - run: python3 -I tools/test_mic_capture.py
+      - run: python3 -I tools/test-aid-sweep.py
       # Which of the jobs below a pull request's files can affect. Anything not listed runs all of
       # them; pushes and manual runs always run all of them. Cross-tree reads that decide the
       # rows: crates read packaging/session/parity.json and fixtures/; the session tests read
@@ -157,6 +158,11 @@ jobs:
           python3 -I tools/diffrig/run.py --self-test
           python3 -I tools/diffrig/macos/capture.py --self-test
           python3 -I tools/diffrig/aidgate/test_attest.py
+          python3 tools/diffrig/aidgate/test_timing.py
+          python3 -I tools/diffrig/macos/test_box_rig.py
+          python3 -I tools/diffrig/macos/test_graph_render.py
+          python3 -I tools/diffrig/macos/test_lsm2_capture.py
+          python3 -I tools/diffrig/test_boxrig_metric.py
           python3 -I tools/diffrig/test_missing_refs.py
           python3 -I tools/diffrig/voicing/rig.py --self-test
       - name: Session side (wiring derivation, self-check verdicts, helper)
@@ -167,6 +173,7 @@ jobs:
           python3 -I packaging/session/test_wiring.py
           python3 -I packaging/session/test_session.py
           python3 -I packaging/session/test_provision.py
+          python3 -I packaging/session/test_selfcheck_retry.py
           python3 -I packaging/session/test_verify.py
       - name: aurora-speaker-upgrade (AEA range port vs the Go reference vectors)
         if: needs.clean.outputs.upgrade == '1'
