@@ -178,11 +178,12 @@ _PREFIX = re.compile(r"^(?:(Left|Right)\s+)?(Woofer|Tweeter|Speaker|Full[- ]Rang
 _ROLES = {"woofer": "woofer", "tweeter": "tweeter", "speaker": "full", "full-range": "full", "full range": "full"}
 # Full-range speakers named by side and position ("Left Front", "Right
 # Rear": the J293 and J493), or by side alone ("Left": the J313). The
-# position is the speaker's ordinal on its side: the front (upper) one
-# first, the rear (lower) one second, the order of the AID3/AID18 graphs
-# (upper-left, upper-right, lower-left, lower-right).
+# position is the speaker's ordinal on its side: the rear (upper, nearer the
+# display) one first, the front (lower) one second. That is each side's amps
+# in address order, the order the lanes have on every other Mac. The names
+# are the device tree's: swapping two of them there swaps their lanes.
 _POSITIONAL = re.compile(r"^(Left|Right)(?:\s+(Front|Upper|Rear|Lower))?$")
-_POSITIONS = {None: 1, "Front": 1, "Upper": 1, "Rear": 2, "Lower": 2}
+_POSITIONS = {None: 1, "Rear": 1, "Upper": 1, "Front": 2, "Lower": 2}
 
 
 def parse_prefix(prefix):

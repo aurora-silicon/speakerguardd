@@ -810,8 +810,8 @@ class Atsp(unittest.TestCase):
 
     BOARDS = {
         # key: (unit channels by physical channel, plugin, amp family)
-        "j293": ([0, 1, 2, 3], "4ch", "tas2770"),
-        "j493": ([0, 1, 2, 3], "4ch", "sn012776"),
+        "j293": ([2, 3, 0, 1], "4ch", "tas2770"),
+        "j493": ([2, 3, 0, 1], "4ch", "sn012776"),
         "j313": ([0, 1], "2ch", "tas2770"),
         "j274": ([0], "1ch", "tas2770"),
         "j375": ([0], "1ch", "sn012776"),
@@ -832,16 +832,28 @@ class Atsp(unittest.TestCase):
             self.assertEqual(len(w["sense"]), 2 * len(w["amps"]), m)
             self.assertEqual(wiring.role_errors(w, wiring.roles(f["tuning"])["channels"]), [], m)
 
-    def test_four_channel_order_is_upper_then_lower(self):
-        # AID3/AID18: upper-left, upper-right, lower-left, lower-right
+    def test_four_channel_order_is_rear_then_front(self):
+        # rear-left, rear-right, front-left, front-right
         for m in ("j293", "j493"):
             w = wiring.derive(fx(m)["hw"], fx(m)["tuning"])
             by_unit = {a["unit"]: a["prefix"] for a in w["amps"]}
-            self.assertEqual([by_unit[u] for u in range(4)], ["Left Front", "Right Front", "Left Rear", "Right Rear"], m)
+            self.assertEqual([by_unit[u] for u in range(4)], ["Left Rear", "Right Rear", "Left Front", "Right Front"], m)
+
+    def test_lanes_take_each_sides_amps_in_address_order(self):
+        # where woofers and tweeters prove the order it is this one, so the
+        # Macs with four equal speakers have to follow it too
+        for m in ("j293", "j493", "j413"):
+            f = fx(m)
+            node = {c["prefix"]: c["node"] for l in f["hw"]["links"] for c in l["codecs"]}
+            amps = sorted(wiring.derive(f["hw"], f["tuning"])["amps"], key=lambda a: a["unit"])
+            for side in "LR":
+                on_side = [node[a["prefix"]] for a in amps if a["side"] == side]
+                self.assertEqual(len(on_side), 2, m)
+                self.assertEqual(on_side, sorted(on_side), (m, side))
 
     def test_positional_prefixes(self):
-        self.assertEqual(wiring.parse_prefix("Left Front"), ("L", "full", 1))
-        self.assertEqual(wiring.parse_prefix("Right Rear"), ("R", "full", 2))
+        self.assertEqual(wiring.parse_prefix("Left Front"), ("L", "full", 2))
+        self.assertEqual(wiring.parse_prefix("Right Rear"), ("R", "full", 1))
         self.assertEqual(wiring.parse_prefix("Left Upper"), ("L", "full", 1))
         self.assertEqual(wiring.parse_prefix("Right Lower"), ("R", "full", 2))
         self.assertEqual(wiring.parse_prefix("Left"), ("L", "full", 1))
