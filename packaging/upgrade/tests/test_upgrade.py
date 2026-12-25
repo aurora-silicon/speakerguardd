@@ -1741,8 +1741,9 @@ class RunRechecksTheLiveState(unittest.TestCase):
         import types
         from aurora_speaker_upgrade import upgrade as up
         self.up, self.types = up, types
+        self.notices = [("old", "left from an earlier run")]
 
-    def run_with(self, at_boot, owns):
+    def run_with(self, at_boot, owns, down=False, mode="dual"):
         import json, contextlib, io
         from unittest import mock
         up, types = self.up, self.types
@@ -1752,8 +1753,11 @@ class RunRechecksTheLiveState(unittest.TestCase):
         acquired = []
         with mock.patch.object(up, "Store", return_value=store), \
                 mock.patch.object(up.collect, "Identity", return_value=types.SimpleNamespace(unit="U1", matches_dt=lambda: True)), \
-                mock.patch.object(up, "interface_mode", return_value=("dual", "AppleJ316")), \
+                mock.patch.object(up, "interface_mode", return_value=(mode, "AppleJ316")), \
                 mock.patch.object(up, "card_identity", return_value="AppleJ316"), \
+                mock.patch.object(up, "v2_did_not_start", return_value=down, create=True), \
+                mock.patch.object(up, "clear_notice", lambda path=None: self.notices.clear()), \
+                mock.patch.object(up, "write_notice", lambda text, path=None: self.notices.append((path, text))), \
                 mock.patch.object(up, "read_text", return_value="v2\n"), \
                 mock.patch.object(up, "v2_owns_speakers", return_value=owns), \
                 mock.patch.object(up, "acquire", side_effect=lambda *x: acquired.append(1) or (_ for _ in ()).throw(up.Retry("stop here"))):
@@ -1773,6 +1777,47 @@ class RunRechecksTheLiveState(unittest.TestCase):
 
     def test_at_boot_trusts_the_record(self):
         self.assertEqual(self.run_with(True, False), (self.up.EXIT_OK, []))
+        self.assertEqual(self.notices, [])
+
+    def test_at_boot_says_so_when_v2_did_not_start(self):
+        self.notices.clear()
+        self.assertEqual(self.run_with(True, False, down=True), (self.up.EXIT_OK, []))
+        self.assertEqual([p for p, _ in self.notices], [None, self.up.DESKTOP_NOTICE])
+        for _, text in self.notices:
+            self.assertIn("did not start", text)
+            self.assertIn("sudo aurora-speaker-upgrade", text)
+
+    def test_at_boot_a_v2_only_kernel_gets_no_notice(self):
+        self.assertEqual(self.run_with(True, False, down=True, mode="v2-only"), (self.up.EXIT_OK, []))
+        self.assertEqual(self.notices, [])
+
+    def did_not_start(self, *states, provision="result=pass", starts=True):
+        """v2_did_not_start() for the supervisor's (ActiveState, Job) at each look."""
+        import tempfile
+        from unittest import mock
+        up, looks, now = self.up, list(states), [0.0]
+
+        def systemctl(*args):
+            state, job = looks.pop(0) if len(looks) > 1 else looks[0]
+            return self.types.SimpleNamespace(returncode=0, stdout=f"ActiveState={state}\nJob={job}\n")
+
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "provision.bind"), "w") as f:
+                f.write(f"{provision}\nboard=j316s\n")
+            with mock.patch.object(up, "v2_unit", return_value="speakerguardd-v2.service"), \
+                    mock.patch.object(up, "systemctl", systemctl), mock.patch.object(up, "STATE_V2", d), \
+                    mock.patch.object(up, "starts_at_boot", return_value=starts):
+                return up.v2_did_not_start(sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0])
+
+    def test_down_only_once_no_start_is_under_way(self):
+        self.assertTrue(self.did_not_start(("inactive", 0)))
+        self.assertTrue(self.did_not_start(("inactive", 41), ("activating", 41), ("failed", 0)))
+        self.assertFalse(self.did_not_start(("inactive", 41), ("activating", 41), ("active", 0)))
+        self.assertFalse(self.did_not_start(("inactive", 41)))  # still queued at the end of the wait
+
+    def test_not_down_when_it_waits_for_a_login_or_is_switched_off(self):
+        self.assertFalse(self.did_not_start(("inactive", 0), provision="result=deferred"))
+        self.assertFalse(self.did_not_start(("inactive", 0), starts=False))
 
 
 
