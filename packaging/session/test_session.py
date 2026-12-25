@@ -2504,6 +2504,52 @@ class FaultMessage(unittest.TestCase):
         self.assertEqual(err.getvalue().count("\n"), 1)
 
 
+class Notice(unittest.TestCase):
+    """`notice`: aurora-speaker-upgrade's text on the desktop, once per login."""
+
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.path, self.done = os.path.join(d.name, "text"), os.path.join(d.name, "done")
+        self.now, self.calls, self.at = 0.0, [], {}
+
+    def sleep(self, s):
+        self.now += s
+        for t in [t for t in self.at if t <= self.now]:
+            self.at.pop(t)()
+
+    def write(self):
+        with open(self.path, "w") as f:
+            f.write("run this command\n")
+
+    def run_notice(self, desktop_from=0.0):
+        def popen(argv, **kw):
+            self.calls.append(argv)
+            return FaultMessage.Proc(0 if self.now >= desktop_from else 1)
+
+        self.assertEqual(sgs.notice_main(self.path, self.done, popen, self.sleep, lambda: self.now), 0)
+
+    def test_the_text_is_shown_once_per_login(self):
+        self.write()
+        self.run_notice()
+        self.run_notice()
+        self.assertEqual(len(self.calls), 1)
+        self.assertIn("run this command", self.calls[0])
+        self.assertIn(sgs.NOTICE_TITLE, self.calls[0])
+
+    def test_a_text_and_a_desktop_that_come_after_the_login_are_waited_for(self):
+        self.at[20.0] = self.write
+        self.run_notice(desktop_from=40.0)
+        self.assertGreater(len(self.calls), 1)
+        self.assertGreaterEqual(self.now, 40.0)
+        self.assertTrue(os.path.exists(self.done))
+
+    def test_without_a_text_it_ends_and_shows_nothing(self):
+        self.run_notice()
+        self.assertEqual(self.calls, [])
+        self.assertFalse(os.path.exists(self.done))
+
+
 class MicJackFollow(unittest.TestCase):
     """The built-in microphone's watcher (speakerguardd-session mic): the
     processed source's chain runs while the card's "Internal Mic Jack"

@@ -1022,6 +1022,35 @@ class Handover(Base):
         d = dirs["pipewire"]
         return [n for n in (os.listdir(d) if os.path.isdir(d) else []) if n.startswith("sgv2")]
 
+    def test_a_login_without_the_speaker_graph_starts_the_notice(self):
+        import pwd
+        calls = []
+        self.patch(prov.subprocess, "run", lambda argv, **kw: calls.append(argv))
+        person = types.SimpleNamespace(pw_uid=1000, pw_shell="/bin/bash")
+        self.patch(pwd, "getpwuid", lambda uid: person)
+        self.patch(prov, "regular", lambda pw, rng: pw.pw_uid >= 1000)
+        prov.start_notice()
+        self.assertEqual(calls[0][0], "systemd-run")
+        self.assertEqual(calls[0][-2:], [os.path.join(prov.HERE, "speakerguardd-session"), "notice"])
+        person.pw_uid = 120  # a login screen
+        prov.start_notice()
+        self.assertEqual(len(calls), 1)
+
+        started = []
+        self.patch(prov, "start_notice", lambda: started.append(1))
+        self.patch(prov, "migrate_speaker_default", lambda *a: None)
+        self.patch(prov, "user_conf_dirs", lambda: {d: os.path.join(self.t, "home", d) for d in ("pipewire", "wireplumber")})
+        self.p.root = ""  # as on a Mac; every path stays in the test's tree
+        prov.write_atomic(self.p.graph_state, "result=refused\n")
+        prov.cmd_graph_user(types.SimpleNamespace(switch_test_wait=1), self.p)
+        self.assertEqual(started, [1])
+        prov.cmd_graph_user(types.SimpleNamespace(switch_test_wait=0), self.p)  # PipeWire's own pre-start check
+        self.assertEqual(started, [1])
+        prov.write_atomic(self.p.conf, f"SGV2_UID={os.getuid()}\n")
+        prov.write_atomic(self.p.graph_state, "result=pass\n")
+        prov.cmd_graph_user(types.SimpleNamespace(switch_test_wait=1), self.p)
+        self.assertEqual(started, [1])
+
     def test_no_graph_while_the_move_is_under_way(self):
         # conf and state already name this user, the supervisor does not run for it yet
         me = os.getuid()

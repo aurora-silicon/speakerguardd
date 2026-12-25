@@ -941,10 +941,12 @@ class FirstBootNoSeatRetry(unittest.TestCase):
             pconf = os.path.join(d, "etc", "provision.conf")
             marker = os.path.join(d, "run", "seat-pending")
             notice = os.path.join(d, "run", "motd.d", "50-aurora-speakers.motd")
+            desktop = os.path.join(d, "run", "aurora-speaker-notice")
             if existing_marker:
                 up.mark_seat_pending(marker)
             if existing_notice:
                 up.write_notice("old", notice)
+                up.write_notice("old", desktop)
             bundle = {"manifest.json": json.dumps({"unit_id": "u1", "aid": "AID34", "macos_build": "27.2"}).encode()}
             ident = types.SimpleNamespace(unit="u1", acoustic=34, board="j1", spts=b"ts", matches_dt=lambda: True)
             a = types.SimpleNamespace(
@@ -1013,6 +1015,7 @@ class FirstBootNoSeatRetry(unittest.TestCase):
                 (up, "acquire_waiting", fake_acquire),
                 (up, "same_speaker_card", lambda m, c, i: None),
                 (up, "PROVISION_CONF", pconf),
+                (up, "DESKTOP_NOTICE", desktop),
                 (up, "tool", lambda name: "/usr/libexec/speakerguardd/" + name),
                 (up, "older_stop", lambda: None),
                 (up, "session_stop", lambda: None),
@@ -1051,6 +1054,8 @@ class FirstBootNoSeatRetry(unittest.TestCase):
                     "marker_dir_mode": stat.S_IMODE(os.stat(os.path.dirname(marker)).st_mode) if os.path.exists(marker) else None,
                     "switched": up.Store(store).state().get("switched"),
                     "notice": open(notice).read() if os.path.exists(notice) else None,
+                    "desktop": open(desktop).read() if os.path.exists(desktop) else None,
+                    "desktop_mode": stat.S_IMODE(os.stat(desktop).st_mode) if os.path.exists(desktop) else None,
                     "acquire_waits": acquire_waits,
                     "state": up.Store(store).state(),
                     "notice_dir_mode": stat.S_IMODE(os.stat(os.path.dirname(notice)).st_mode)
@@ -1343,6 +1348,20 @@ class FirstBootNoSeatRetry(unittest.TestCase):
         self.assertEqual(res["rc"], up.EXIT_OK)
         self.assertTrue(res["switched"])
         self.assertIsNone(res["notice"])
+
+    def test_the_desktop_is_told_only_when_the_user_has_to_act(self):
+        from aurora_speaker_upgrade import upgrade as up
+        res = self.run_upgrade(at_boot=True, prov_rc=0, rows=False)
+        self.assertIn("AID34", res["desktop"])
+        self.assertIn("sudo aurora-speaker-upgrade", res["desktop"])
+        self.assertEqual(res["desktop_mode"], 0o644)
+        self.assertIsNone(self.run_upgrade(at_boot=True, prov_rc=0, rows=False, mode="v2-only")["desktop"])
+        # tried again by itself
+        self.assertIsNone(self.run_upgrade(at_boot=True, prov_rc=0, acquire_exc=up.Unreachable("dns"))["desktop"])
+        # switched, by hand
+        res = self.run_upgrade(at_boot=False, prov_rc=0, rows=False, existing_notice=True)
+        self.assertTrue(res["switched"])
+        self.assertIsNone(res["desktop"])
 
     def test_switch_clears_notice(self):
         from aurora_speaker_upgrade import upgrade as up
