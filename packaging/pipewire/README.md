@@ -58,12 +58,16 @@ through the saved relay. Offline hosts can supply an explicit nonpositive
 `volume_db` control to match `voicing-render --mvsc S --mvol DB` exactly
 (`--mvol auto` applies the artifact's law).
 WirePlumber's record for this sink depends on which key it picks, and a
-first start has none, so the sink would come up at 100 %.
+first start has none, so the sink uses its configured default (40 %).
 `speakerguardd-session` stores the sink's channel volumes and mute in
 `$XDG_STATE_HOME/speakerguardd/voicing-<machine>.json`. A new sink that
-WirePlumber restored keeps that volume; one still at the default after a
-second gets the stored volume, or 30 % on the cubic slider (channel volume
-0.027) with nothing stored. Note: the `voicing:volume` value a Props dump
+WirePlumber restored away from the default keeps that volume. After one
+second at the unmuted default, the helper applies the stored volume and
+mute, or 30 % on the cubic slider (channel volume 0.027) on first start.
+A user could also have chosen exactly the default. The helper therefore
+never raises a channel above that level and preserves any louder record
+on disk until the next volume or mute change.
+The `voicing:volume` value a Props dump
 lists is a snapshot PipeWire does not refresh on every volume change; the
 plugin's control itself follows each change (filter-graph's info log shows
 each write).
