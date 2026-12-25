@@ -168,7 +168,11 @@ serves both interfaces (where nothing but this switch puts them on v2), it
 says why and what to do in `/run/motd.d/50-aurora-speakers.motd`, which
 `pam_motd` shows at a terminal or SSH login: no playback row on record for
 this speaker (switch by hand), a refusal (its reason), or no network yet.
-A switch removes the notice; `/run` drops it at every reboot.
+Where the switch waits for a command by hand (no playback row), the desktop
+says so too: the run leaves a short text in `/run/aurora-speaker-notice`, and
+`speakerguardd-provision graph-user` starts `speakerguardd-session notice`,
+which shows it once per login.
+A switch removes both; `/run` drops them at every reboot.
 
 A boot run waits up to 120 s for the speaker card, because the card's
 driver can bind after `sound.target` (on a J413 the card registered a

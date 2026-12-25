@@ -65,6 +65,9 @@ UNSTEADY_TRIES = 3
 # /run/motd.d) while it leaves the speakers at the kernel's floor: why, and
 # what to do. Gone after a switch, and with every reboot (/run).
 NOTICE = "/run/motd.d/50-aurora-speakers.motd"
+# The same for a person who only sees the desktop: speakerguardd-session's
+# `notice` shows this text at the login. Only where nothing goes on by itself.
+DESKTOP_NOTICE = "/run/aurora-speaker-notice"
 EXIT_NO_SEAT = 2
 PROVISION_CONF = "/etc/speakerguardd/provision.conf"
 PARAMS = "/var/lib/speakerguardd/params.bin"
@@ -529,20 +532,24 @@ def write_notice(text, path=None):
 
 
 def clear_notice(path=None):
-    with contextlib.suppress(OSError):
-        os.unlink(path or NOTICE)
+    for p in (path or NOTICE, DESKTOP_NOTICE):
+        with contextlib.suppress(OSError):
+            os.unlink(p)
 
 
-def floor_notice(a, mode, why, next_step):
+def floor_notice(a, mode, why, next_step, desktop=None):
     """The login notice for a boot run that leaves the speakers at the floor.
     Only on a dual kernel: there nothing but this switch puts them on v2. On a
     v2-only kernel v2's own gate may still run them from the installer's
-    bundle, so a notice could be wrong."""
+    bundle, so a notice could be wrong. `desktop`: the text for the desktop,
+    where the user has to act."""
     if not getattr(a, "at_boot", False) or mode != "dual":
         return
     write_notice(f"Built-in speakers are muted: {why}\n  {next_step}\n"
                  "  Details: sudo aurora-speaker-upgrade status; journalctl -b -u aurora-speaker-upgrade",
                  getattr(a, "notice", None))
+    if desktop:
+        write_notice(desktop, DESKTOP_NOTICE)
 
 
 def boot_mode():
@@ -1292,7 +1299,11 @@ def _cmd_run(a):
                      f"no protected playback row is on record for this Mac's speakers (AID{identity.acoustic}) yet, "
                      "so speaker protection is not switched on automatically.",
                      "To switch it on by hand: sudo aurora-speaker-upgrade --check (a dry run), "
-                     "then sudo aurora-speaker-upgrade.")
+                     "then sudo aurora-speaker-upgrade.",
+                     desktop="Speaker protection does not start by itself on this Mac yet, because its speakers "
+                     f"(AID{identity.acoustic}) have no recorded test at full volume. To switch it on, connect to "
+                     "the internet and run this in a terminal: sudo aurora-speaker-upgrade. It checks this Mac "
+                     "without a sound first, and the speakers stay muted if a check fails.")
         return EXIT_OK
     ident = card_identity(card)
     if not ident:
