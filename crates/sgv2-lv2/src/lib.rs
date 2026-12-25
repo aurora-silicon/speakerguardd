@@ -52,7 +52,8 @@
 //!
 //! `instantiate` also turns transparent huge pages off for the host process
 //! ([`thp`]): khugepaged collapsing the heap blocks the data thread long
-//! enough to overrun its cycle.
+//! enough to overrun its cycle. `activate` gives that thread a small CPU
+//! clock floor (`uclamp`).
 
 pub mod attach;
 pub mod gate;
@@ -63,6 +64,8 @@ pub mod preroll;
 pub mod spatial;
 pub mod thp;
 pub mod ttl;
+#[cfg(target_os = "linux")]
+pub mod uclamp;
 pub mod voicing;
 
 use core::ffi::{c_char, c_void};
@@ -392,6 +395,9 @@ unsafe extern "C" fn connect_port(handle: *mut c_void, port: u32, data: *mut c_v
 unsafe extern "C" fn activate(handle: *mut c_void) {
     // SAFETY: the host passes the handle `instantiate` returned.
     let instance = unsafe { &mut *handle.cast::<Instance>() };
+    // a floor under the data thread's CPU clock (see uclamp)
+    #[cfg(target_os = "linux")]
+    uclamp::raise_speaker_loop();
     let provided = instance.attach.enter().and_then(|p| p.provided_for(instance.params_crc));
     instance.attach.leave();
     start_stream(instance.unit.as_dyn(), &handoff::SLOT, provided);
