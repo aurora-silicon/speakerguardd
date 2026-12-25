@@ -2072,6 +2072,23 @@ class Sleep(Base):
         # A resume without a hold (a sleep v2 did not see) is fine too
         self.assertEqual(prov.cmd_wake(self.args("wake"), self.p), 0)
 
+    def test_wake_resets_every_unit_the_supervisor_starts(self):
+        """Quick aborted sleeps start the supervisor, and with it each unit it
+        requires, several times in a few seconds: one of them left at its
+        start limit keeps the supervisor down."""
+        with open(os.path.join(HERE, "..", "systemd", "speakerguardd.service")) as f:
+            required = [u for line in f if line.startswith("Requires=") for u in line.strip().split("=", 1)[1].split()]
+        self.assertTrue(required)
+        self.p.root = ""  # the hold's path is already the test root's
+        for unit in ("speakerguardd.service", "speakerguardd-v2.service"):
+            with mock.patch.object(prov.subprocess, "run", return_value=mock.Mock(returncode=0)) as run:
+                self.assertEqual(prov.cmd_wake(self.args("wake", unit=unit), self.p), 0)
+            reset, start = [c.args[0] for c in run.call_args_list]
+            want = {u.replace("speakerguardd", unit.removesuffix(".service"), 1) for u in required} | {unit}
+            self.assertEqual(reset[:2], ["systemctl", "reset-failed"])
+            self.assertEqual(set(reset[2:]), want)
+            self.assertEqual(start, ["systemctl", "start", "--no-block", unit])
+
     def test_session_helper_honours_the_hold(self):
         import importlib.machinery
         import importlib.util
@@ -2080,10 +2097,6 @@ class Sleep(Base):
         ses = importlib.util.module_from_spec(spec)
         loader.exec_module(ses)
         self.assertEqual(ses.SLEEP_HOLD, prov.Paths().hold)
-
-    def test_provision_unit_name(self):
-        self.assertEqual(prov.provision_unit("speakerguardd.service"), "speakerguardd-provision.service")
-        self.assertEqual(prov.provision_unit("speakerguardd-v2.service"), "speakerguardd-v2-provision.service")
 
     def test_helper_amps_needs_a_fresh_report(self):
         self.assertIsNone(prov.helper_amps({}, 0))
