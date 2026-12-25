@@ -1791,6 +1791,75 @@ class MicChain:
             pass
 
 
+def mic_array_conf(chain):
+    """The PipeWire file that goes with a chain file: gen.py's names, in the
+    directory beside the chain's. PipeWire started this watcher from it."""
+    d, name = os.path.split(chain)
+    return os.path.join(os.path.dirname(d), "pipewire", name.replace(".chain.conf", ".conf"))
+
+
+class MicArray:
+    """The raw array's node, which the processed source captures. PipeWire
+    opens the card once, as it starts, and never again. Started before
+    logind let its user at the card (a lingering user's PipeWire starts at
+    boot, others can win the race at login), it runs without the node. It is
+    then created here, once the card can be opened, with the arguments its
+    PipeWire file gives; it lives until PipeWire ends, like the original."""
+
+    def __init__(self, conf, run=subprocess.run, proc_asound="/proc/asound", dev_snd="/dev/snd"):
+        self.run = run
+        self._proc_asound = proc_asound
+        self._dev_snd = dev_snd
+        self.ready = False
+        self.delay = MIC_RESTART_S
+        self.next_try = 0.0
+        try:
+            with open(conf) as f:
+                text = re.sub(r"(?m)^\s*#.*$", "", f.read())
+            self.args = re.search(r"args\s*=\s*\{([^{}]*api\.alsa\.pcm\.source[^{}]*)\}", text).group(1)
+            self.name = re.search(r'node\.name\s*=\s*"([^"]+)"', self.args).group(1)
+            self.card, self.dev = re.search(r'api\.alsa\.path\s*=\s*"hw:CARD=([^,"]+),DEV=(\d+)"', self.args).groups()
+        except (OSError, AttributeError) as e:
+            log(f"mic: no raw array in {conf} ({e}): not looking for it")
+            self.ready = True
+
+    def _accessible(self):
+        try:
+            index = os.readlink(os.path.join(self._proc_asound, self.card)).removeprefix("card")
+        except OSError:
+            return False
+        return all(os.access(os.path.join(self._dev_snd, f), os.R_OK | os.W_OK)
+                   for f in (f"controlC{index}", f"pcmC{index}D{self.dev}c"))
+
+    def _present(self):
+        """Whether PipeWire has the node, None when it does not answer."""
+        try:
+            r = self.run(["pw-dump", "--no-colors", "Node"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5)
+            return any(((o.get("info") or {}).get("props") or {}).get("node.name") == self.name for o in json.loads(r.stdout))
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            return None
+
+    def step(self, now):
+        """True once the node is there. Creates it when it is missing and
+        its card can be opened, again with a growing delay if that fails."""
+        if self.ready or now < self.next_try or not self._accessible():
+            return self.ready
+        present = self._present()
+        if present is False:
+            try:
+                self.run(["pw-cli", "create-node", "adapter", "{" + self.args + " object.linger = true }"],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            present = self._present()
+            log(f"mic: PipeWire started without {self.name}: "
+                + ("created it" if present else f"it cannot be created, trying again in {self.delay:.0f} s"))
+        self.ready = bool(present)
+        self.next_try = now + self.delay
+        self.delay = min(self.delay * 2, MIC_RESTART_MAX_S)
+        return self.ready
+
+
 def mic_want(connected):
     """Whether the chain runs for the jack's reading: not only when it
     reads disconnected (no jack, or an unreadable one, keeps it running)."""
@@ -1808,6 +1877,7 @@ def mic_main(argv):
     signal.pthread_sigmask(signal.SIG_SETMASK, set())
     jack = MicJack(args.card)
     chain = MicChain([args.pipewire, "-c", args.chain])
+    array = MicArray(mic_array_conf(args.chain))
 
     def stop(*_):
         chain.stop()
@@ -1829,14 +1899,15 @@ def mic_main(argv):
                 log(f"mic: {MIC_JACK} {'on' if connected else 'off' if connected is False else 'unreadable'}: "
                     f"the microphone is {'on' if want else 'off'}")
             last = connected
-        due = chain.step(want, time.monotonic())
+        # The chain does not outlive a start without the array it captures
+        due = chain.step(array.step(time.monotonic()) and want, time.monotonic())
         timeout = MIC_POLL_S if jack.events else MIC_POLL_FALLBACK_S
         if jack.fd is None:
             timeout = MIC_POLL_S
         if due is not None:
             timeout = min(timeout, due)
         # a chain that exits wakes the next poll at the latest
-        if chain.proc is not None:
+        if chain.proc is not None or not array.ready:
             timeout = min(timeout, 1.0)
         try:
             ready, _, _ = select.select([jack.fd] if jack.events else [], [], [], timeout)
