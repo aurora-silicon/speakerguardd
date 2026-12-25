@@ -81,6 +81,9 @@ INTERFACE_CTL = "Speaker Protection Interface"
 IF_V2, IF_UNLOCK = "Speaker Protection", "Speaker Volume Unlock"
 V2_UNITS = ("speakerguardd-v2.service", "speakerguardd.service")
 GRANT_WAIT_S = 30
+# How long a boot run waits for v2's own start: after a kernel change its
+# switch test runs first (speakerguardd-switchtest, at most 120 s).
+V2_START_WAIT_S = 150
 # The seat user's audio session stops before the kernel's speaker interface
 # switches and starts after it (speakerguardd-provision session-stop,
 # session-start). A session left running across the switch keeps starting
@@ -1278,6 +1281,17 @@ def _cmd_run(a):
     if switched_here and not getattr(a, "force", False):
         if (mode != "dual" or read_text(store.interface) == "v2\n") \
                 and (getattr(a, "at_boot", False) or v2_owns_speakers(mode, card)):
+            if getattr(a, "at_boot", False) and mode == "dual" and v2_did_not_start():
+                # v2's own units judge every boot, and a new kernel or
+                # package can make them refuse. They try again at the next one.
+                say("switched on record, but speakerguardd v2 did not start in this boot: the speakers stay at the "
+                    "kernel's own limit ('aurora-speaker-upgrade run' switches again)")
+                floor_notice(a, mode, "speaker protection did not start in this boot.",
+                             "The reason: sudo journalctl -b -u 'speakerguardd*'. To try again now: sudo aurora-speaker-upgrade.",
+                             desktop="Speaker protection did not start this time, so the speakers stay muted. To try "
+                             "again, connect to the internet and run this in a terminal: sudo aurora-speaker-upgrade. "
+                             "It checks this Mac without a sound first, and says why if a check fails.")
+                return EXIT_OK
             say(f"nothing to do: speakerguardd v2 owns the speakers with {m.get('aid')} from macOS "
                 f"{m.get('macos_build')} ({state.get('source')})")
             clear_notice(getattr(a, "notice", None))
@@ -1529,6 +1543,26 @@ def v2_owns_speakers(mode, card):
     if systemctl("is-active", "-q", v2_unit()).returncode != 0:
         return False
     return mode != "dual" or interface_get(card) == IF_V2
+
+
+def v2_did_not_start(wait=V2_START_WAIT_S, sleep=time.sleep, clock=time.monotonic):
+    """At boot: v2's supervisor is down with no start under way, although the
+    boot starts it. False when it was switched off by hand, and while
+    provisioning waits for the first login, which starts it."""
+    unit = v2_unit()
+    end = clock() + wait
+    while True:
+        r = systemctl("show", "--property=ActiveState", "--property=Job", unit)
+        props = dict(line.split("=", 1) for line in r.stdout.splitlines() if "=" in line)
+        if r.returncode != 0 or props.get("ActiveState") == "active":
+            return False
+        if props.get("ActiveState") in ("inactive", "failed") and props.get("Job", "") in ("", "0"):
+            break
+        if clock() >= end:
+            return False  # still starting: no answer
+        sleep(1)
+    waits = "result=deferred" in (read_text(os.path.join(STATE_V2, "provision.bind")) or "").splitlines()
+    return not waits and starts_at_boot(unit)
 
 
 def back_to_floor(store, state, mode, card):

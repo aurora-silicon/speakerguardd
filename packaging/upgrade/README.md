@@ -171,7 +171,10 @@ this speaker (switch by hand), a refusal (its reason), or no network yet.
 Where the switch waits for a command by hand (no playback row), the desktop
 says so too: the run leaves a short text in `/run/aurora-speaker-notice`, and
 `speakerguardd-provision graph-user` starts `speakerguardd-session notice`,
-which shows it once per login.
+which shows it once per login. The same two texts come on a Mac that was
+switched before when v2 did not start in this boot (its self-check refused a
+new kernel, for example): v2's own units try again at the next boot, and `run`
+by hand switches again now.
 A switch removes both; `/run` drops them at every reboot.
 
 A boot run waits up to 120 s for the speaker card, because the card's
