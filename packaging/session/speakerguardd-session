@@ -187,6 +187,7 @@ REPLACED_SPEAKER_SINK = re.compile(
     r"|audio_effect\..+-(convolver|macos-dsp)"
     r"|effect_input\..+-convolver"
     r"|sgv2\.(speaker|hold|sense|protect)\..+"
+    r"|sgv2\.preparing"
 )
 
 # ALSA control ioctls (include/uapi/sound/asound.h, 64-bit)
@@ -1941,9 +1942,63 @@ def machine(args):
     return {"card": c["card"], "amps": c["amps"], "sense": c["sense"]}
 
 
+PREPARING_POLL_S = 0.5
+PREPARING_MARKERS = (
+    "/run/speakerguardd-graph/preparing.state",
+    "/run/speakerguardd-graph/retry.state",
+)
+GRAPH_STATE_PATH = "/run/speakerguardd-graph/state"
+
+
+def preparing_wanted(markers=PREPARING_MARKERS, graph_state=GRAPH_STATE_PATH):
+    """True while speaker preparation or retry is pending and no v2 speaker
+    graph has passed yet."""
+    try:
+        with open(graph_state) as f:
+            for line in f:
+                if line.strip() == "result=pass":
+                    return False
+    except OSError:
+        pass
+    return any(os.path.exists(p) for p in markers)
+
+
+def preparing_main(argv):
+    ap = argparse.ArgumentParser(prog="speakerguardd-session preparing-sink")
+    ap.add_argument("--chain", required=True)
+    ap.add_argument("--pipewire", default="pipewire")
+    ap.add_argument("--graph-state", default=GRAPH_STATE_PATH)
+    ap.add_argument("--marker", action="append", default=None)
+    args = ap.parse_args(argv)
+    markers = tuple(args.marker) if args.marker else PREPARING_MARKERS
+    signal.pthread_sigmask(signal.SIG_SETMASK, set())
+    chain = MicChain([args.pipewire, "-c", args.chain])
+
+    def stop(*_):
+        chain.stop()
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    signal.signal(signal.SIGHUP, stop)
+    if not preparing_wanted(markers, args.graph_state):
+        return 0
+    log("preparing-sink: showing 'Speakers are being prepared' while speaker setup finishes")
+    while True:
+        want = preparing_wanted(markers, args.graph_state)
+        due = chain.step(want, time.monotonic())
+        if not want:
+            log("preparing-sink: speaker preparation ended; removing placeholder sink")
+            return 0
+        timeout = PREPARING_POLL_S if due is None else min(PREPARING_POLL_S, due)
+        time.sleep(timeout)
+
+
 def main():
     if sys.argv[1:2] == ["mic"]:
         return mic_main(sys.argv[2:])
+    if sys.argv[1:2] == ["preparing-sink"]:
+        return preparing_main(sys.argv[2:])
     ap = argparse.ArgumentParser()
     ap.add_argument("--machine", required=True)
     ap.add_argument("--selfcheck", default="/var/lib/speakerguardd/selfcheck.json")

@@ -103,18 +103,47 @@ daemon starts), 2 not now (retry), 3 internal error (nothing switched),
 4 (`--at-boot` only) the restore image was not reachable, or seat0's session
 changed during the switch; the unit starts again.
 
-The boot service runs after `multi-user.target` and any scheduled Aurora
-Stage 2 commit. A slow restore image fetch can then finish independently
-of the Stage 2 rollback deadline. The service does not pull in
-`network-online.target` on every boot. Only a run that needs tuning waits
-for the restore image to become reachable.
+The boot service starts as soon as local filesystems and sound are up
+(`DefaultDependencies=no`, `After=basic.target local-fs.target sound.target network.target`),
+running in parallel with the first-run setup screen without blocking
+`multi-user.target` or `aurora-stage2-commit.service`. The service does not
+pull in `network-online.target` on every boot. Only a run that needs tuning
+waits for the restore image to become reachable.
+
+During a desktop first-boot setup (`gnome-initial-setup`, `plasma-setup`),
+provisioning admits the active setup session on `seat0` so the restore image
+fetch, compilation, silent self-check, graph generation, interface switch,
+and live pilot verification complete during setup; when the new user logs in,
+`handover` moves ownership before their PipeWire starts so their audio
+session starts once with the finished speaker graph and never restarts. If
+the user finishes setup while an online first-boot switch is still running,
+`speakerguardd-graph.service` and `speakerguardd-ready.service` wait up to
+30 s (`Preparing speakers...`) so speakers are owned by speakerguardd v2 and
+set as the default output before the desktop is shown.
+
+Real-time priority for PipeWire's speaker loop (`sgv2-speakers`), WirePlumber,
+and `speakerguardd-session` is granted directly via systemd resource limits
+(`user@.service.d/50-speakerguardd-rt.conf` ceiling `LimitRTPRIO=0:20`,
+`LimitNICE=20:-11`, and `LimitRTPRIO=20`, `LimitNICE=-11`, `LimitRTTIME=200ms`
+on `pipewire.service`, `wireplumber.service`, and `speakerguardd-session.service`),
+avoiding dependence on `rtkit-daemon`'s D-Bus burst limit.
 
 Once v2 runs, the whole self-check runs again with silent streams. If only
 its audio graph step refuses (a login's load can stall the graph), it runs a
-second time after 10 s. If that fails too, or could not play its streams (the
-user logged out), nothing is switched, and it is "not now" and not a refusal:
-none is recorded, and a boot run leaves a login notice. The same holds for
-the graph step of the self-check before v2 starts.
+second time after 10 s (or, if a host without `RLIMIT_RTPRIO` hit
+`SCHED_OTHER`, after waiting past rtkit's 20 s burst window, probing rtkit,
+and restarting the audio session once). If that fails too, or could not play
+its streams (the user logged out), nothing is switched, and it is "not now"
+and not a refusal: none is recorded, and a boot run leaves a login notice and
+arms a same-session retry timer at 30 s, 1, 2, 5, and 10 minutes.
+
+While speakers are pending or retrying in the current session (for example on
+an offline first boot before Wi-Fi is joined), a silent PipeWire placeholder
+sink (`sgv2.preparing`, `"Speakers are being prepared"`) is shown so desktop
+volume keys report `"Speakers are being prepared"` rather than unplugged
+`"External Headphones"`; plugged-in headphones still take priority, and the
+placeholder disappears automatically once speakerguardd v2 takes over or
+retries stop.
 
 At boot (`aurora-speaker-upgrade.service`, `run --at-boot`), a refusal is
 recorded in `/var/lib/aurora-speaker-upgrade/refused.json` and not tried

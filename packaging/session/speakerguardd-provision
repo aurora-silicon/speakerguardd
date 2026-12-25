@@ -234,6 +234,10 @@ class Paths:
         self.spatial_published = os.path.join(self.run_dir, "spatial.bin")
         self.spatial_graph = os.path.join(self.graph, "spatial")
         self.spatial_state = os.path.join(self.spatial_graph, "state")
+        # Silent placeholder sink shown while speakers are being prepared
+        self.preparing_dir = os.path.join(self.graph, "preparing")
+        self.upgrade_preparing = os.path.join(self.graph, "preparing.state")
+        self.upgrade_retry = os.path.join(self.graph, "retry.state")
         self.sleep = r("/run/speakerguardd-sleep")
         self.hold = os.path.join(self.sleep, "hold")
         self.proc_asound = r("/proc/asound")
@@ -532,14 +536,17 @@ def seat0_user(rng):
 
 
 def seat0_greeter():
-    """The user of the display manager's greeter when that is seat0's active
-    session, or None. logind's session class says so, whatever the display
-    manager and its user are called (and GDM's is a dynamic user, outside the
-    regular range and without a login shell)."""
+    """The user of the display manager's greeter or first-boot setup session
+    when that is seat0's active session, or None. logind's session class
+    marks greeters (gdm-greeter, gnome-initial-setup, sddm), and Plasma Setup
+    runs as the dedicated non-root system user `plasma-setup`."""
     info = _seat0_active_session()
-    if info is None or info[1] != "greeter":
+    if info is None:
         return None
-    pw = by_name(info[0])
+    name, cls, _ = info
+    if cls != "greeter" and not (cls == "user" and name == "plasma-setup"):
+        return None
+    pw = by_name(name)
     return pw.pw_name if pw is not None and pw.pw_uid != 0 else None
 
 
@@ -571,7 +578,8 @@ def autologin_user(etc="/etc"):
         en = c.get("daemon", "AutomaticLoginEnable", fallback="").strip().lower()
         if en in ("true", "1", "yes") and c.get("daemon", "AutomaticLogin", fallback="").strip():
             return c.get("daemon", "AutomaticLogin").strip()
-    c = ini([f"{etc}/sddm.conf", *sorted(glob.glob(f"{etc}/sddm.conf.d/*.conf"))])
+    c = ini([f"{etc}/sddm.conf", *sorted(glob.glob(f"{etc}/sddm.conf.d/*.conf")),
+             f"{etc}/plasmalogin.conf", *sorted(glob.glob(f"{etc}/plasmalogin.conf.d/*.conf"))])
     if c and c.get("Autologin", "User", fallback="").strip():
         return c.get("Autologin", "User").strip()
     c = ini([f"{etc}/lightdm/lightdm.conf", *sorted(glob.glob(f"{etc}/lightdm/lightdm.conf.d/*.conf"))])
@@ -614,6 +622,9 @@ def resolve_seat_user(p, override, rng=None, etc="/etc"):
     users = regular_users(rng)
     if len(users) == 1:
         return users[0], "only regular user"
+    setup = seat0_greeter()
+    if setup:
+        return setup, "greeter"
     raise NoSeatUser(
         f"no seat user: {len(users)} regular users ({', '.join(users) or 'none'}) and nobody has logged in on seat0 "
         f"yet; the first login there provisions speakerguardd (or set SGV2_SEAT_USER=<name> in {p.override})"
@@ -812,7 +823,9 @@ def run_speakers(args, p):
             if how not in ("provision.conf", "seat0") and (greeter := seat0_greeter()):
                 # The login screen hosts the graph now (a resume there, for one)
                 user, how = greeter, "greeter"
-            pw = pwd.getpwnam(user)
+            pw = by_name(user)
+            if pw is None:
+                raise Failed(f"seat user {user!r} disappeared")
             rec.update(seat_user=user, seat_how=how)
             write_conf(p, conf_text(rec, key, user, pw.pw_uid, card, devices["speaker_dev"], p, src))
             if how == "seat0":
@@ -1759,6 +1772,80 @@ def wait_switch_test(p, limit):
 
 
 HANDOVER_WAIT_S = 5.0
+PREPARING_WAIT_S = 30.0
+
+
+def _pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def read_preparing(p):
+    """Read /run/aurora-speaker-upgrade/preparing when its writer PID is
+    still alive; None otherwise."""
+    kv = read_kv(p.upgrade_preparing)
+    if not kv:
+        return None
+    try:
+        pid = int(kv.get("pid", ""))
+    except ValueError:
+        return None
+    if pid <= 0 or not _pid_alive(pid):
+        return None
+    return kv
+
+
+def preparing_pending(p):
+    """True while aurora-speaker-upgrade is actively preparing or has a
+    same-session retry scheduled."""
+    return read_preparing(p) is not None or os.path.exists(p.upgrade_retry)
+
+
+def _is_regular_uid(uid, etc="/etc"):
+    lo, hi = uid_range(os.path.join(etc, "login.defs"))
+    return lo <= uid <= hi
+
+
+def wait_preparing(p, limit=PREPARING_WAIT_S, etc="/etc"):
+    """In a regular user's session, before PipeWire starts: if
+    aurora-speaker-upgrade is actively running its first-boot preparation
+    (fetch/compile/selfcheck or verifying on the setup wizard), wait up to
+    `limit` s so PipeWire can start ONCE on the finished graph instead of
+    starting without it and being restarted later. Never waits once the
+    upgrade is waiting for this user's own PipeWire (stage=need-session or
+    verify-user), avoiding any deadlock."""
+    uid = os.getuid()
+    if limit <= 0 or not _is_regular_uid(uid, etc):
+        return
+    if read_kv(p.graph_state).get("result") == "pass" and read_kv(p.conf).get("SGV2_UID") == str(uid):
+        return
+    st = read_preparing(p)
+    if st is None:
+        return
+    if st.get("stage") in ("need-session", "verify-user") and st.get("uid") == str(uid):
+        return
+    log("speaker protection is being prepared at first boot: holding PipeWire briefly so it starts with the speaker graph")
+    t0 = time.monotonic()
+    while True:
+        st = read_preparing(p)
+        if st is None:
+            log(f"speaker preparation finished ({time.monotonic() - t0:.1f} s)")
+            return
+        if read_kv(p.graph_state).get("result") == "pass" and read_kv(p.conf).get("SGV2_UID") == str(uid):
+            log(f"speaker graph ready for this session's PipeWire ({time.monotonic() - t0:.1f} s)")
+            return
+        if st.get("stage") in ("need-session", "verify-user") and st.get("uid") == str(uid):
+            log(f"speaker graph ready for this session's PipeWire ({time.monotonic() - t0:.1f} s)")
+            return
+        if time.monotonic() - t0 >= limit:
+            log(f"speaker preparation still running after {limit:.0f} s: starting PipeWire now")
+            return
+        time.sleep(0.1)
 
 
 def late_session(uid):
@@ -1859,6 +1946,7 @@ def cmd_graph_user(args, p):
     # timeout. The drop-in that runs it outlives a package downgrade, so it
     # has no option of its own for this.
     if args.switch_test_wait > 0:
+        wait_preparing(p, etc=getattr(args, "etc", "/etc"))
         wait_handover(p)
     migrate_speaker_default()
     conf = read_kv(p.conf)
@@ -1882,6 +1970,7 @@ def cmd_graph_user(args, p):
     prefixes = tuple({os.path.join(p.graph, ""), os.path.join(os.path.realpath(p.graph), "")})
     raw_prefixes = tuple({os.path.join(p.raw, ""), os.path.join(os.path.realpath(p.raw), "")})
     mic_prefixes = tuple({os.path.join(p.mic, ""), os.path.join(os.path.realpath(p.mic), "")})
+    prep_prefixes = tuple({os.path.join(p.preparing_dir, ""), os.path.join(os.path.realpath(p.preparing_dir), "")})
     dirs = user_conf_dirs()
     # Link the WirePlumber raw-PCM rules before the speaker graph so a seat
     # user with an unwritable wireplumber.conf.d, a conflicting file at the
@@ -1927,6 +2016,10 @@ def cmd_graph_user(args, p):
             log("raw-PCM WirePlumber rule source is unavailable: skipping speaker graph for this session")
         else:
             log("raw-PCM WirePlumber rule could not be linked: skipping speaker graph for this session")
+    elif preparing_pending(p) and _is_regular_uid(os.getuid(), getattr(args, "etc", "/etc")):
+        prep_conf = os.path.join(p.preparing_dir, gen.PREPARING_PIPEWIRE)
+        if os.path.isfile(prep_conf) and os.access(prep_conf, os.R_OK):
+            want[("pipewire", gen.PREPARING_PIPEWIRE)] = prep_conf
     # The built-in microphone's graph, whatever the speakers' state: both of
     # its files for the user it is provisioned for, or neither
     mic = mic_ready(p, os.getuid())
@@ -1948,7 +2041,8 @@ def cmd_graph_user(args, p):
                     unlink(path)
                 except OSError as e:
                     log(f"cannot remove {path} ({e}): leaving it")
-                    if not target.startswith(raw_prefixes) and not target.startswith(mic_prefixes):
+                    if (not target.startswith(raw_prefixes) and not target.startswith(mic_prefixes)
+                            and not target.startswith(prep_prefixes)):
                         speaker_link_left = True
                 else:
                     log(f"removed {path}")
@@ -2084,20 +2178,26 @@ def upgrade_seat_pending(path=None):
     return stat.S_ISREG(st.st_mode) and st.st_uid in (0, os.geteuid())
 
 
-def upgrade_switches_for(user, unit, path=None):
-    """True while `unit` (aurora-speaker-upgrade's boot unit) runs and its
-    marker names `user` as the one it switches for. The marker alone is not
-    enough: a run that was killed leaves it behind. Waiting for its next
-    start (auto-restart) is not running."""
+def upgrade_switches_for(user, unit, path=None, preparing=None):
+    """True while `unit` (aurora-speaker-upgrade's boot unit) runs and either
+    its marker names `user` as the one it switches for or it is still in its
+    user-independent restore-image fetch (killing a running download on a
+    seat change would waste the download; once fetched it switches for the
+    new seat user directly). Waiting for its next start (auto-restart) is not
+    running."""
     try:
-        with open(path or SEAT_PENDING) as f:
-            if f"switching={user}" not in f.read().splitlines():
-                return False
         r = subprocess.run(["systemctl", "show", "--property=SubState", "--value", unit],
                            capture_output=True, text=True, timeout=10)
+        if r.stdout.strip() not in ("start", "running"):
+            return False
+        if preparing:
+            kv = read_kv(preparing)
+            if kv.get("stage") == "fetch":
+                return True
+        with open(path or SEAT_PENDING) as f:
+            return f"switching={user}" in f.read().splitlines()
     except (OSError, UnicodeError, subprocess.TimeoutExpired):
         return False
-    return r.stdout.strip() == "start"
 
 
 SEAT_ACL_WAIT_S = 2.0
@@ -2596,20 +2696,19 @@ def seat_round(args, p):
         return False
     if user:
         write_atomic(p.seat_last, user + "\n")
-        if upgrade_seat_pending(getattr(args, "seat_pending", None)):
-            unit = getattr(args, "upgrade_unit", UPGRADE_UNIT)
-            if not starts_at_boot(unit):
-                log(f"{user} is on seat0; nothing starts {unit} (not enabled, not wanted, or masked), so not retrying it")
-                return False
-            if upgrade_switches_for(user, unit, getattr(args, "seat_pending", None)):
-                # The first-run wizard's session ends seconds after the login.
-                # A restart would stop the user's audio session again, and
-                # rtkit refuses PipeWire real-time priority after a few.
-                log(f"{unit} already runs for {user}: left alone")
-                return False
-            log(f"{user} is on seat0 now and {unit} waited for a seat user: restarting {unit}")
-            subprocess.run(["systemctl", "restart", "--no-block", unit])
-            return None
+    if upgrade_seat_pending(getattr(args, "seat_pending", None)):
+        unit = getattr(args, "upgrade_unit", UPGRADE_UNIT)
+        if not starts_at_boot(unit):
+            log(f"{host} is on seat0; nothing starts {unit} (not enabled, not wanted, or masked), so not retrying it")
+            return False
+        if upgrade_switches_for(host, unit, getattr(args, "seat_pending", None), p.upgrade_preparing):
+            # The first-run wizard's session ends seconds after the login, or
+            # the restore-image download is still in flight: leave it alone.
+            log(f"{unit} already runs for {host}: left alone")
+            return False
+        log(f"{host} is on seat0 now and {unit} waited for a seat user: restarting {unit}")
+        subprocess.run(["systemctl", "restart", "--no-block", unit])
+        return None
     conf = read_kv(p.conf)
     provisioned = conf.get("SGV2_USER")
     pw = by_name(host)
@@ -2779,6 +2878,74 @@ def cmd_session_start(args, p):
     return 1 if down else 0
 
 
+def cmd_preparing_on(args, p):
+    """Write the silent 'Speakers are being prepared' placeholder sink files
+    under /run/speakerguardd-graph/preparing so sessions started before v2 is
+    ready show that status instead of unplugged External Headphones."""
+    import gen
+
+    os.makedirs(p.graph, mode=0o755, exist_ok=True)
+    os.chmod(p.graph, 0o755)
+    os.makedirs(p.preparing_dir, mode=0o755, exist_ok=True)
+    os.chmod(p.preparing_dir, 0o755)
+    chain = os.path.join(p.preparing_dir, gen.PREPARING_CHAIN)
+    conf = os.path.join(p.preparing_dir, gen.PREPARING_PIPEWIRE)
+    write_atomic(chain, gen.preparing_chain_conf(), mode=0o644)
+    write_atomic(conf, gen.preparing_pipewire_conf(helper=os.path.join(HERE, "speakerguardd-session"),
+                                                   chain=chain), mode=0o644)
+    return 0
+
+
+def cmd_preparing_off(args, p):
+    """Remove the placeholder sink files once speaker setup succeeded or
+    stopped retrying."""
+    import gen
+
+    for name in (gen.PREPARING_PIPEWIRE, gen.PREPARING_CHAIN):
+        unlink(os.path.join(p.preparing_dir, name))
+    return 0
+
+
+def cmd_wait_ready(args, p):
+    """User-session pre-desktop wait (speakerguardd-ready.service): only for
+    a regular user while aurora-speaker-upgrade is actively preparing on an
+    online first boot, bounded at --timeout (30 s). Never delays greeters or
+    setup wizards, and never fails login."""
+    uid = os.getuid()
+    if not _is_regular_uid(uid, args.etc):
+        return 0
+    limit = max(0.0, float(args.timeout))
+    t0 = time.monotonic()
+    announced = False
+    while True:
+        if read_preparing(p) is None:
+            break
+        if not announced:
+            log("Preparing speakers...")
+            announced = True
+        if time.monotonic() - t0 >= limit:
+            log(f"speaker preparation still running after {limit:.0f} s: continuing to desktop")
+            return 0
+        time.sleep(0.1)
+    # If the switch succeeded for this user, give WirePlumber/session helper a
+    # brief moment (up to 2 s) so sgv2.voicing.<m> is already the default sink
+    # when the desktop paints.
+    conf = read_kv(p.conf)
+    if read_kv(p.graph_state).get("result") == "pass" and conf.get("SGV2_UID") == str(uid) and conf.get("SGV2_MACHINE"):
+        voicing = f"sgv2.voicing.{conf['SGV2_MACHINE']}"
+        end = min(t0 + limit, time.monotonic() + 2.0)
+        while time.monotonic() < end:
+            try:
+                r = subprocess.run(["pw-metadata", "-n", "default", "0", "default.audio.sink"],
+                                   capture_output=True, text=True, timeout=2)
+                if voicing in r.stdout:
+                    break
+            except (OSError, subprocess.TimeoutExpired):
+                break
+            time.sleep(0.1)
+    return 0
+
+
 def cmd_status(args, p):
     for path in (p.report, p.selfcheck_json, p.mic_report):
         try:
@@ -2792,7 +2959,8 @@ def cmd_status(args, p):
 def main():
     ap = argparse.ArgumentParser(prog="speakerguardd-provision")
     ap.add_argument("cmd", choices=["run", "mic", "activate", "deactivate", "seat", "graph-user", "is-seat", "sleep", "wake", "status",
-                                    "session-stop", "session-start"])
+                                    "session-stop", "session-start", "preparing-on", "preparing-off", "wait-ready"])
+    ap.add_argument("--timeout", type=float, default=PREPARING_WAIT_S, help="wait-ready: max seconds to wait for first-boot speaker setup")
     ap.add_argument("--bundle", help="the tuning source (default: the installer's bundle)")
     ap.add_argument("--force", action="store_true", help="compile even if the blob is bound")
     ap.add_argument("--unit", default="speakerguardd.service", help="the supervisor's unit (seat, sleep, wake)")
@@ -2817,7 +2985,9 @@ def main():
     p = Paths(args.root)
     return {"run": cmd_run, "mic": cmd_mic, "activate": cmd_activate, "deactivate": cmd_deactivate, "seat": cmd_seat, "graph-user": cmd_graph_user,
             "is-seat": cmd_is_seat, "sleep": cmd_sleep, "wake": cmd_wake, "status": cmd_status,
-            "session-stop": cmd_session_stop, "session-start": cmd_session_start}[args.cmd](args, p)
+            "session-stop": cmd_session_stop, "session-start": cmd_session_start,
+            "preparing-on": cmd_preparing_on, "preparing-off": cmd_preparing_off,
+            "wait-ready": cmd_wait_ready}[args.cmd](args, p)
 
 
 if __name__ == "__main__":
