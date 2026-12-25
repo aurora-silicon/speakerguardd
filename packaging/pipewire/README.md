@@ -136,6 +136,11 @@ with an independent reference with verified headroom. Reducing the level
 of already clipped samples cannot recover them. Zero endpoints alone
 cannot rule out earlier saturation or establish speaker distortion.
 
+**Late access.** PipeWire opens the array once, as it starts. When its user
+may not open the card yet (a lingering user's PipeWire starts at boot,
+before the login), the watcher creates the same node as soon as the card
+can be opened, and starts the chain after it.
+
 **The lid.** The watcher runs the chain only while the card's
 `Internal Mic Jack` (the card-interface control the kernel drives from the
 lid switch, and the one UCM's `JackControl` names for the distribution's

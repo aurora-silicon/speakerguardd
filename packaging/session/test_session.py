@@ -2849,6 +2849,93 @@ class MicJackFollow(unittest.TestCase):
         self.assertEqual(__import__("struct").calcsize(sgs._ID_FMT), sgs._ID_SIZE)
 
 
+class MicArrayNode(unittest.TestCase):
+    """PipeWire opens the microphone's card once, as it starts. When its user
+    could not open the card yet, the watcher creates the node later
+    (asahi-audio#79)."""
+
+    PIPEWIRE = os.path.join(HERE, "..", "pipewire")
+
+    def setUp(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.proc, self.dev = os.path.join(td.name, "asound"), os.path.join(td.name, "snd")
+        os.mkdir(self.proc)
+        os.mkdir(self.dev)
+        os.symlink("card3", os.path.join(self.proc, "AppleJ316Mic"))
+        self.nodes, self.created, self.works, self.answers = [], [], True, True
+        real_log, self.logs = sgs.log, []
+        sgs.log = lambda *a: self.logs.append(" ".join(map(str, a)))
+        self.addCleanup(setattr, sgs, "log", real_log)
+        self.array = sgs.MicArray(os.path.join(self.PIPEWIRE, "sgv2-mic-j316.conf"), run=self.run_tool,
+                                  proc_asound=self.proc, dev_snd=self.dev)
+
+    def run_tool(self, argv, **kw):
+        if argv[0] == "pw-cli":
+            self.assertEqual(argv[1:3], ["create-node", "adapter"])
+            self.created.append(argv[3])
+            if self.works:
+                self.nodes.append("sgv2.mic.raw.j316")
+            return None
+        out = json.dumps([{"info": {"props": {"node.name": n}}} for n in self.nodes]) if self.answers else ""
+        return sgs.subprocess.CompletedProcess(argv, 0, out, "")
+
+    def grant(self, *names):
+        for n in names:
+            open(os.path.join(self.dev, n), "w").close()
+
+    def test_a_missing_node_is_created_once_its_card_can_be_opened(self):
+        self.assertFalse(self.array.step(0.0))
+        # logind sets the access device by device
+        self.grant("controlC3")
+        self.assertFalse(self.array.step(1.0))
+        self.assertEqual(self.created, [])
+        self.grant("pcmC3D0c")
+        self.assertTrue(self.array.step(2.0))
+        self.assertTrue(self.array.step(3.0))
+        self.assertEqual(len(self.created), 1)
+        for want in ('node.name              = "sgv2.mic.raw.j316"', "factory.name           = api.alsa.pcm.source",
+                     "object.linger = true"):
+            self.assertIn(want, self.created[0])
+        self.assertNotIn("#", self.created[0])
+
+    def test_a_node_that_is_there_is_left_alone(self):
+        self.grant("controlC3", "pcmC3D0c")
+        self.nodes.append("sgv2.mic.raw.j316")
+        self.assertTrue(self.array.step(0.0))
+        self.assertEqual((self.created, self.logs), ([], []))
+
+    def test_nothing_is_created_while_pipewire_does_not_answer(self):
+        self.grant("controlC3", "pcmC3D0c")
+        self.answers = False
+        self.assertFalse(self.array.step(0.0))
+        self.assertEqual(self.created, [])
+        self.answers = True
+        self.assertTrue(self.array.step(1.0))
+
+    def test_a_node_that_cannot_be_created_is_tried_again_with_a_growing_delay(self):
+        self.grant("controlC3", "pcmC3D0c")
+        self.works = False
+        tries = []
+        for t in range(100):
+            n = len(self.created)
+            self.assertFalse(self.array.step(float(t)))
+            if len(self.created) > n:
+                tries.append(t)
+        self.assertEqual(tries, [0, 1, 3, 7, 15, 31, 61, 91])
+
+    def test_every_packaged_microphone_has_its_array(self):
+        chains = [f for f in os.listdir(self.PIPEWIRE) if f.startswith("sgv2-mic-") and f.endswith(".chain.conf")]
+        self.assertTrue(chains)
+        for f in chains:
+            array = sgs.MicArray(sgs.mic_array_conf(os.path.join(self.PIPEWIRE, "..", "chain", f)))
+            self.assertFalse(array.ready, f)
+            self.assertEqual(array.name, "sgv2.mic.raw." + f.split("-")[2].split(".")[0])
+
+    def test_without_the_file_the_chain_runs_as_before(self):
+        self.assertTrue(sgs.MicArray("/nonexistent/sgv2-mic-j316.conf").step(0.0))
+
+
 class CardAccess(unittest.TestCase):
     """Card tolerates pre-seat EACCES/ENOENT on /dev/snd/controlC* instead of
     crashing into systemd's start limit, stays fail-closed (granted=False)
