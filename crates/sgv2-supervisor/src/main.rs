@@ -68,6 +68,7 @@ mod linux {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::Arc;
 
+    use sgv2_lv2::cpus::prefer_efficiency_cores;
     use sgv2_lv2::page::{EnginePage, LAYOUT, MAGIC, PAGE_BYTES};
     use sgv2_supervisor::kernel::{Kernel, KernelError, Macaudio};
     use sgv2_supervisor::lease::{LapseCause, LapseWitness, Observation, Regrant};
@@ -325,7 +326,7 @@ mod linux {
                 eprintln!("PCM reader: SCHED_FIFO unavailable; normal priority");
             }
             no_frequency_floor();
-            prefer_efficiency_cores();
+            prefer_efficiency_cores(0, 0);
             let paths: Vec<String> = (0..subs).map(|s| format!("{dir}/sub{s}/status")).collect();
             let mut buf = String::with_capacity(1024);
             let mut tbuf = String::with_capacity(2048);
@@ -374,7 +375,7 @@ mod linux {
                 eprintln!("helper checker: SCHED_FIFO unavailable; normal priority");
             }
             no_frequency_floor();
-            prefer_efficiency_cores();
+            prefer_efficiency_cores(0, 0);
             let mut hbuf = String::with_capacity(1024);
             loop {
                 let started = now_ns();
@@ -955,87 +956,6 @@ mod linux {
         unsafe { libc::syscall(libc::SYS_sched_setattr, 0, &attr as *const SchedAttr, 0u32) };
     }
 
-    /// Pick efficiency CPUs (`capacity < max_capacity`) within `allowed` on a
-    /// heterogeneous SoC. Returns `None` on homogeneous systems, when capacity
-    /// data is missing, or when fewer than two efficiency CPUs are allowed so
-    /// RT threads never serialize onto a single core.
-    fn select_efficiency_cpus(capacities: &[(usize, u32)], allowed: &[usize]) -> Option<Vec<usize>> {
-        let mut eligible: Vec<(usize, u32)> =
-            capacities.iter().copied().filter(|&(cpu, cap)| cap > 0 && allowed.contains(&cpu)).collect();
-        if eligible.len() < 2 {
-            return None;
-        }
-        let min_cap = eligible.iter().map(|&(_, cap)| cap).min()?;
-        let max_cap = eligible.iter().map(|&(_, cap)| cap).max()?;
-        if min_cap >= max_cap {
-            return None;
-        }
-        eligible.retain(|&(_, cap)| cap < max_cap);
-        if eligible.len() < 2 {
-            return None;
-        }
-        eligible.sort_unstable_by_key(|&(cpu, _)| cpu);
-        eligible.dedup_by_key(|&mut (cpu, _)| cpu);
-        (eligible.len() >= 2).then(|| eligible.into_iter().map(|(cpu, _)| cpu).collect())
-    }
-
-    /// Read `(cpu_id, cpu_capacity)` pairs from `cpu_root` (`/sys/devices/system/cpu`).
-    fn read_cpu_capacities(cpu_root: &Path) -> Vec<(usize, u32)> {
-        let Ok(entries) = std::fs::read_dir(cpu_root) else {
-            return Vec::new();
-        };
-        let mut out = Vec::new();
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else { continue };
-            let Some(id_str) = name.strip_prefix("cpu") else { continue };
-            let Ok(cpu) = id_str.parse::<usize>() else { continue };
-            let cap_path = entry.path().join("cpu_capacity");
-            let Ok(text) = std::fs::read_to_string(cap_path) else { continue };
-            if let Ok(cap) = text.trim().parse::<u32>() {
-                out.push((cpu, cap));
-            }
-        }
-        out
-    }
-
-    /// Keep lightweight RT supervisor/poller threads on efficiency cores when
-    /// running on a heterogeneous SoC (e.g. Apple Silicon). Without this,
-    /// `SCHED_FIFO` spreads the pollers across idle performance clusters,
-    /// waking every P-cluster up to 1,000 times/s during playback. Failure or
-    /// homogeneous topologies are harmlessly ignored.
-    fn prefer_efficiency_cores() {
-        // SAFETY: `cpu_set_t` is plain old data; `sched_getaffinity` writes it.
-        let mut current: libc::cpu_set_t = unsafe { core::mem::zeroed() };
-        let set_size = core::mem::size_of::<libc::cpu_set_t>();
-        // SAFETY: valid pointer and size for this thread's affinity mask.
-        if unsafe { libc::sched_getaffinity(0, set_size, &mut current) } != 0 {
-            return;
-        }
-        let max_cpus = (libc::CPU_SETSIZE as usize).min(set_size * 8);
-        let mut allowed = Vec::new();
-        for cpu in 0..max_cpus {
-            // SAFETY: `cpu < CPU_SETSIZE` and `current` was initialised above.
-            if unsafe { libc::CPU_ISSET(cpu, &current) } {
-                allowed.push(cpu);
-            }
-        }
-        let capacities = read_cpu_capacities(Path::new("/sys/devices/system/cpu"));
-        let Some(ecpus) = select_efficiency_cpus(&capacities, &allowed) else {
-            return;
-        };
-        // SAFETY: zero-initialised `cpu_set_t` filled with validated CPU indices.
-        let mut next: libc::cpu_set_t = unsafe { core::mem::zeroed() };
-        for cpu in ecpus {
-            if cpu < max_cpus {
-                // SAFETY: `cpu < CPU_SETSIZE`.
-                unsafe { libc::CPU_SET(cpu, &mut next) };
-            }
-        }
-        // SAFETY: setting this thread's own affinity to a subset of its current mask.
-        unsafe { libc::sched_setaffinity(0, set_size, &next) };
-    }
-
     fn sleep_until(t: u64) {
         let ts = libc::timespec { tv_sec: (t / 1_000_000_000) as i64, tv_nsec: (t % 1_000_000_000) as i64 };
         // SAFETY: valid timespec; absolute monotonic deadline.
@@ -1524,7 +1444,7 @@ mod linux {
             }
         }
         no_frequency_floor();
-        prefer_efficiency_cores();
+        prefer_efficiency_cores(0, 0);
         let mut engine = Page(page);
         let mut pcm_view = PcmLatest(snapshot);
         let mut session = Session::new(session_path, live);
@@ -2104,46 +2024,6 @@ mod linux {
             assert_eq!(adjust_deadline(far, now, true, true, false), now);
             // Waking for demand always schedules WAKE_TICK_NS (2 ms).
             assert_eq!(adjust_deadline(far, now, false, true, true), now + pace::WAKE_TICK_NS);
-        }
-
-        #[test]
-        fn select_efficiency_cpus_picks_e_cores_only_on_heterogeneous_topologies() {
-            // M4 Max-like 14-core layout: 4 E-cores (1..4 @ 383), 10 P-cores (@ 1024).
-            let m4max: Vec<(usize, u32)> =
-                (0..14).map(|c| (c, if (1..=4).contains(&c) { 383 } else { 1024 })).collect();
-            let all: Vec<usize> = (0..14).collect();
-            assert_eq!(select_efficiency_cpus(&m4max, &all), Some(vec![1, 2, 3, 4]));
-
-            // Respects operator affinity subset; refuses to pin to a single E-core.
-            assert_eq!(select_efficiency_cpus(&m4max, &[0, 2, 4, 9]), Some(vec![2, 4]));
-            assert_eq!(select_efficiency_cpus(&m4max, &[0, 2, 9]), None);
-
-            // Homogeneous CPU topology (all equal capacity) -> no-op.
-            let homog: Vec<(usize, u32)> = (0..8).map(|c| (c, 1024)).collect();
-            assert_eq!(select_efficiency_cpus(&homog, &(0..8).collect::<Vec<_>>()), None);
-
-            // Empty / zero capacities -> no-op.
-            assert_eq!(select_efficiency_cpus(&[], &all), None);
-            assert_eq!(select_efficiency_cpus(&[(0, 0), (1, 0), (2, 1024)], &all), None);
-        }
-
-        #[test]
-        fn read_cpu_capacities_parses_sysfs_layout() {
-            let base = std::env::temp_dir().join(format!("sgv2-cpucap-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&base);
-            for (name, cap) in
-                [("cpu0", Some("1024\n")), ("cpu1", Some("383\n")), ("cpu2", Some("383\n")), ("cpufreq", None)]
-            {
-                let d = base.join(name);
-                std::fs::create_dir_all(&d).unwrap();
-                if let Some(val) = cap {
-                    std::fs::write(d.join("cpu_capacity"), val).unwrap();
-                }
-            }
-            let mut caps = read_cpu_capacities(&base);
-            caps.sort_unstable();
-            assert_eq!(caps, vec![(0, 1024), (1, 383), (2, 383)]);
-            let _ = std::fs::remove_dir_all(&base);
         }
     }
 }
