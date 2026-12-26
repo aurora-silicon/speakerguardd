@@ -32,11 +32,13 @@
 //!   older than `PCM_SNAPSHOT_MAX_NS` is no proof. When the reader sees the
 //!   PCM go to XRUN, paused, suspended, unreadable or a new owner, it wakes
 //!   the loop for an extra tick at once (an eventfd), so a paused or
-//!   suspended stream or a new owner is released within the reader's 1 ms
-//!   poll instead of at the next 10 ms tick (B2 measured 11.7 ms from XRUN
-//!   to release, 31.0 ms to the floor, on 0d7ee6c). An XRUN is now held
-//!   for the sink's recovery, up to the heartbeat bound and a short grace
-//!   (see `observe`).
+//!   suspended stream or a new owner is released at once instead of at the
+//!   next 10 ms tick (B2 measured 11.7 ms from XRUN to release, 31.0 ms to
+//!   the floor, on 0d7ee6c). The kernel tells the reader when the stream
+//!   starts or stops (see `pcm_events`); between events it reads every
+//!   `PCM_WATCHED_POLL_NS`, or every millisecond where there are none. An
+//!   XRUN is now held for the sink's recovery, up to the heartbeat bound
+//!   and a short grace (see `observe`).
 //! - With nothing playing (no grant, no demand) for half a second it goes
 //!   idle (see `pace`): the pollers read every second and the loop ticks
 //!   every 250 ms or when the helper renames a new report into place. A demand
@@ -77,6 +79,7 @@ mod linux {
         speaker_pcm_problem, EngineState, EngineView, Observer, PcmInfo, PcmState, PcmView, SessionReport, SessionView,
     };
     use sgv2_supervisor::pace::{self, Change, Pace, ReadyNote, Spell};
+    use sgv2_supervisor::pcm_events::{PcmEvents, Woke};
     use sgv2_supervisor::selfcheck;
     use sgv2_supervisor::supervise::{Corrected, Event, Expect, Fatal, Supervisor};
 
@@ -91,8 +94,14 @@ mod linux {
     const AMPS_SETTLE_FRAMES: u64 = 1024;
     const EX_CONFIG: i32 = 78;
     const EX_UNAVAILABLE: i32 = 69;
-    /// The PCM reader's period.
+    /// The PCM reader's period without the kernel's stream events, and the
+    /// least time between the reads events ask for: a program that starts and
+    /// stops the PCM in a loop costs no more than this poll.
     const PCM_POLL_NS: u64 = 1_000_000;
+    /// The PCM reader's period with them. Every start, stop, underrun, pause
+    /// and suspend is read as it happens, so this only keeps the snapshot
+    /// young enough for the loop's next tick, with one read to spare.
+    const PCM_WATCHED_POLL_NS: u64 = TICK_NS / 2;
     /// The helper checker's active period: matches the supervisor's 10 ms tick,
     /// since the loop only reads the verdict once per tick and a dead helper is
     /// still observed within one to two ticks (~20 ms, far below
@@ -100,6 +109,7 @@ mod linux {
     const HELPER_POLL_NS: u64 = TICK_NS;
     /// A PCM snapshot whose read started longer ago than this is Unknown.
     const PCM_SNAPSHOT_MAX_NS: u64 = 12_000_000;
+    const _: () = assert!(PCM_WATCHED_POLL_NS * 2 < PCM_SNAPSHOT_MAX_NS);
     /// How long a status read blocked behind an open in progress reads as
     /// Opening: no stream can start before that open returns, and the read
     /// that follows it proves the owner at once. The J700's speaker PCM takes
@@ -251,10 +261,11 @@ mod linux {
         }
     }
 
-    /// The pollers' pace, set by the loop: active (`PCM_POLL_NS` for PCM,
-    /// `HELPER_POLL_NS` for the helper checker), or every `pace::IDLE_POLL_NS`
-    /// while idle. Leaving idle stores `idle` false and kicks both pollers'
-    /// eventfds, so a poller asleep at the idle pace reads at once.
+    /// The pollers' pace, set by the loop: active (`PCM_WATCHED_POLL_NS` or
+    /// `PCM_POLL_NS` for PCM, `HELPER_POLL_NS` for the helper checker), or
+    /// every `pace::IDLE_POLL_NS` while idle. Leaving idle stores `idle` false
+    /// and kicks both pollers' eventfds, so a poller asleep at the idle pace
+    /// reads at once.
     struct PollPace {
         idle: AtomicBool,
         kick_pcm: i32,
@@ -296,6 +307,30 @@ mod linux {
                 sleep_until(started + active_ns);
             }
         }
+
+        /// The PCM reader's sleep: a start or stop of the stream ends it.
+        /// `early` says that one ended the last sleep too (see
+        /// `PCM_POLL_NS`); returns it for the next. Events that fail are
+        /// dropped for good, and the fast poll takes over.
+        fn sleep_pcm(&self, started: u64, early: bool, events: &mut Option<PcmEvents>) -> bool {
+            let Some(ev) = events else {
+                self.sleep(started, PCM_POLL_NS, self.kick_pcm);
+                return false;
+            };
+            if early {
+                sleep_until(started + PCM_POLL_NS);
+            }
+            let idle = self.idle.load(Ordering::Acquire);
+            let period = if idle { pace::IDLE_POLL_NS } else { PCM_WATCHED_POLL_NS };
+            match ev.wait((started + period).saturating_sub(now_ns()), self.kick_pcm) {
+                Ok(woke) => woke == Woke::Stream,
+                Err(e) => {
+                    eprintln!("PCM events: {e}; reading the PCM's state every millisecond");
+                    *events = None;
+                    false
+                }
+            }
+        }
     }
 
     fn read_small(path: &str, buf: &mut String) -> bool {
@@ -306,8 +341,8 @@ mod linux {
     /// The reader thread: every substream's `/proc` status, owners mapped
     /// from thread to process id, folded into one state.
     fn spawn_pcm_reader(
-        dir: String,
-        subs: u32,
+        (dir, subs): (String, u32),
+        mut events: Option<PcmEvents>,
         out: Arc<PcmSnapshot>,
         report: std::ffi::CString,
         uid: u32,
@@ -331,6 +366,7 @@ mod linux {
             let mut tbuf = String::with_capacity(2048);
             let mut states = Vec::with_capacity(paths.len());
             let mut last = PcmState::Closed;
+            let mut early = false;
             // The start of a read that came back too late to publish.
             let mut blocked_since: Option<u64> = None;
             loop {
@@ -361,7 +397,7 @@ mod linux {
                     unsafe { libc::write(pace.wake_loop, (&one as *const u64).cast(), 8) };
                 }
                 last = now;
-                pace.sleep(started, PCM_POLL_NS, pace.kick_pcm);
+                early = pace.sleep_pcm(started, early, &mut events);
             }
         })?;
         // The helper's liveness on its own thread: a PCM status read blocked
@@ -1002,7 +1038,7 @@ mod linux {
     /// Keep lightweight RT supervisor/poller threads on efficiency cores when
     /// running on a heterogeneous SoC (e.g. Apple Silicon). Without this,
     /// `SCHED_FIFO` spreads the pollers across idle performance clusters,
-    /// waking every P-cluster up to 1,000 times/s during playback. Failure or
+    /// waking every P-cluster hundreds of times/s during playback. Failure or
     /// homogeneous topologies are harmlessly ignored.
     fn prefer_efficiency_cores() {
         // SAFETY: `cpu_set_t` is plain old data; `sched_getaffinity` writes it.
@@ -1500,9 +1536,12 @@ mod linux {
         }
         // before SCHED_FIFO: the reader runs at normal priority
         let pcm_dir = format!("/proc/asound/card{index}/pcm{pcm}p");
+        let events = PcmEvents::open(index, pcm, info.subdevices)
+            .inspect_err(|e| eprintln!("PCM events: {e}; reading the PCM's state every millisecond"))
+            .ok();
         if let Err(e) = spawn_pcm_reader(
-            pcm_dir,
-            info.subdevices,
+            (pcm_dir, info.subdevices),
+            events,
             snapshot.clone(),
             session_path.clone(),
             uid,
