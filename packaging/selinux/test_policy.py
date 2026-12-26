@@ -90,11 +90,17 @@ class Policy(unittest.TestCase):
         self.assertNotRegex(TE, r"dev_(read|write)_sound\(")
         # The Rust UAPI test pins the full request numbers. Only select
         # requests actually issued, excluding test-only SUBSCRIBE_EVENTS.
-        kernel = (HERE.parents[1] / "crates/sgv2-supervisor/src/kernel.rs").read_text()
-        numbers = dict(re.findall(r"assert_eq!\((\w+), (0x[\da-f_]+)\);", kernel))
-        calls = re.findall(r"\bioctl\(\w+\.fd\(\),\s*(\w+),", kernel)
-        self.assertTrue(calls)
-        expected = {int(numbers[name], 16) & 0xFFFF for name in calls}
+        src = HERE.parents[1] / "crates/sgv2-supervisor/src"
+        expected = set()
+        for file, call in (
+            ("kernel.rs", r"\bioctl\(\w+\.fd\(\),\s*(\w+),"),
+            ("pcm_events.rs", r"\bioctl\(fd,\s*(\w+) as _\b"),
+        ):
+            text = (src / file).read_text()
+            numbers = dict(re.findall(r"assert_eq!\((\w+), (0x[\da-f_]+)\);", text))
+            calls = re.findall(call, text)
+            self.assertTrue(calls, file)
+            expected |= {int(numbers[name], 16) & 0xFFFF for name in calls}
         allowed = set()
         for rule in re.findall(
             r"allowxperm\s+speakerguardd_t\s+sound_device_t:chr_file\s+ioctl\s+{([^}]+)};", TE
