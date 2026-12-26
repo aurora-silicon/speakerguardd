@@ -1,18 +1,25 @@
-//! Give the speaker data loop a small CPU clock floor.
+//! Give the speaker data loop a small CPU clock floor, on the small cores.
 //!
 //! PipeWire's threads run with `uclamp.min = 0`, so the governor may leave a
 //! cluster at its lowest clock while `sgv2-speakers` works. On a K114s a
 //! period took half of its 10.67 ms there, and a heavier one overran it and
 //! the speaker PCM hit an XRUN (speakerguardd#380).
+//!
+//! `asahi-audio` caps PipeWire's threads (`uclamp.max`) to keep them on the
+//! efficiency cores. That places normal threads; a real-time one stays where
+//! chance put it (see [`crate::cpus`]). So the loop is also moved to the
+//! efficiency cores, if they can give it all that its cap allows. Without a
+//! cap it may need a big core, and stays free.
 
 /// The data loop that runs the speaker graph (`packaging/session/gen.py`).
 const LOOP: &str = "sgv2-speakers";
 /// The value measured on K114s, and `asahi-audio`'s `uclamp.max` for PipeWire.
 const FLOOR: u32 = 128;
 
-/// Raise `uclamp.min` of the speaker loop to [`FLOOR`]. Not real time. The
-/// kernel counts it only while the thread is runnable, so an idle loop needs
-/// no undo. Any failure leaves the thread as it was.
+/// Raise `uclamp.min` of the speaker loop to [`FLOOR`] and keep the loop on
+/// the efficiency cores. Not real time. The kernel counts the floor only while
+/// the thread is runnable, so an idle loop needs no undo. Any failure leaves
+/// the thread as it was.
 pub fn raise_speaker_loop() {
     for task in std::fs::read_dir("/proc/self/task").into_iter().flatten().flatten() {
         let name = std::fs::read_to_string(task.path().join("comm")).unwrap_or_default();
@@ -47,5 +54,9 @@ fn raise(tid: libc::pid_t) {
         let set = SchedAttr { size: SIZE, flags: 0x08 | 0x10 | 0x20, util_min: floor, ..Default::default() };
         // SAFETY: `set` is initialised and SIZE bytes long.
         unsafe { libc::syscall(libc::SYS_sched_setattr, tid, &set, 0) };
+    }
+    // 0: a kernel without uclamp, which caps nothing
+    if got && now.util_max > 0 {
+        crate::cpus::prefer_efficiency_cores(tid, now.util_max);
     }
 }

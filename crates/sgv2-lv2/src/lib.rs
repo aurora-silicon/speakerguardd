@@ -56,6 +56,8 @@
 //! clock floor (`uclamp`).
 
 pub mod attach;
+#[cfg(target_os = "linux")]
+pub mod cpus;
 pub mod gate;
 pub mod handoff;
 pub mod mic;
@@ -395,7 +397,7 @@ unsafe extern "C" fn connect_port(handle: *mut c_void, port: u32, data: *mut c_v
 unsafe extern "C" fn activate(handle: *mut c_void) {
     // SAFETY: the host passes the handle `instantiate` returned.
     let instance = unsafe { &mut *handle.cast::<Instance>() };
-    // a floor under the data thread's CPU clock (see uclamp)
+    // a floor under the data thread's CPU clock, on the small cores (see uclamp)
     #[cfg(target_os = "linux")]
     uclamp::raise_speaker_loop();
     let provided = instance.attach.enter().and_then(|p| p.provided_for(instance.params_crc));
