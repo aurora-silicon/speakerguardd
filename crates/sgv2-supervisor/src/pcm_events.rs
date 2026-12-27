@@ -160,6 +160,11 @@ impl PcmEvents {
             woke = Woke::Kick;
         }
         for (timer, p) in self.timers.iter_mut().zip(&self.pfds[1..]) {
+            // A timer whose card went away polls as an error for good, but a
+            // non-blocking read of its empty queue still says `EAGAIN`.
+            if p.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+                return Err(Error::from_raw_os_error(libc::ENODEV));
+            }
             if p.revents != 0 {
                 drain(timer)?;
                 woke = Woke::Stream;
@@ -169,7 +174,7 @@ impl PcmEvents {
     }
 }
 
-/// Take every queued event. A timer whose card went away reads `ENODEV`.
+/// Take every queued event.
 fn drain(timer: &mut File) -> Result<()> {
     // whole events only: `struct snd_timer_tread64` is 32 bytes
     let mut buf = [0u8; 32 * QUEUE as usize];
@@ -188,6 +193,7 @@ fn drain(timer: &mut File) -> Result<()> {
 mod tests {
     use super::*;
     use std::io::Write;
+    use std::net::UdpSocket;
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
 
@@ -240,6 +246,34 @@ mod tests {
         let (mut ev, mut ends, kick) = fake();
         drop(ends.remove(0));
         assert!(ev.wait(60_000 * MS, kick).is_err());
+    }
+
+    /// What a timer does once its card is gone: every poll reports an error,
+    /// every read says `EAGAIN`. A UDP socket with a refused packet in its
+    /// error queue behaves the same.
+    #[test]
+    fn a_timer_that_only_polls_as_an_error_is_lost() {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let closed = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let on = 1i32;
+        // SAFETY: a live socket and a live i32 of the size given.
+        let r = unsafe {
+            libc::setsockopt(sock.as_raw_fd(), libc::IPPROTO_IP, libc::IP_RECVERR, (&on as *const i32).cast(), 4)
+        };
+        assert_eq!(r, 0);
+        sock.set_nonblocking(true).unwrap();
+        sock.connect(closed).unwrap();
+        sock.send(&[0]).unwrap();
+        // the pending error would end the first read
+        assert!(sock.take_error().unwrap().is_some());
+        let mut timer = File::from(OwnedFd::from(sock));
+        assert_eq!(timer.read(&mut [0; 32]).unwrap_err().kind(), ErrorKind::WouldBlock);
+
+        // SAFETY: a plain eventfd.
+        let kick = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        assert!(kick >= 0);
+        let mut ev = PcmEvents::new(vec![timer]);
+        assert_eq!(ev.wait(60_000 * MS, kick).unwrap_err().raw_os_error(), Some(libc::ENODEV));
     }
 
     #[test]
