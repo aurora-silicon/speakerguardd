@@ -1705,6 +1705,24 @@ class Graph(Base):
                 "api.alsa.path": "hw:1,1", "api.alsa.pcm.stream": "playback",
             }))
 
+    def test_wireplumber_does_not_open_the_microphone_card(self):
+        """Opening it to look at its formats makes the kernel's indicator flash at each login."""
+        import gen
+        for path in sorted(glob.glob(os.path.join(gen.PKG, "wireplumber", "61-sgv2-mic-*.conf"))):
+            with self.subTest(os.path.basename(path)), open(path) as f:
+                rule = [r for r in f.read().split("matches = [")[1:] if "device.disabled = true" in r]
+                self.assertEqual(len(rule), 1)
+                clauses = re.findall(r'\{ device\.name = "~alsa_card\.\*", api\.alsa\.card\.name = "~(.*?)" \}', rule[0])
+                self.assertEqual(len(clauses), rule[0].split("]")[0].count("{"))
+                def skipped(name):
+                    return any(re.search(c, name) for c in clauses)
+                for name in ("MacBook Pro Microphones", "MacBook Air Microphones", "iMac Microphones",
+                             "MacBook Pro J614 HPAI", "MacBook Air J413 AOP"):
+                    self.assertTrue(skipped(name), name)
+                for name in ("MacBook Pro J616", "MacBook Pro J616 Jack", "Mac mini J473", "Apple HDMI", "USB Audio",
+                             "Yeti Stereo Microphone", "USB Microphones"):
+                    self.assertFalse(skipped(name), name)
+
     def test_mic_wireplumber_conf_covers_busy_pro_audio_and_non_acp_nodes(self):
         import gen
 

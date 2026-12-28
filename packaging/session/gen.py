@@ -1313,6 +1313,23 @@ monitor.alsa.rules = [
             }}
         }}
     }}
+    # The card holds only the two microphones, and neither gets a node above.
+    # WirePlumber would still open both when it starts, to look at their
+    # formats, and the kernel's microphone indicator would flash at each
+    # login. So it skips the card. sgv2 opens the array by its own path. The
+    # card's ID isn't known yet when a device rule runs, only its name.
+    {{
+        matches = [
+            {{ device.name = "~alsa_card.*", api.alsa.card.name = "~^i?Mac.* Microphones$" }}
+            {{ device.name = "~alsa_card.*", api.alsa.card.name = "~^i?Mac.* HPAI$" }}
+            {{ device.name = "~alsa_card.*", api.alsa.card.name = "~^i?Mac.* AOP$" }}
+        ]
+        actions = {{
+            update-props = {{
+                device.disabled = true
+            }}
+        }}
+    }}
 ]
 """
 
