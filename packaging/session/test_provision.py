@@ -3620,12 +3620,13 @@ class Gate(Base):
                 self.assertLessEqual(set(r["covers"]), set(g["playback_covers"]), aid)
             self.assertTrue(gen.playback_rows(aid, g), aid)
         # AID12 (J473, atsp), AID21 (J615, spp3), AID37 (J713, LSID),
-        # AID42 (J813, LSID) and AID49 (K114s, LSID) have their
-        # loud/thermal-ramp rows; AID50 has none yet.
+        # AID42 (J813, LSID), AID43 (J815, spp3) and AID49 (K114s, LSID)
+        # have their loud/thermal-ramp rows; AID50 has none yet.
         self.assertIn("AID12", g["playback_rows"])
         self.assertIn("AID21", g["playback_rows"])
         self.assertIn("AID37", g["playback_rows"])
         self.assertIn("AID42", g["playback_rows"])
+        self.assertIn("AID43", g["playback_rows"])
         self.assertIn("AID49", g["playback_rows"])
         self.assertNotIn("AID50", g["playback_rows"])
 
