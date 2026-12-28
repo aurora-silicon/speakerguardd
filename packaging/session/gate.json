@@ -59,6 +59,18 @@
         "evidence": "j274 ladder 2026-12-16 12:04 UTC: 39,736 engine records (512-frame quantum), lost=0, health_or=0x0, 0 xruns on sgv2.voicing.j274.out (2.4 ms, B/Q 0.22) and sgv2.protect.j274.out (28.5 us, B/Q 0.00), wake held 105 frames (2.2 ms, 0 overflow), V/I sense 2/2 switches enabled and read back; Atsp open-loop coil model climbed from 46.00 C (0.3 max 49.58 C, 0.6 max 80.39 C) to 146.12 C max on 1.0 hold (magnet max 100.12 C, modeled power max 3.517 W), thermal limiter actively engaged holding -3.652 dB max attenuation (min gain 0.6567), cooling smoothly to 109.10 C over 10 s after stop; kill -9 at 270.0 s withdrew protection at once (owner gone, Speaker Playback Volume 201 -> 0), offered saved thermal state (0 s ago; pre-kill 141.22 C -> post-kill 140.51 C), and re-granted lease in 1.362 s (1 speaker start refused before); idle released cleanly to Speaker Protection=0 / Speaker Playback Volume=0 / Speaker Volume Unlock=0, 0 kernel audio/TDM/DART/tas2770 errors, 0 failed units"
       }
     ],
+    "AID8": [
+      {
+        "date": "2026-12-28",
+        "board": "j314s",
+        "what": "slider 0.3 / 0.6 / 1.0 ladder for 60 / 60 / 300 s (-8.12 dBFS RMS stereo pink noise) through sgv2.voicing.j314 -> 6ch-vi (spp3), built-in mic capture (sgv2.mic.j314), supervisor kill -9 at +150 s of 1.0 hold; speakerguardd-v2 1.0.0-alpha.2 (2be6c1831cd503a1) on linux-aurora 7.4.0-aurora26 with Aura 1.0.0b23.2-2 (macOS 27.2 26B123 AID8 tuning via aurora-speaker-upgrade 0.1)",
+        "covers": [
+          "loud-step",
+          "thermal-ramp"
+        ],
+        "evidence": "j314s ladder 2026-12-28 22:42 UTC: 39,359 records (512-frame quantum), lost=0, gaps=0, health_or=0x0, sense_delay 1568, 0 xruns on sgv2.voicing.j314.out (0.26-1.8 ms, B/Q 0.02-0.17) and sgv2.protect.j314.out (61.5-473.4 us, B/Q 0.01-0.04), 0 amp faults (0,0,0 across all 6 sn012776 amps before/during/after); woofer open-loop coil max 136.77 / 136.21 / 136.77 / 136.21 C (mag max 95.69 / 95.36 C, modeled power max 7.806 / 8.567 W), closed-loop fresh max 110.01 / 118.87 / 112.13 / 116.84 C with SPP3 limiter min gain -1.14 dB; tweeter open-loop coil max 139.64 / 137.96 C (mag max 101.03 / 100.25 C, modeled power max 2.921 / 3.082 W, closed-loop idle) with SPP3 limiter min gain -2.93 dB; woofer coil resistance medians across 0..3 at 0.30 (3.910 / 3.897 / 3.896 / 3.858 ohm), pre-kill 1.00 (4.720 / 4.730 / 4.689 / 4.652 ohm), and post-kill 1.00 (4.819 / 4.839 / 4.792 / 4.762 ohm); built-in mic RMS -32.11 / -19.23 / -10.83 dBFS at 0.3 / 0.6 / 1.0 (-11.80 dBFS post-kill); kill -9 withdrew protection at once (0.015 s, owner gone; 2 xruns on sgv2.speaker.j314 around the stop and restart, none elsewhere in the run), offered saved thermal state (0 s ago), enabled 12/12 V/I sense switches, and re-granted lease in 1.431 s (1 speaker start refused before); idle released cleanly to Speaker Protection=0, 0 kernel sound errors, 0 failed units"
+      }
+    ],
     "AID12": [
       {
         "date": "2026-11-25",
