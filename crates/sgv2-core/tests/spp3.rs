@@ -1405,6 +1405,39 @@ fn plausibility_guard_restarts_the_trend_after_a_gap() {
     }
 }
 
+/// The J314s ladder shape: the supervisor is killed at volume 1.0 and up to
+/// four windows are missed. The coil cools 4 K per window unseen, then warms
+/// honestly while the model climbs faster: no trip. One missed window changes
+/// nothing; from two on nothing relaxes until a full ring is judged.
+#[test]
+fn plausibility_guard_restarts_the_trend_after_a_supervisor_restart() {
+    let tc = 25.0;
+    let p = cl_params(4.0, tc as f32);
+    for missed in 1..=4 {
+        let mut rp = spp3::ClReplay::new(&p, 0, true).unwrap();
+        let upw = rp.updates_per_window().round() as usize;
+        for k in 0..60 {
+            let x = (k as f64 / 39.0).min(1.0);
+            replay_window(&mut rp, upw, coil_r(tc, tc + 82.0 * x), tc + 110.0 * x);
+        }
+        let cooled = 4.0 * missed as f64;
+        for _ in 0..missed {
+            assert!(!rp.window(0.0, 0.0), "a silent window is rejected");
+            for _ in 0..upw {
+                rp.update(135.0 - cooled, 0.0);
+            }
+        }
+        for k in 0..10 {
+            let k = k as f64;
+            let o = replay_window(&mut rp, upw, coil_r(tc, 107.0 - cooled + 0.4 * k), 135.0 - cooled + 1.6 * k);
+            assert!(!o.2, "{missed} missed: an honest coil tripped at window {k}: T_CL {}", o.1);
+            if k < 7.0 {
+                assert_eq!(o.0 == 0.0, missed >= 2, "{missed} missed: TlimAdj {} at window {k}", o.0);
+            }
+        }
+    }
+}
+
 /// Heat the coil honestly to 75 C (the model to 130 C), then 25 s without
 /// an accepted window while the model cools to 55 C.
 fn gap_episode(rp: &mut spp3::ClReplay, upw: usize) {
