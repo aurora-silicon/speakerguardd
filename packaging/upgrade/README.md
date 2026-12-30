@@ -219,20 +219,24 @@ changes provisioning or the protection switch; a reprobed or renumbered
 card is "not now", with nothing changed. A run by hand
 does not wait for either.
 
-The boot unit also moves a speaker only once protected playback on it is on
-record. speakerguardd v2's gate data (`packaging/session/gate.json`,
-installed as `/usr/share/speakerguardd/gate.json`) lists in `playback_rows`,
-by the tuning's speaker identity (`AID<n>`), the rows where sound was played
-through v2's protection on that speaker and measured with V/I sense and the
-Mac's own microphone. A speaker counts once its rows cover every item of
-`playback_covers` (a loud step and a thermal ramp). Without that,
-`run --at-boot` leaves the speakers as they are (what the installer set
-up, or the kernel's own limit), collects nothing and records no refusal; a
-silent self-check pass alone is not playback evidence. `run` by hand is not
-limited by the record (v2's provisioning still refuses a protection type
-the gate data holds for playback rows, LSID's static release), and `status`
-shows `boot_migration`. A new playback row makes the boot unit try a
-refused Mac again.
+The boot unit switches every Mac whose speaker identity (`AID<n>`) has
+protected playback evidence in `playback_rows` or is listed in
+`boot_allow_aids` (types on which Aurora has already run the speakers on a real
+Mac) in speakerguardd v2's gate data (`packaging/session/gate.json`, installed
+as `/usr/share/speakerguardd/gate.json`), provided compile, parity, provenance,
+policy and self-check pass. Protection types listed in `units_need_playback_rows`
+(LSID's static release, e.g. `AID50`) remain strictly gated on `playback_rows`
+inside `speakerguardd-provision` and `speakerguardd-gate` for both boot and
+manual runs. For models not yet in `playback_rows` or `boot_allow_aids`, the
+boot unit leaves the speakers safely muted without collecting or recording a
+refusal, and writes a plain one-sentence notice to `/run/aurora-speaker-notice`
+naming `sudo aurora-speaker-upgrade`, which runs the silent safety check and
+switches the speakers on if all checks pass. When a model genuinely cannot be
+enabled (for example an LSID speaker without playback rows, a parity/self-check
+refusal, or a kernel without speaker support), the speakers stay safely muted
+with a plain one-sentence reason in `/run/aurora-speaker-notice`. `status`
+reports `boot_migration`. A new playback row makes the boot unit try a refused
+Mac again.
 
 Requirements: python3, python3-cryptography, liblzfse, alsa-utils,
 systemd, network access to Apple's CDN and key service, and speakerguardd
