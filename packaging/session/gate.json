@@ -107,6 +107,18 @@
         "evidence": "j414s ladder 2026-12-28 13:53 UTC: 39,859 records (512-frame quantum), lost=0, gaps=0, health_or=0x0, sense_delay 1568, 0 xruns on sgv2.voicing.j414.out (0.28-1.2 ms, B/Q 0.03-0.11) and sgv2.protect.j414.out (62.2-316.9 us, B/Q 0.01-0.03), 0 amp/TDM faults (0,0,0 across all 6 sn012776 amps before/during/after); woofer open-loop coil max 136.97 / 137.66 / 136.97 / 137.66 C (mag max 95.64 / 95.75 C, modeled power max 9.555 / 7.793 W), closed-loop fresh max 114.34 / 107.57 / 108.11 / 111.36 C with SPP3 limiter min gain -0.49 dB; tweeter open-loop coil max 140.23 / 140.17 C (mag max 100.77 / 100.77 C, modeled power max 4.520 / 4.732 W, closed-loop idle) with SPP3 limiter min gain -3.26 dB; aligned woofer coil resistance medians across 0..3 at 0.30 (3.659 / 3.740 / 3.804 / 3.724 ohm), pre-kill 1.00 (4.601 / 4.660 / 4.744 / 4.654 ohm), and post-kill 1.00 (4.671 / 4.738 / 4.815 / 4.732 ohm); built-in mic RMS -42.10 / -29.15 / -21.09 dBFS at 0.3 / 0.6 / 1.0 (-19.37 dBFS post-kill); kill -9 at 299.4 s withdrew protection at once (0.040 s, owner gone), offered saved thermal state (0 s ago), enabled 12/12 V/I sense switches, and re-granted lease in 1.377 s (1 speaker start refused before); idle released cleanly to Speaker Protection=0, 0 kernel audio/TDM/DART errors, 0 failed units"
       }
     ],
+    "AID20": [
+      {
+        "date": "2026-12-29",
+        "board": "j613",
+        "what": "slider 0.3 / 0.6 / 1.0 ladder for 60 / 60 / 300 s (pink noise, -18 dBFS RMS), built-in mic capture, kill -9 failover at t=285 s; speakerguardd-v2 1.0.0~alpha.2-31 (2be6c183) on 7.4.0-aurora27 (AID20 tuning from the macOS 27.2 26B123 restore image via aurora-speaker-upgrade)",
+        "covers": [
+          "loud-step",
+          "thermal-ramp"
+        ],
+        "evidence": "j613 ladder 2026-12-29 18:15 UTC (https://gist.github.com/gitzone83/8cfc060d57539ce33ec868e5bf9f2a4a): 40,972 engine records, lost 0, gaps 0, health_or 0x0, gain 0 dB, 0 amp faults on all 4 amps; woofer DCR 3.93 ohm at 0.3 rising to 4.38-4.40 ohm; coil closed-loop max 64.4 C, open-loop model max 89.7 C, limiter not needed; mic -41 / -30 / -21 dBFS; failover re-grant 1.22 s"
+      }
+    ],
     "AID21": [
       {
         "date": "2026-11-26",
