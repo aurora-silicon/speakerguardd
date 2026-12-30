@@ -809,7 +809,7 @@ class BootRefusalRecord(unittest.TestCase):
         from aurora_speaker_upgrade import upgrade as up
         self.up, self.dir = up, tempfile.mkdtemp()
         self.calls, self.result = 0, "refuse"
-        self.saved = (up._cmd_run, collect.Identity, up.refusal_key, up.Store.ensure)
+        self.saved = (up._cmd_run, collect.Identity, up.refusal_key, up.Store.ensure, up.v2_owns_speakers)
         test = self
 
         def fake_run(a):
@@ -822,14 +822,16 @@ class BootRefusalRecord(unittest.TestCase):
         self.key = "k1"
         up.refusal_key = lambda identity, *_: test.key
         up.Store.ensure = lambda self: os.makedirs(self.root, mode=0o700, exist_ok=True)
+        up.v2_owns_speakers = lambda _m, _c: False
         self.a = lambda boot: types.SimpleNamespace(
             store=self.dir, adt=None, at_boot=boot, seat_pending=os.path.join(self.dir, "seat-pending"),
-            notice=os.path.join(self.dir, "notice"))
+            notice=os.path.join(self.dir, "notice"),
+            desktop_notice=os.path.join(self.dir, "desktop-notice"))
 
     def tearDown(self):
         import shutil
         up = self.up
-        up._cmd_run, collect.Identity, up.refusal_key, up.Store.ensure = self.saved
+        up._cmd_run, collect.Identity, up.refusal_key, up.Store.ensure, up.v2_owns_speakers = self.saved
         shutil.rmtree(self.dir)
 
     def test_refusal_is_recorded_and_skipped_at_boot(self):
@@ -904,7 +906,9 @@ class BootRefusalRecord(unittest.TestCase):
         up.refusal_key = real_key
         with tempfile.TemporaryDirectory() as vendor_dir:
             args = lambda boot: types.SimpleNamespace(
-                store=self.dir, adt=None, at_boot=boot, installer_dirs=[vendor_dir]
+                store=self.dir, adt=None, at_boot=boot, installer_dirs=[vendor_dir],
+                notice=os.path.join(self.dir, "notice"),
+                desktop_notice=os.path.join(self.dir, "desktop-notice"),
             )
             with self.assertRaises(up.Refused):
                 up.cmd_run(args(True))

@@ -195,12 +195,14 @@ class OfflineAtBoot(unittest.TestCase):
             a = types.SimpleNamespace(store=d, adt=None, at_boot=True, chosen=None, installer_dirs=[],
                                       scratch=os.path.join(d, "scratch"), ipsw=None, no_switch=False,
                                       seat_pending=os.path.join(d, "run", "seat-pending"),
-                                      notice=os.path.join(d, "run", "motd.d", "notice"))
+                                      notice=os.path.join(d, "run", "motd.d", "notice"),
+                                      desktop_notice=os.path.join(d, "run", "aurora-speaker-notice"))
             with mock.patch.object(up.collect, "Identity", return_value=ident), \
                     mock.patch.object(up, "interface_mode", return_value=("v2-only", "card")), \
                     mock.patch.object(up, "card_identity", return_value="card"), \
                     mock.patch.object(up, "playback_proof", return_value=True), \
                     mock.patch.object(up, "speaker_id_source", return_value=(None, False, "none")), \
+                    mock.patch.object(up, "v2_owns_speakers", return_value=False), \
                     mock.patch.object(up, "NET_WAIT_S", 0), \
                     mock.patch.object(up.Store, "ensure", lambda self: os.makedirs(self.root, exist_ok=True)), \
                     mock.patch.object(up, "say"):
