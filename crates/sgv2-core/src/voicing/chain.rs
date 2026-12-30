@@ -610,15 +610,12 @@ impl ToneRamp {
     }
 }
 
-/// The filter box over frames `at..at + n` of every channel.
-fn process_filters(stage: &mut PreStage, dynamic: bool, x: &[Vec<f32>], y: &mut [Vec<f32>], at: usize, n: usize) {
-    for (i, o) in x.iter().zip(y.iter_mut()) {
-        o[at..at + n].copy_from_slice(&i[at..at + n]);
-    }
+/// The filter box in place over frames `at..at + n` of every channel.
+fn process_filters_in_place(stage: &mut PreStage, dynamic: bool, y: &mut [Vec<f32>], at: usize, n: usize) {
+    let w = y.len().min(MAX_CHANNELS);
     let mut it = y.iter_mut();
     let mut refs: [&mut [f32]; MAX_CHANNELS] =
         core::array::from_fn(|_| it.next().map(|v| &mut v[at..at + n]).unwrap_or(&mut []));
-    let w = x.len().min(MAX_CHANNELS);
     if dynamic {
         stage.process_block_float(&mut refs[..w], n);
     } else {
@@ -829,31 +826,32 @@ impl Run {
         }
     }
 
-    /// `x` in, `y` out (both the box's width).
-    fn process(&mut self, x: &[Vec<f32>], y: &mut [Vec<f32>], frames: usize) {
+    /// Processes `y` in place (`y` already holds the box's routed inputs).
+    fn process_in_place(&mut self, y: &mut [Vec<f32>], frames: usize) {
         match self {
-            Run::ParameterAdd(_) => {}
-            Run::ToneGroups { runs, active } => runs[*active].1.process(x, y, frames),
+            Run::ParameterAdd(_) | Run::Through => {}
+            Run::ToneGroups { runs, active } => runs[*active].1.process_in_place(y, frames),
             // input 0 plus each later input, channel by channel
             Run::Sum(out) => {
-                let out = *out;
-                for (c, o) in y.iter_mut().enumerate() {
-                    if c >= out {
-                        o[..frames].fill(0.0);
-                        continue;
-                    }
-                    o[..frames].copy_from_slice(&x[c][..frames]);
-                    for input in x.iter().skip(out + c).step_by(out) {
+                let out = (*out).min(y.len());
+                let (dsts, srcs) = y.split_at_mut(out);
+                for (c, o) in dsts.iter_mut().enumerate() {
+                    for input in srcs.iter().skip(c).step_by(out) {
                         for (b, a) in o[..frames].iter_mut().zip(input[..frames].iter()) {
                             *b += *a;
                         }
                     }
                 }
+                for o in srcs {
+                    o[..frames].fill(0.0);
+                }
             }
             Run::NonFinite => {
-                for (i, o) in x.iter().zip(y.iter_mut()) {
-                    for (a, b) in i[..frames].iter().zip(o[..frames].iter_mut()) {
-                        *b = if a.is_finite() { *a } else { 0.0 };
+                for o in y.iter_mut() {
+                    for b in &mut o[..frames] {
+                        if !b.is_finite() {
+                            *b = 0.0;
+                        }
                     }
                 }
             }
@@ -868,10 +866,10 @@ impl Run {
                     *inc = (*target - *current) / *left as f32;
                 }
                 let (c0, inc0, left0, tgt) = (*current, *inc, *left, *target);
-                for (i, o) in x.iter().zip(y.iter_mut()) {
+                for o in y.iter_mut() {
                     let (mut g, mut l) = (c0, left0);
-                    for (a, b) in i[..frames].iter().zip(o[..frames].iter_mut()) {
-                        *b = *a * g;
+                    for b in &mut o[..frames] {
+                        *b *= g;
                         if l > 0 {
                             l -= 1;
                             g = if l == 0 { tgt } else { g + inc0 };
@@ -880,7 +878,7 @@ impl Run {
                     *current = g;
                     *left = l;
                 }
-                if x.is_empty() {
+                if y.is_empty() {
                     let n = frames.min(left0);
                     *left = left0 - n;
                     *current = if *left == 0 { tgt } else { c0 + inc0 * n as f32 };
@@ -893,7 +891,7 @@ impl Run {
                     let mut at = 0;
                     let w = ramp.waiting(frames);
                     if w > 0 {
-                        process_filters(stage, *dynamic, x, y, 0, w);
+                        process_filters_in_place(stage, *dynamic, y, 0, w);
                         at = w;
                     }
                     while at < frames {
@@ -902,21 +900,18 @@ impl Run {
                             apply_tone_automation(stage, base, automation, *fs, v);
                             apply_dynamic_tone_automation(stage, dynamic_base, dynamic_automation, *fs, v);
                         }
-                        process_filters(stage, *dynamic, x, y, at, n);
+                        process_filters_in_place(stage, *dynamic, y, at, n);
                         at += n;
                     }
                     return;
                 }
-                process_filters(stage, *dynamic, x, y, 0, frames);
+                process_filters_in_place(stage, *dynamic, y, 0, frames);
             }
             Run::Comp(p) => {
-                for (i, o) in x.iter().zip(y.iter_mut()) {
-                    o[..frames].copy_from_slice(&i[..frames]);
-                }
+                let w = y.len().min(MAX_CHANNELS);
                 let mut it = y.iter_mut();
                 let mut refs: [&mut [f32]; MAX_CHANNELS] =
                     core::array::from_fn(|_| it.next().map(|v| &mut v[..frames]).unwrap_or(&mut []));
-                let w = x.len().min(MAX_CHANNELS);
                 p.process_dynamics(&mut refs[..w], frames);
             }
             Run::Xtc(_)
@@ -930,13 +925,11 @@ impl Run {
             | Run::Norm(_)
             | Run::Volt(_)
             | Run::Pchr(_) => {
-                for (i, o) in x.iter().zip(y.iter_mut()) {
-                    o[..frames].copy_from_slice(&i[..frames]);
-                }
+                let w = y.len().min(MAX_CHANNELS);
                 let mut it = y.iter_mut();
                 let mut refs: [&mut [f32]; MAX_CHANNELS] =
                     core::array::from_fn(|_| it.next().map(|v| &mut v[..frames]).unwrap_or(&mut []));
-                let refs = &mut refs[..x.len().min(MAX_CHANNELS)];
+                let refs = &mut refs[..w];
                 match self {
                     Run::Xtc(r) => r.process(refs, frames),
                     Run::Cfreak(r) => r.process(refs, frames),
@@ -952,11 +945,6 @@ impl Run {
                     _ => {}
                 }
             }
-            Run::Through => {
-                for (i, o) in x.iter().zip(y.iter_mut()) {
-                    o[..frames].copy_from_slice(&i[..frames]);
-                }
-            }
         }
     }
 }
@@ -966,7 +954,6 @@ pub struct Chain {
     runs: Vec<Run>,
     /// Per node, per channel: the node's output for the current block.
     out: Vec<Vec<Vec<f32>>>,
-    scratch: Vec<Vec<f32>>,
     max_frames: usize,
 }
 
@@ -989,8 +976,7 @@ impl Chain {
         let max_frames = max_frames.max(1);
         let runs = spec.nodes.iter().map(|n| Run::new(&n.kind, n.inputs.len(), fs, max_frames)).collect();
         let out = spec.nodes.iter().map(|n| vec![vec![0.0; max_frames]; n.inputs.len()]).collect();
-        let scratch = vec![vec![0.0; max_frames]; MAX_CHANNELS];
-        let mut c = Chain { spec, runs, out, scratch, max_frames };
+        let mut c = Chain { spec, runs, out, max_frames };
         // the graph's own parameter defaults: full volume, no mute, centred
         for p in [GraphParam::VolumeDb, GraphParam::Mute, GraphParam::BalanceLeft, GraphParam::BalanceRight] {
             c.set_param(p, 0.0);
@@ -1068,20 +1054,19 @@ impl Chain {
         let frames = frames.min(self.max_frames);
         for n in 0..self.runs.len() {
             observe(n, true);
-            let w = self.spec.nodes[n].inputs.len();
-            for c in 0..w {
-                let src = self.spec.nodes[n].inputs[c];
-                let dst = &mut self.scratch[c][..frames];
+            let (prev, rest) = self.out.split_at_mut(n);
+            let y = &mut rest[0];
+            for (c, &src) in self.spec.nodes[n].inputs.iter().enumerate() {
+                let dst = &mut y[c][..frames];
                 match src {
                     Source::Program(p) => match program.get(p) {
                         Some(x) if x.len() >= frames => dst.copy_from_slice(&x[..frames]),
                         _ => dst.fill(0.0),
                     },
-                    Source::Node(m, k) => dst.copy_from_slice(&self.out[m][k][..frames]),
+                    Source::Node(m, k) => dst.copy_from_slice(&prev[m][k][..frames]),
                 }
             }
-            let (x, y) = (&self.scratch[..w], &mut self.out[n][..]);
-            self.runs[n].process(x, y, frames);
+            self.runs[n].process_in_place(y, frames);
             observe(n, false);
         }
         for (c, lane) in lanes.iter_mut().enumerate() {

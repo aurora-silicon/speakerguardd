@@ -406,6 +406,208 @@ fn run_setting(s: &Setting, st: &mut [[f64; 4]; BANDS], x: f64) -> f64 {
     v * s.gain
 }
 
+/// Runs a resolved setting over a stereo block (`bufs[0..2]`, `frames` samples)
+/// in band-outer order with `float64x2_t` NEON on aarch64 (0 ULP exact vs `run_setting`).
+#[allow(clippy::too_many_arguments)]
+fn run_setting_stereo_block(
+    s: &Setting,
+    st0: &mut [[f64; 4]; BANDS],
+    st1: &mut [[f64; 4]; BANDS],
+    b0: &mut [f32],
+    b1: &mut [f32],
+    prev0: &mut [f32],
+    prev1: &mut [f32],
+    frames: usize,
+) {
+    let mut active = [0usize; BANDS];
+    let mut n_act = 0usize;
+    for (k, f) in s.filters.iter().enumerate() {
+        if f.is_some() {
+            active[n_act] = k;
+            n_act += 1;
+        }
+    }
+    const CHUNK: usize = 64;
+    let mut work = [[0.0f64; 2]; CHUNK];
+    let keep_from = frames.saturating_sub(MAX_SLICE_FRAMES);
+    let gain = s.gain;
+    let mut at = 0;
+    while at < frames {
+        let len = CHUNK.min(frames - at);
+        for (i, slot) in work.iter_mut().enumerate().take(len) {
+            let idx = at + i;
+            let x0 = if b0[idx].is_finite() { b0[idx] as f64 } else { 0.0 };
+            let x1 = if b1[idx].is_finite() { b1[idx] as f64 } else { 0.0 };
+            if idx >= keep_from {
+                let p = idx - keep_from;
+                prev0[p] = x0 as f32;
+                prev1[p] = x1 as f32;
+            }
+            *slot = [x0, x1];
+        }
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is mandatory on aarch64; `i < len <= CHUNK` and active indices `< BANDS`.
+        unsafe {
+            use core::arch::aarch64::*;
+            let ptr = work.as_mut_ptr().cast::<f64>();
+            let mut ai = 0;
+            while ai + 1 < n_act {
+                let k0 = active[ai];
+                let k1 = active[ai + 1];
+                let [c0_b0, c0_b1, c0_b2, c0_a1, c0_a2] = s.filters[k0].unwrap_unchecked();
+                let [c1_b0, c1_b1, c1_b2, c1_a1, c1_a2] = s.filters[k1].unwrap_unchecked();
+                let vb00 = vdupq_n_f64(c0_b0);
+                let vb01 = vdupq_n_f64(c0_b1);
+                let vb02 = vdupq_n_f64(c0_b2);
+                let va01 = vdupq_n_f64(c0_a1);
+                let va02 = vdupq_n_f64(c0_a2);
+                let mut x01 = vld1q_f64([st0[k0][0], st1[k0][0]].as_ptr());
+                let mut x02 = vld1q_f64([st0[k0][1], st1[k0][1]].as_ptr());
+                let mut y01 = vld1q_f64([st0[k0][2], st1[k0][2]].as_ptr());
+                let mut y02 = vld1q_f64([st0[k0][3], st1[k0][3]].as_ptr());
+
+                let vb10 = vdupq_n_f64(c1_b0);
+                let vb11 = vdupq_n_f64(c1_b1);
+                let vb12 = vdupq_n_f64(c1_b2);
+                let va11 = vdupq_n_f64(c1_a1);
+                let va12 = vdupq_n_f64(c1_a2);
+                let mut x11 = vld1q_f64([st0[k1][0], st1[k1][0]].as_ptr());
+                let mut x12 = vld1q_f64([st0[k1][1], st1[k1][1]].as_ptr());
+                let mut y11 = vld1q_f64([st0[k1][2], st1[k1][2]].as_ptr());
+                let mut y12 = vld1q_f64([st0[k1][3], st1[k1][3]].as_ptr());
+
+                for i in 0..len {
+                    let p = ptr.add(2 * i);
+                    let v = vld1q_f64(p);
+                    let o0 = vsubq_f64(
+                        vsubq_f64(
+                            vaddq_f64(vaddq_f64(vmulq_f64(vb00, v), vmulq_f64(vb01, x01)), vmulq_f64(vb02, x02)),
+                            vmulq_f64(va01, y01),
+                        ),
+                        vmulq_f64(va02, y02),
+                    );
+                    x02 = x01;
+                    x01 = v;
+                    y02 = y01;
+                    y01 = o0;
+
+                    let o1 = vsubq_f64(
+                        vsubq_f64(
+                            vaddq_f64(vaddq_f64(vmulq_f64(vb10, o0), vmulq_f64(vb11, x11)), vmulq_f64(vb12, x12)),
+                            vmulq_f64(va11, y11),
+                        ),
+                        vmulq_f64(va12, y12),
+                    );
+                    x12 = x11;
+                    x11 = o0;
+                    y12 = y11;
+                    y11 = o1;
+                    vst1q_f64(p, o1);
+                }
+                let mut t = [0.0f64; 2];
+                vst1q_f64(t.as_mut_ptr(), x01);
+                st0[k0][0] = t[0];
+                st1[k0][0] = t[1];
+                vst1q_f64(t.as_mut_ptr(), x02);
+                st0[k0][1] = t[0];
+                st1[k0][1] = t[1];
+                vst1q_f64(t.as_mut_ptr(), y01);
+                st0[k0][2] = t[0];
+                st1[k0][2] = t[1];
+                vst1q_f64(t.as_mut_ptr(), y02);
+                st0[k0][3] = t[0];
+                st1[k0][3] = t[1];
+
+                vst1q_f64(t.as_mut_ptr(), x11);
+                st0[k1][0] = t[0];
+                st1[k1][0] = t[1];
+                vst1q_f64(t.as_mut_ptr(), x12);
+                st0[k1][1] = t[0];
+                st1[k1][1] = t[1];
+                vst1q_f64(t.as_mut_ptr(), y11);
+                st0[k1][2] = t[0];
+                st1[k1][2] = t[1];
+                vst1q_f64(t.as_mut_ptr(), y12);
+                st0[k1][3] = t[0];
+                st1[k1][3] = t[1];
+                ai += 2;
+            }
+            if ai < n_act {
+                let k = active[ai];
+                let [cb0, cb1, cb2, ca1, ca2] = s.filters[k].unwrap_unchecked();
+                let vb0 = vdupq_n_f64(cb0);
+                let vb1 = vdupq_n_f64(cb1);
+                let vb2 = vdupq_n_f64(cb2);
+                let va1 = vdupq_n_f64(ca1);
+                let va2 = vdupq_n_f64(ca2);
+                let mut x1 = vld1q_f64([st0[k][0], st1[k][0]].as_ptr());
+                let mut x2 = vld1q_f64([st0[k][1], st1[k][1]].as_ptr());
+                let mut y1 = vld1q_f64([st0[k][2], st1[k][2]].as_ptr());
+                let mut y2 = vld1q_f64([st0[k][3], st1[k][3]].as_ptr());
+                for i in 0..len {
+                    let p = ptr.add(2 * i);
+                    let v = vld1q_f64(p);
+                    let o = vsubq_f64(
+                        vsubq_f64(
+                            vaddq_f64(vaddq_f64(vmulq_f64(vb0, v), vmulq_f64(vb1, x1)), vmulq_f64(vb2, x2)),
+                            vmulq_f64(va1, y1),
+                        ),
+                        vmulq_f64(va2, y2),
+                    );
+                    x2 = x1;
+                    x1 = v;
+                    y2 = y1;
+                    y1 = o;
+                    vst1q_f64(p, o);
+                }
+                let mut t = [0.0f64; 2];
+                vst1q_f64(t.as_mut_ptr(), x1);
+                st0[k][0] = t[0];
+                st1[k][0] = t[1];
+                vst1q_f64(t.as_mut_ptr(), x2);
+                st0[k][1] = t[0];
+                st1[k][1] = t[1];
+                vst1q_f64(t.as_mut_ptr(), y1);
+                st0[k][2] = t[0];
+                st1[k][2] = t[1];
+                vst1q_f64(t.as_mut_ptr(), y2);
+                st0[k][3] = t[0];
+                st1[k][3] = t[1];
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        for &k in &active[..n_act] {
+            if let Some([cb0, cb1, cb2, ca1, ca2]) = s.filters[k] {
+                let (mut x01, mut x02, mut y01, mut y02) = (st0[k][0], st0[k][1], st0[k][2], st0[k][3]);
+                let (mut x11, mut x12, mut y11, mut y12) = (st1[k][0], st1[k][1], st1[k][2], st1[k][3]);
+                for pair in &mut work[..len] {
+                    let v0 = pair[0];
+                    let o0 = cb0 * v0 + cb1 * x01 + cb2 * x02 - ca1 * y01 - ca2 * y02;
+                    x02 = x01;
+                    x01 = v0;
+                    y02 = y01;
+                    y01 = o0;
+                    pair[0] = o0;
+                    let v1 = pair[1];
+                    let o1 = cb0 * v1 + cb1 * x11 + cb2 * x12 - ca1 * y11 - ca2 * y12;
+                    x12 = x11;
+                    x11 = v1;
+                    y12 = y11;
+                    y11 = o1;
+                    pair[1] = o1;
+                }
+                st0[k] = [x01, x02, y01, y02];
+                st1[k] = [x11, x12, y11, y12];
+            }
+        }
+        for i in 0..len {
+            b0[at + i] = (work[i][0] * gain) as f32;
+            b1[at + i] = (work[i][1] * gain) as f32;
+        }
+        at += len;
+    }
+}
+
 pub struct Run {
     params: Params,
     fs: f64,
@@ -518,6 +720,24 @@ impl Run {
         // fade finishes, matching the unit's slice-based handoff.
         if self.fade.is_none() && self.pending.is_some() {
             self.take_pending();
+        }
+        if frames > 0 && ch == 2 && self.fade.is_none() {
+            self.started = true;
+            let (b0, rest) = bufs.split_at_mut(1);
+            let (st0, st_rest) = self.cur_state.split_at_mut(1);
+            let (prev0, prev_rest) = self.previous_input.split_at_mut(MAX_SLICE_FRAMES);
+            run_setting_stereo_block(
+                &self.cur,
+                &mut st0[0],
+                &mut st_rest[0],
+                b0[0],
+                rest[0],
+                prev0,
+                &mut prev_rest[..MAX_SLICE_FRAMES],
+                frames,
+            );
+            self.previous_frames = frames.min(MAX_SLICE_FRAMES);
+            return;
         }
         let keep_from = frames.saturating_sub(MAX_SLICE_FRAMES);
         for i in 0..frames {

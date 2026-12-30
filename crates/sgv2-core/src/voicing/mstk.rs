@@ -970,6 +970,95 @@ impl Mode4Gain {
         f64::from(gain * weight + lowpass * (1.0 - weight))
     }
 
+    /// Batches `Mode4Gain::step` + `Mode4Mix::apply` + `saturate` + `scale`
+    /// over a stereo chunk for a full-rate (`band_factor == 1`) analytic band `b < BANDS - 1`.
+    /// Keeps the 4-stage quadrature allpass state in NEON registers across the
+    /// entire chunk (0 ULP exact vs per-sample `step` + `apply`).
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn apply_chunk_stereo(
+        &mut self,
+        gains: &[f64],
+        ba: &[[f64; 2]],
+        bb: &[[f64; 2]],
+        sat: Option<u32>,
+        out: &mut [[f64; 2]],
+    ) {
+        let len = gains.len();
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is mandatory on aarch64; all slices have at least `len` elements.
+        unsafe {
+            use core::arch::aarch64::*;
+            let b = self.b;
+            let a = self.a;
+            let mut prev_in = self.previous_input;
+            let mut prev_out = self.previous_output;
+            let c0 = vld1_f32([QuadratureEnvelope::A[0], QuadratureEnvelope::B[0]].as_ptr());
+            let c1 = vld1_f32([QuadratureEnvelope::A[1], QuadratureEnvelope::B[1]].as_ptr());
+            let c2 = vld1_f32([QuadratureEnvelope::A[2], QuadratureEnvelope::B[2]].as_ptr());
+            let c3 = vld1_f32([QuadratureEnvelope::A[3], QuadratureEnvelope::B[3]].as_ptr());
+            let coeffs = [c0, c1, c2, c3];
+            let q = &mut self.quadrature;
+            let mut xd = [[vdup_n_f32(0.0); 2]; QUADRATURE_STAGES];
+            let mut yd = [[vdup_n_f32(0.0); 2]; QUADRATURE_STAGES];
+            for s in 0..QUADRATURE_STAGES {
+                for p in 0..2 {
+                    xd[s][p] = vld1_f32([q.arm_a.input_delay[s][p], q.arm_b.input_delay[s][p]].as_ptr());
+                    yd[s][p] = vld1_f32([q.arm_a.output_delay[s][p], q.arm_b.output_delay[s][p]].as_ptr());
+                }
+            }
+            let mut phase = q.phase;
+            let mut da = q.arm_a_delay;
+            let mut tmp = [0.0f32; 2];
+            for i in 0..len {
+                let gain = gains[i] as f32;
+                let lowpass = libm::fmaf(b, gain, libm::fmaf(b, prev_in, a * prev_out));
+                prev_in = gain;
+                prev_out = lowpass;
+                let mut v = vdup_n_f32(gain - lowpass);
+                for s in 0..QUADRATURE_STAGES {
+                    let a2 = coeffs[s];
+                    let o = vadd_f32(vsub_f32(vmul_f32(a2, v), xd[s][phase]), vmul_f32(a2, yd[s][phase]));
+                    xd[s][phase] = v;
+                    yd[s][phase] = o;
+                    v = o;
+                }
+                vst1_f32(tmp.as_mut_ptr(), v);
+                let arm_a = da;
+                da = tmp[0];
+                let arm_b = tmp[1];
+                phase ^= 1;
+                let ratio = mode4_ratio(gain, lowpass);
+                let correction_weight = (1.0 - ratio * ratio).clamp(0.0, 1.0);
+                let m4 = Mode4Mix { gain, lowpass, arm_a, arm_b, correction_weight };
+                let o0 = m4.apply(ba[i][0], bb[i][0]);
+                let o1 = m4.apply(ba[i][1], bb[i][1]);
+                out[i] = [Run::saturate(sat, o0), Run::saturate(sat, o1)];
+            }
+            self.previous_input = prev_in;
+            self.previous_output = prev_out;
+            q.phase = phase;
+            q.arm_a_delay = da;
+            for s in 0..QUADRATURE_STAGES {
+                for p in 0..2 {
+                    vst1_f32(tmp.as_mut_ptr(), xd[s][p]);
+                    q.arm_a.input_delay[s][p] = tmp[0];
+                    q.arm_b.input_delay[s][p] = tmp[1];
+                    vst1_f32(tmp.as_mut_ptr(), yd[s][p]);
+                    q.arm_a.output_delay[s][p] = tmp[0];
+                    q.arm_b.output_delay[s][p] = tmp[1];
+                }
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        for i in 0..len {
+            let m4 = self.step(gains[i]);
+            let o0 = m4.apply(ba[i][0], bb[i][0]);
+            let o1 = m4.apply(ba[i][1], bb[i][1]);
+            out[i] = [Run::saturate(sat, o0), Run::saturate(sat, o1)];
+        }
+    }
+
     #[inline]
     fn step(&mut self, gain: f64) -> Mode4Mix {
         let gain = gain as f32;
@@ -1856,7 +1945,92 @@ impl Run {
             let len = buf_a.len().min(buf_b.len());
             let base_a = buf_a.as_mut_ptr().cast::<f64>();
             let base_b = buf_b.as_mut_ptr().cast::<f64>();
-            for (si, s) in sections.iter().enumerate() {
+            let n_sec = sections.len();
+            let mut si = 0;
+            while si + 1 < n_sec {
+                let s0 = &sections[si];
+                let s1 = &sections[si + 1];
+                let b00 = vdupq_n_f64(s0.b0);
+                let b01 = vdupq_n_f64(s0.b1);
+                let b02 = vdupq_n_f64(s0.b2);
+                let a01 = vdupq_n_f64(s0.a1);
+                let a02 = vdupq_n_f64(s0.a2);
+                let mut za00 = vld1q_f64([state_a0[si][0] as f64, state_a1[si][0] as f64].as_ptr());
+                let mut za01 = vld1q_f64([state_a0[si][1] as f64, state_a1[si][1] as f64].as_ptr());
+                let mut zb00 = vld1q_f64([state_b0[si][0] as f64, state_b1[si][0] as f64].as_ptr());
+                let mut zb01 = vld1q_f64([state_b0[si][1] as f64, state_b1[si][1] as f64].as_ptr());
+
+                let b10 = vdupq_n_f64(s1.b0);
+                let b11 = vdupq_n_f64(s1.b1);
+                let b12 = vdupq_n_f64(s1.b2);
+                let a11 = vdupq_n_f64(s1.a1);
+                let a12 = vdupq_n_f64(s1.a2);
+                let mut za10 = vld1q_f64([state_a0[si + 1][0] as f64, state_a1[si + 1][0] as f64].as_ptr());
+                let mut za11 = vld1q_f64([state_a0[si + 1][1] as f64, state_a1[si + 1][1] as f64].as_ptr());
+                let mut zb10 = vld1q_f64([state_b0[si + 1][0] as f64, state_b1[si + 1][0] as f64].as_ptr());
+                let mut zb11 = vld1q_f64([state_b0[si + 1][1] as f64, state_b1[si + 1][1] as f64].as_ptr());
+
+                for i in 0..len {
+                    let pa = base_a.add(2 * i);
+                    let pb = base_b.add(2 * i);
+                    let va = vld1q_f64(pa);
+                    let vb = vld1q_f64(pb);
+
+                    let oa0 = vaddq_f64(vmulq_f64(b00, va), za00);
+                    let ob0 = vaddq_f64(vmulq_f64(b00, vb), zb00);
+                    let na00 = vaddq_f64(vsubq_f64(vmulq_f64(b01, va), vmulq_f64(a01, oa0)), za01);
+                    let nb00 = vaddq_f64(vsubq_f64(vmulq_f64(b01, vb), vmulq_f64(a01, ob0)), zb01);
+                    let na01 = vsubq_f64(vmulq_f64(b02, va), vmulq_f64(a02, oa0));
+                    let nb01 = vsubq_f64(vmulq_f64(b02, vb), vmulq_f64(a02, ob0));
+                    za00 = vcvt_f64_f32(vcvt_f32_f64(na00));
+                    zb00 = vcvt_f64_f32(vcvt_f32_f64(nb00));
+                    za01 = vcvt_f64_f32(vcvt_f32_f64(na01));
+                    zb01 = vcvt_f64_f32(vcvt_f32_f64(nb01));
+
+                    let oa1 = vaddq_f64(vmulq_f64(b10, oa0), za10);
+                    let ob1 = vaddq_f64(vmulq_f64(b10, ob0), zb10);
+                    let na10 = vaddq_f64(vsubq_f64(vmulq_f64(b11, oa0), vmulq_f64(a11, oa1)), za11);
+                    let nb10 = vaddq_f64(vsubq_f64(vmulq_f64(b11, ob0), vmulq_f64(a11, ob1)), zb11);
+                    let na11 = vsubq_f64(vmulq_f64(b12, oa0), vmulq_f64(a12, oa1));
+                    let nb11 = vsubq_f64(vmulq_f64(b12, ob0), vmulq_f64(a12, ob1));
+                    za10 = vcvt_f64_f32(vcvt_f32_f64(na10));
+                    zb10 = vcvt_f64_f32(vcvt_f32_f64(nb10));
+                    za11 = vcvt_f64_f32(vcvt_f32_f64(na11));
+                    zb11 = vcvt_f64_f32(vcvt_f32_f64(nb11));
+
+                    vst1q_f64(pa, oa1);
+                    vst1q_f64(pb, ob1);
+                }
+                let mut tmp = [0.0f32; 2];
+                vst1_f32(tmp.as_mut_ptr(), vcvt_f32_f64(za00));
+                state_a0[si][0] = tmp[0];
+                state_a1[si][0] = tmp[1];
+                vst1_f32(tmp.as_mut_ptr(), vcvt_f32_f64(za01));
+                state_a0[si][1] = tmp[0];
+                state_a1[si][1] = tmp[1];
+                vst1_f32(tmp.as_mut_ptr(), vcvt_f32_f64(zb00));
+                state_b0[si][0] = tmp[0];
+                state_b1[si][0] = tmp[1];
+                vst1_f32(tmp.as_mut_ptr(), vcvt_f32_f64(zb01));
+                state_b0[si][1] = tmp[0];
+                state_b1[si][1] = tmp[1];
+
+                vst1_f32(tmp.as_mut_ptr(), vcvt_f32_f64(za10));
+                state_a0[si + 1][0] = tmp[0];
+                state_a1[si + 1][0] = tmp[1];
+                vst1_f32(tmp.as_mut_ptr(), vcvt_f32_f64(za11));
+                state_a0[si + 1][1] = tmp[0];
+                state_a1[si + 1][1] = tmp[1];
+                vst1_f32(tmp.as_mut_ptr(), vcvt_f32_f64(zb10));
+                state_b0[si + 1][0] = tmp[0];
+                state_b1[si + 1][0] = tmp[1];
+                vst1_f32(tmp.as_mut_ptr(), vcvt_f32_f64(zb11));
+                state_b0[si + 1][1] = tmp[0];
+                state_b1[si + 1][1] = tmp[1];
+                si += 2;
+            }
+            if si < n_sec {
+                let s = &sections[si];
                 let b0 = vdupq_n_f64(s.b0);
                 let b1 = vdupq_n_f64(s.b1);
                 let b2 = vdupq_n_f64(s.b2);
@@ -2331,6 +2505,58 @@ impl Run {
         Self::saturate(flavor, gain * x)
     }
 
+    /// Vectorized stereo analytic envelope magnitude:
+    /// `out[i] = max_c( (f64::from(sqrtf((a[i][c] as f32)^2 + (b[i][c] as f32)^2)) * bw) as f32 as f64 )`
+    /// 0 ULP bit-exact vs scalar `libm::sqrtf`.
+    #[inline]
+    fn analytic_env_chunk(ba: &[[f64; 2]], bb: &[[f64; 2]], bw: f64, out: &mut [f64]) {
+        let len = out.len();
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is mandatory on aarch64; `ba`, `bb`, `out` all cover `len` frames.
+        unsafe {
+            use core::arch::aarch64::*;
+            let pa = ba.as_ptr().cast::<f64>();
+            let pb = bb.as_ptr().cast::<f64>();
+            let vbw = vdupq_n_f64(bw);
+            let mut i = 0;
+            while i + 1 < len {
+                let a0 = vcvt_f32_f64(vld1q_f64(pa.add(2 * i)));
+                let a1 = vcvt_f32_f64(vld1q_f64(pa.add(2 * i + 2)));
+                let b0 = vcvt_f32_f64(vld1q_f64(pb.add(2 * i)));
+                let b1 = vcvt_f32_f64(vld1q_f64(pb.add(2 * i + 2)));
+                let a4 = vcombine_f32(a0, a1);
+                let b4 = vcombine_f32(b0, b1);
+                let mag4 = vsqrtq_f32(vaddq_f32(vmulq_f32(a4, a4), vmulq_f32(b4, b4)));
+                let m0 = vcvt_f32_f64(vmulq_f64(vcvt_f64_f32(vget_low_f32(mag4)), vbw));
+                let m1 = vcvt_f32_f64(vmulq_f64(vcvt_f64_f32(vget_high_f32(mag4)), vbw));
+                let d00 = f64::from(vget_lane_f32::<0>(m0));
+                let d01 = f64::from(vget_lane_f32::<1>(m0));
+                let d10 = f64::from(vget_lane_f32::<0>(m1));
+                let d11 = f64::from(vget_lane_f32::<1>(m1));
+                out[i] = d00.max(d01);
+                out[i + 1] = d10.max(d11);
+                i += 2;
+            }
+            if i < len {
+                let a0 = vcvt_f32_f64(vld1q_f64(pa.add(2 * i)));
+                let b0 = vcvt_f32_f64(vld1q_f64(pb.add(2 * i)));
+                let mag = vsqrt_f32(vadd_f32(vmul_f32(a0, a0), vmul_f32(b0, b0)));
+                let m = vcvt_f32_f64(vmulq_f64(vcvt_f64_f32(mag), vbw));
+                out[i] = f64::from(vget_lane_f32::<0>(m)).max(f64::from(vget_lane_f32::<1>(m)));
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        for i in 0..len {
+            let a0 = ba[i][0] as f32;
+            let q0 = bb[i][0] as f32;
+            let a1 = ba[i][1] as f32;
+            let q1 = bb[i][1] as f32;
+            let d0 = (f64::from(libm::sqrtf(a0 * a0 + q0 * q0)) * bw) as f32 as f64;
+            let d1 = (f64::from(libm::sqrtf(a1 * a1 + q1 * q1)) * bw) as f32 as f64;
+            out[i] = d0.max(d1);
+        }
+    }
+
     #[inline]
     fn stereo_state_is_finite(&self) -> bool {
         self.half_analysis_low_a[..2].iter().flatten().flatten().flatten().all(|v| v.is_finite())
@@ -2660,92 +2886,150 @@ impl Run {
             }
 
             if self.analytic_pick {
-                for i in 0..len {
-                    let band_sample: [bool; BANDS] = core::array::from_fn(|b| self.band_phase[b] == 0);
-                    let mut detector = [0.0f64; BANDS];
-                    let mut overshoot = [0.0f64; BANDS];
-                    for b in 0..BANDS {
-                        let bw = self.detector_bandwidth[b];
-                        if !self.overshoot_compensation {
-                            let a0 = bands_a[b][i][0] as f32;
-                            let q0 = bands_b[b][i][0] as f32;
-                            let a1 = bands_a[b][i][1] as f32;
-                            let q1 = bands_b[b][i][1] as f32;
-                            let d0 = (f64::from(libm::sqrtf(a0 * a0 + q0 * q0)) * bw) as f32 as f64;
-                            let d1 = (f64::from(libm::sqrtf(a1 * a1 + q1 * q1)) * bw) as f32 as f64;
-                            detector[b] = d0.max(d1);
-                        } else if self.band_factor[b] <= 1 || band_sample[b] {
-                            let pa0 = self.phase_stage(0, 0, b, bands_a[b][i][0]) as f32;
-                            let pq0 = self.phase_stage(1, 0, b, bands_b[b][i][0]) as f32;
-                            let o0 = (f64::from(libm::sqrtf(pa0 * pa0 + pq0 * pq0)) * bw) as f32 as f64;
-                            let pa1 = self.phase_stage(0, 1, b, bands_a[b][i][1]) as f32;
-                            let pq1 = self.phase_stage(1, 1, b, bands_b[b][i][1]) as f32;
-                            let o1 = (f64::from(libm::sqrtf(pa1 * pa1 + pq1 * pq1)) * bw) as f32 as f64;
-                            overshoot[b] = o0.max(o1);
-                        }
-                    }
-
-                    let mut gain = [0.0; BANDS];
-                    for b in 0..BANDS {
-                        if self.band_factor[b] > 1 && !band_sample[b] {
-                            continue;
-                        }
-                        let mut p = if self.overshoot_compensation { overshoot[b] } else { detector[b] };
-                        let update = self.detector_phase[b] == 0;
-                        let input = if update {
-                            if b == 0 && self.band_zero_pick_lag {
-                                p = core::mem::replace(&mut self.band_zero_previous_pick, p);
-                            }
-                            let held = self.window_max(b, p);
-                            Some(self.update_gain(b, held))
-                        } else {
-                            None
-                        };
-                        gain[b] = match self.band[b].mode {
-                            BandMode::Active => self.gain_src[b].step(input),
-                            BandMode::Pass => 1.0,
-                            BandMode::Mute => 0.0,
-                        };
-                        self.detector_phase[b] += 1;
-                        if self.detector_phase[b] == self.detector_factor[b] {
-                            self.detector_phase[b] = 0;
-                        }
-                    }
-                    for b in 0..BANDS {
-                        let scale = if self.band_factor[b] > 1 { self.band_factor[b] as f64 } else { 1.0 };
-                        let sat = self.band[b].saturation;
-                        if self.band_factor[b] > 1 && !band_sample[b] {
-                            let z = Self::saturate(sat, 0.0) * scale;
-                            processed[b][i] = [z, z];
-                        } else if b + 1 == BANDS {
-                            let g = self.mode4_gain[b].step_real(gain[b]) as f32;
-                            let o0 = (((bands_a[b][i][0] as f32 + bands_b[b][i][0] as f32) * g)
-                                * core::f32::consts::FRAC_1_SQRT_2) as f64;
-                            let o1 = (((bands_a[b][i][1] as f32 + bands_b[b][i][1] as f32) * g)
-                                * core::f32::consts::FRAC_1_SQRT_2) as f64;
-                            processed[b][i] = [Self::saturate(sat, o0) * scale, Self::saturate(sat, o1) * scale];
-                        } else {
-                            let m4 = self.mode4_gain[b].step(gain[b]);
-                            let o0 = m4.apply(bands_a[b][i][0], bands_b[b][i][0]);
-                            let o1 = m4.apply(bands_a[b][i][1], bands_b[b][i][1]);
-                            processed[b][i] = [Self::saturate(sat, o0) * scale, Self::saturate(sat, o1) * scale];
-                        }
-                    }
-
-                    if self.env.iter().any(|v| !v.is_finite()) {
-                        self.env = [0.0; BANDS];
-                    }
-                    for b in 0..BANDS {
-                        self.band_phase[b] += 1;
-                        if self.band_phase[b] == self.band_factor[b] {
-                            self.band_phase[b] = 0;
-                        }
-                    }
-                    self.phase_band_zero_phase += 1;
-                    if self.phase_band_zero_phase == self.phase_band_zero_factor {
-                        self.phase_band_zero_phase = 0;
+                // Precompute full-rate band phase compensation and analytic
+                // envelope magnitudes in vectorized chunks (0 ULP exact).
+                let mut env_buf = [[0.0f64; CHUNK]; BANDS];
+                let mut phase_a = [[0.0f64; 2]; CHUNK];
+                let mut phase_b = [[0.0f64; 2]; CHUNK];
+                for b in 0..BANDS {
+                    let bw = self.detector_bandwidth[b];
+                    if !self.overshoot_compensation {
+                        Self::analytic_env_chunk(&bands_a[b][..len], &bands_b[b][..len], bw, &mut env_buf[b][..len]);
+                    } else if self.band_factor[b] <= 1 {
+                        phase_a[..len].copy_from_slice(&bands_a[b][..len]);
+                        phase_b[..len].copy_from_slice(&bands_b[b][..len]);
+                        let (ps_a, ps_b_rest) = self.phase_state.split_at_mut(1);
+                        let (pa0, pa_r) = ps_a[0].split_at_mut(1);
+                        let (pb0, pb_r) = ps_b_rest[0].split_at_mut(1);
+                        Self::run_sections_block_2ch_pair(
+                            &self.phase_path[b].section[..self.phase_path[b].count],
+                            &mut pa0[0][b],
+                            &mut pa_r[0][b],
+                            &mut phase_a[..len],
+                            &mut pb0[0][b],
+                            &mut pb_r[0][b],
+                            &mut phase_b[..len],
+                        );
+                        Self::analytic_env_chunk(&phase_a[..len], &phase_b[..len], bw, &mut env_buf[b][..len]);
                     }
                 }
+
+                // Process each band independently across the chunk: full-rate bands
+                // keep Mode4Gain's quadrature state in NEON registers across all 64
+                // frames, while decimated bands step only on their sampled frames.
+                for b in 0..BANDS {
+                    let bf = self.band_factor[b];
+                    let lag = b == 0 && self.band_zero_pick_lag;
+                    let mode = self.band[b].mode;
+                    let det_fac = self.detector_factor[b];
+                    let sat = self.band[b].saturation;
+                    if bf <= 1 {
+                        let mut gains = [0.0f64; CHUNK];
+                        for i in 0..len {
+                            let mut p = env_buf[b][i];
+                            let update = self.detector_phase[b] == 0;
+                            let input = if update {
+                                if lag {
+                                    p = core::mem::replace(&mut self.band_zero_previous_pick, p);
+                                }
+                                let held = self.window_max(b, p);
+                                Some(self.update_gain(b, held))
+                            } else {
+                                None
+                            };
+                            gains[i] = match mode {
+                                BandMode::Active => self.gain_src[b].step(input),
+                                BandMode::Pass => 1.0,
+                                BandMode::Mute => 0.0,
+                            };
+                            let np = self.detector_phase[b] + 1;
+                            self.detector_phase[b] = if np == det_fac { 0 } else { np };
+                        }
+                        if b + 1 == BANDS {
+                            for i in 0..len {
+                                let g = self.mode4_gain[b].step_real(gains[i]) as f32;
+                                let o0 = (((bands_a[b][i][0] as f32 + bands_b[b][i][0] as f32) * g)
+                                    * core::f32::consts::FRAC_1_SQRT_2) as f64;
+                                let o1 = (((bands_a[b][i][1] as f32 + bands_b[b][i][1] as f32) * g)
+                                    * core::f32::consts::FRAC_1_SQRT_2) as f64;
+                                processed[b][i] = [Self::saturate(sat, o0), Self::saturate(sat, o1)];
+                            }
+                        } else {
+                            self.mode4_gain[b].apply_chunk_stereo(
+                                &gains[..len],
+                                &bands_a[b][..len],
+                                &bands_b[b][..len],
+                                sat,
+                                &mut processed[b][..len],
+                            );
+                        }
+                    } else {
+                        let scale = bf as f64;
+                        let z = Self::saturate(sat, 0.0) * scale;
+                        let bw = self.detector_bandwidth[b];
+                        let mut bp = self.band_phase[b];
+                        for i in 0..len {
+                            if bp != 0 {
+                                processed[b][i] = [z, z];
+                            } else {
+                                let mut p = if self.overshoot_compensation {
+                                    let pa0 = self.phase_stage(0, 0, b, bands_a[b][i][0]) as f32;
+                                    let pq0 = self.phase_stage(1, 0, b, bands_b[b][i][0]) as f32;
+                                    let o0 = (f64::from(libm::sqrtf(pa0 * pa0 + pq0 * pq0)) * bw) as f32 as f64;
+                                    let pa1 = self.phase_stage(0, 1, b, bands_a[b][i][1]) as f32;
+                                    let pq1 = self.phase_stage(1, 1, b, bands_b[b][i][1]) as f32;
+                                    let o1 = (f64::from(libm::sqrtf(pa1 * pa1 + pq1 * pq1)) * bw) as f32 as f64;
+                                    o0.max(o1)
+                                } else {
+                                    env_buf[b][i]
+                                };
+                                let update = self.detector_phase[b] == 0;
+                                let input = if update {
+                                    if lag {
+                                        p = core::mem::replace(&mut self.band_zero_previous_pick, p);
+                                    }
+                                    let held = self.window_max(b, p);
+                                    Some(self.update_gain(b, held))
+                                } else {
+                                    None
+                                };
+                                let gain_b = match mode {
+                                    BandMode::Active => self.gain_src[b].step(input),
+                                    BandMode::Pass => 1.0,
+                                    BandMode::Mute => 0.0,
+                                };
+                                let np = self.detector_phase[b] + 1;
+                                self.detector_phase[b] = if np == det_fac { 0 } else { np };
+                                if b + 1 == BANDS {
+                                    let g = self.mode4_gain[b].step_real(gain_b) as f32;
+                                    let o0 = (((bands_a[b][i][0] as f32 + bands_b[b][i][0] as f32) * g)
+                                        * core::f32::consts::FRAC_1_SQRT_2)
+                                        as f64;
+                                    let o1 = (((bands_a[b][i][1] as f32 + bands_b[b][i][1] as f32) * g)
+                                        * core::f32::consts::FRAC_1_SQRT_2)
+                                        as f64;
+                                    processed[b][i] =
+                                        [Self::saturate(sat, o0) * scale, Self::saturate(sat, o1) * scale];
+                                } else {
+                                    let m4 = self.mode4_gain[b].step(gain_b);
+                                    let o0 = m4.apply(bands_a[b][i][0], bands_b[b][i][0]);
+                                    let o1 = m4.apply(bands_a[b][i][1], bands_b[b][i][1]);
+                                    processed[b][i] =
+                                        [Self::saturate(sat, o0) * scale, Self::saturate(sat, o1) * scale];
+                                }
+                            }
+                            bp += 1;
+                            if bp == bf {
+                                bp = 0;
+                            }
+                        }
+                        self.band_phase[b] = bp;
+                    }
+                }
+                if self.env.iter().any(|v| !v.is_finite()) {
+                    self.env = [0.0; BANDS];
+                }
+                self.phase_band_zero_phase = (self.phase_band_zero_phase + len) % self.phase_band_zero_factor;
             } else {
                 let overshoot_on = self.overshoot_compensation;
                 let phase_b0_full = self.phase_band_zero_factor == 1;

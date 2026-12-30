@@ -884,8 +884,29 @@ impl Run {
             for (m, x) in self.mono[..frames].iter_mut().zip(w.iter()) {
                 *m += *x;
             }
-            self.hp[c].run(w);
-            self.ap[c].run(w);
+        }
+        if ch == 2 {
+            let (w0, w_rest) = self.work.split_at_mut(1);
+            let (hp0, hp_rest) = self.hp.split_at_mut(1);
+            let (ap0, ap_rest) = self.ap.split_at_mut(1);
+            crate::vdsp::Cascade::run_stereo(
+                &mut hp0[0],
+                &mut hp_rest[0],
+                &mut w0[0][..frames],
+                &mut w_rest[0][..frames],
+            );
+            crate::vdsp::Cascade::run_stereo(
+                &mut ap0[0],
+                &mut ap_rest[0],
+                &mut w0[0][..frames],
+                &mut w_rest[0][..frames],
+            );
+        } else {
+            for c in 0..ch {
+                let w = &mut self.work[c][..frames];
+                self.hp[c].run(w);
+                self.ap[c].run(w);
+            }
         }
         self.lp.run(&mut self.mono[..frames]);
         let mut n = 0;

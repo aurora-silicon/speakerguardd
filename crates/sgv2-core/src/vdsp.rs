@@ -381,6 +381,116 @@ impl Cascade {
             }
         }
     }
+
+    /// Runs two multichannel cascades in lockstep across stereo buffers using
+    /// `float32x2_t` NEON FMA on aarch64 (0 ULP exact vs two `Cascade::run` calls).
+    pub fn run_stereo(c0: &mut Cascade, c1: &mut Cascade, b0: &mut [f32], b1: &mut [f32]) {
+        let len = b0.len().min(b1.len());
+        if !c0.multichannel || !c1.multichannel || c0.n != c1.n || len == 0 {
+            c0.run(b0);
+            c1.run(b1);
+            return;
+        }
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is mandatory on aarch64; `i < len` stays in bounds of `b0` and `b1`.
+        unsafe {
+            use core::arch::aarch64::*;
+            const CHUNK: usize = 128;
+            let mut work = [[0.0f32; 2]; CHUNK];
+            let mut at = 0;
+            while at < len {
+                let n = CHUNK.min(len - at);
+                for k in 0..n {
+                    work[k] = [b0[at + k], b1[at + k]];
+                }
+                let ptr = work.as_mut_ptr().cast::<f32>();
+                let mut si = 0;
+                while si + 1 < c0.n {
+                    let s0a = &c0.s[si];
+                    let s0b = &c1.s[si];
+                    let s1a = &c0.s[si + 1];
+                    let s1b = &c1.s[si + 1];
+                    let vb00 = vld1_f32([s0a.b[0], s0b.b[0]].as_ptr());
+                    let vb01 = vld1_f32([s0a.b[1], s0b.b[1]].as_ptr());
+                    let vb02 = vld1_f32([s0a.b[2], s0b.b[2]].as_ptr());
+                    let vna01 = vld1_f32([-s0a.a[0], -s0b.a[0]].as_ptr());
+                    let vna02 = vld1_f32([-s0a.a[1], -s0b.a[1]].as_ptr());
+                    let mut vz01 = vld1_f32([s0a.z[0], s0b.z[0]].as_ptr());
+                    let mut vz02 = vld1_f32([s0a.z[1], s0b.z[1]].as_ptr());
+
+                    let vb10 = vld1_f32([s1a.b[0], s1b.b[0]].as_ptr());
+                    let vb11 = vld1_f32([s1a.b[1], s1b.b[1]].as_ptr());
+                    let vb12 = vld1_f32([s1a.b[2], s1b.b[2]].as_ptr());
+                    let vna11 = vld1_f32([-s1a.a[0], -s1b.a[0]].as_ptr());
+                    let vna12 = vld1_f32([-s1a.a[1], -s1b.a[1]].as_ptr());
+                    let mut vz11 = vld1_f32([s1a.z[0], s1b.z[0]].as_ptr());
+                    let mut vz12 = vld1_f32([s1a.z[1], s1b.z[1]].as_ptr());
+
+                    for k in 0..n {
+                        let p = ptr.add(2 * k);
+                        let x = vld1_f32(p);
+                        let y0 = vfma_f32(vz01, vb00, x);
+                        vz01 = vfma_f32(vfma_f32(vz02, vb01, x), vna01, y0);
+                        vz02 = vfma_f32(vmul_f32(vb02, x), vna02, y0);
+                        let y1 = vfma_f32(vz11, vb10, y0);
+                        vz11 = vfma_f32(vfma_f32(vz12, vb11, y0), vna11, y1);
+                        vz12 = vfma_f32(vmul_f32(vb12, y0), vna12, y1);
+                        vst1_f32(p, y1);
+                    }
+                    let mut t = [0.0f32; 2];
+                    vst1_f32(t.as_mut_ptr(), vz01);
+                    c0.s[si].z[0] = t[0];
+                    c1.s[si].z[0] = t[1];
+                    vst1_f32(t.as_mut_ptr(), vz02);
+                    c0.s[si].z[1] = t[0];
+                    c1.s[si].z[1] = t[1];
+                    vst1_f32(t.as_mut_ptr(), vz11);
+                    c0.s[si + 1].z[0] = t[0];
+                    c1.s[si + 1].z[0] = t[1];
+                    vst1_f32(t.as_mut_ptr(), vz12);
+                    c0.s[si + 1].z[1] = t[0];
+                    c1.s[si + 1].z[1] = t[1];
+                    si += 2;
+                }
+                if si < c0.n {
+                    let s0a = &c0.s[si];
+                    let s0b = &c1.s[si];
+                    let vb0 = vld1_f32([s0a.b[0], s0b.b[0]].as_ptr());
+                    let vb1 = vld1_f32([s0a.b[1], s0b.b[1]].as_ptr());
+                    let vb2 = vld1_f32([s0a.b[2], s0b.b[2]].as_ptr());
+                    let vna1 = vld1_f32([-s0a.a[0], -s0b.a[0]].as_ptr());
+                    let vna2 = vld1_f32([-s0a.a[1], -s0b.a[1]].as_ptr());
+                    let mut vz1 = vld1_f32([s0a.z[0], s0b.z[0]].as_ptr());
+                    let mut vz2 = vld1_f32([s0a.z[1], s0b.z[1]].as_ptr());
+                    for k in 0..n {
+                        let p = ptr.add(2 * k);
+                        let x = vld1_f32(p);
+                        let y = vfma_f32(vz1, vb0, x);
+                        vz1 = vfma_f32(vfma_f32(vz2, vb1, x), vna1, y);
+                        vz2 = vfma_f32(vmul_f32(vb2, x), vna2, y);
+                        vst1_f32(p, y);
+                    }
+                    let mut t = [0.0f32; 2];
+                    vst1_f32(t.as_mut_ptr(), vz1);
+                    c0.s[si].z[0] = t[0];
+                    c1.s[si].z[0] = t[1];
+                    vst1_f32(t.as_mut_ptr(), vz2);
+                    c0.s[si].z[1] = t[0];
+                    c1.s[si].z[1] = t[1];
+                }
+                for k in 0..n {
+                    b0[at + k] = work[k][0];
+                    b1[at + k] = work[k][1];
+                }
+                at += n;
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            c0.run(b0);
+            c1.run(b1);
+        }
+    }
 }
 
 #[cfg(test)]

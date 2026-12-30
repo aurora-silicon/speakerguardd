@@ -169,7 +169,7 @@ impl Params {
         }
         let link_channel_energies = bool_word(words[1])?;
         let latency_frames = usize::try_from(words[2] as i64).ok()?;
-        if words[2] != latency_frames as f64 || !(1..=4096).contains(&latency_frames) {
+        if words[2] != latency_frames as f64 || !matches!(latency_frames, 256 | 384 | 512) {
             return None;
         }
         let conservative_fallback = bool_word(words[3])?;
@@ -572,17 +572,695 @@ struct State {
     spectral: Spectral,
 }
 
-#[cfg(not(feature = "lowflow-conservative"))]
+#[cfg(all(test, not(feature = "lowflow-conservative")))]
 #[derive(Clone, Copy, Default)]
 struct Complex {
     re: f64,
     im: f64,
 }
 
+/// Precomputed split-complex (SoA) radix-4/2 (and optional outer radix-3) FFT
+/// plan for `n` in `{pow2, 3 * pow2}`. Storing real and imaginary parts in
+/// separate contiguous arrays lets `float64x2_t` NEON execute two full
+/// butterflies in parallel with zero lane shuffles. All tables are allocated
+/// once at construction; forward/inverse routines are strictly allocation-free.
 #[cfg(not(feature = "lowflow-conservative"))]
-impl Complex {
-    fn mul(self, other: Self) -> Self {
-        Self { re: self.re * other.re - self.im * other.im, im: self.re * other.im + self.im * other.re }
+struct FftPlan {
+    n: usize,
+    /// Inner power-of-two sub-FFT length (`n` if power of two, else `n / 3`).
+    m: usize,
+    /// True when `n == 3 * m`.
+    has_radix3: bool,
+    /// True when the first stage of the `m`-point sub-FFT is radix-2 (odd log2(m)).
+    first_radix2: bool,
+    /// Digit-reversal permutation of length `m` for the DIT stages `[2?, 4, 4, ...]`.
+    perm: Box<[usize]>,
+    /// SoA radix-4 stage twiddles: for each stage with quarter-size `s > 1`,
+    /// laid out as `w1[0..s], w2[0..s], w3[0..s]`.
+    fwd_r4_re: Box<[f64]>,
+    fwd_r4_im: Box<[f64]>,
+    inv_r4_re: Box<[f64]>,
+    inv_r4_im: Box<[f64]>,
+    /// SoA outer radix-3 twiddles of length `2 * m`: `w1[0..m], w2[0..m]`.
+    fwd_r3_re: Box<[f64]>,
+    fwd_r3_im: Box<[f64]>,
+    inv_r3_re: Box<[f64]>,
+    inv_r3_im: Box<[f64]>,
+    /// Twiddles for length-`2 * n` real-to-complex unpack / complex-to-real pack:
+    /// `exp(-2*pi*i*k / (2*n))` for `k in 0..n/2 + 1`.
+    r2c_re: Box<[f64]>,
+    r2c_im: Box<[f64]>,
+}
+
+#[cfg(not(feature = "lowflow-conservative"))]
+impl FftPlan {
+    fn new(n: usize) -> Self {
+        let (has_radix3, m) = if n.is_power_of_two() {
+            (false, n)
+        } else {
+            assert_eq!(n % 3, 0, "FftPlan length {n} must be 2^k or 3*2^k");
+            assert!((n / 3).is_power_of_two(), "FftPlan length {n} must be 2^k or 3*2^k");
+            (true, n / 3)
+        };
+        assert!(m >= 16, "FftPlan radix-2/4 sub-length {m} (from n={n}) must be >= 16");
+        let log2_m = m.trailing_zeros() as usize;
+        let first_radix2 = (log2_m & 1) == 1;
+
+        let mut radices = Vec::new();
+        if first_radix2 {
+            radices.push(2usize);
+        }
+        radices.resize(radices.len() + log2_m / 2, 4usize);
+
+        let mut perm = vec![0usize; m];
+        for (i, slot) in perm.iter_mut().enumerate() {
+            let mut idx = i;
+            let mut rev = 0usize;
+            for &r in &radices {
+                rev = rev * r + (idx % r);
+                idx /= r;
+            }
+            *slot = rev;
+        }
+
+        let mut fwd_r4_re = Vec::new();
+        let mut fwd_r4_im = Vec::new();
+        let mut inv_r4_re = Vec::new();
+        let mut inv_r4_im = Vec::new();
+        let mut s = if first_radix2 { 2usize } else { 1usize };
+        while s < m {
+            let span = s * 4;
+            if s > 1 {
+                for mult in 1..=3usize {
+                    for k in 0..s {
+                        let phase = -2.0 * core::f64::consts::PI * (k * mult) as f64 / span as f64;
+                        let c = libm::cos(phase);
+                        let sn = libm::sin(phase);
+                        fwd_r4_re.push(c);
+                        fwd_r4_im.push(sn);
+                        inv_r4_re.push(c);
+                        inv_r4_im.push(-sn);
+                    }
+                }
+            }
+            s = span;
+        }
+
+        let mut fwd_r3_re = Vec::new();
+        let mut fwd_r3_im = Vec::new();
+        let mut inv_r3_re = Vec::new();
+        let mut inv_r3_im = Vec::new();
+        if has_radix3 {
+            fwd_r3_re.reserve_exact(2 * m);
+            fwd_r3_im.reserve_exact(2 * m);
+            inv_r3_re.reserve_exact(2 * m);
+            inv_r3_im.reserve_exact(2 * m);
+            for mult in 1..=2usize {
+                for k in 0..m {
+                    let phase = -2.0 * core::f64::consts::PI * (k * mult) as f64 / n as f64;
+                    let c = libm::cos(phase);
+                    let sn = libm::sin(phase);
+                    fwd_r3_re.push(c);
+                    fwd_r3_im.push(sn);
+                    inv_r3_re.push(c);
+                    inv_r3_im.push(-sn);
+                }
+            }
+        }
+
+        let half_r2c = n / 2 + 1;
+        let mut r2c_re = Vec::with_capacity(half_r2c);
+        let mut r2c_im = Vec::with_capacity(half_r2c);
+        for k in 0..half_r2c {
+            let phase = -2.0 * core::f64::consts::PI * k as f64 / (2 * n) as f64;
+            r2c_re.push(libm::cos(phase));
+            r2c_im.push(libm::sin(phase));
+        }
+
+        Self {
+            n,
+            m,
+            has_radix3,
+            first_radix2,
+            perm: perm.into_boxed_slice(),
+            fwd_r4_re: fwd_r4_re.into_boxed_slice(),
+            fwd_r4_im: fwd_r4_im.into_boxed_slice(),
+            inv_r4_re: inv_r4_re.into_boxed_slice(),
+            inv_r4_im: inv_r4_im.into_boxed_slice(),
+            fwd_r3_re: fwd_r3_re.into_boxed_slice(),
+            fwd_r3_im: fwd_r3_im.into_boxed_slice(),
+            inv_r3_re: inv_r3_re.into_boxed_slice(),
+            inv_r3_im: inv_r3_im.into_boxed_slice(),
+            r2c_re: r2c_re.into_boxed_slice(),
+            r2c_im: r2c_im.into_boxed_slice(),
+        }
+    }
+
+    #[inline]
+    fn fft_m_soa(&self, re: &mut [f64], im: &mut [f64], inverse: bool) {
+        let m = self.m;
+        debug_assert_eq!(re.len(), m);
+        debug_assert_eq!(im.len(), m);
+        let (tw_re, tw_im) =
+            if inverse { (&self.inv_r4_re, &self.inv_r4_im) } else { (&self.fwd_r4_re, &self.fwd_r4_im) };
+        let mut tw_at = 0usize;
+
+        let mut s = if self.first_radix2 {
+            // Stage 0: radix-2 with unit twiddles.
+            #[cfg(target_arch = "aarch64")]
+            // SAFETY: NEON is mandatory on aarch64; `m >= 8` is a multiple of 4.
+            unsafe {
+                use core::arch::aarch64::*;
+                let pr = re.as_mut_ptr();
+                let pi = im.as_mut_ptr();
+                let mut base = 0;
+                while base + 4 <= m {
+                    let ar = vld2q_f64(pr.add(base));
+                    let ai = vld2q_f64(pi.add(base));
+                    vst2q_f64(pr.add(base), float64x2x2_t(vaddq_f64(ar.0, ar.1), vsubq_f64(ar.0, ar.1)));
+                    vst2q_f64(pi.add(base), float64x2x2_t(vaddq_f64(ai.0, ai.1), vsubq_f64(ai.0, ai.1)));
+                    base += 4;
+                }
+                while base < m {
+                    let (a_r, b_r) = (re[base], re[base + 1]);
+                    let (a_i, b_i) = (im[base], im[base + 1]);
+                    re[base] = a_r + b_r;
+                    re[base + 1] = a_r - b_r;
+                    im[base] = a_i + b_i;
+                    im[base + 1] = a_i - b_i;
+                    base += 2;
+                }
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                let mut base = 0;
+                while base < m {
+                    let (a_r, b_r) = (re[base], re[base + 1]);
+                    let (a_i, b_i) = (im[base], im[base + 1]);
+                    re[base] = a_r + b_r;
+                    re[base + 1] = a_r - b_r;
+                    im[base] = a_i + b_i;
+                    im[base + 1] = a_i - b_i;
+                    base += 2;
+                }
+            }
+            2
+        } else {
+            // Stage 0: radix-4 with unit twiddles.
+            #[cfg(target_arch = "aarch64")]
+            // SAFETY: NEON is mandatory on aarch64; `m >= 16` is a multiple of 8.
+            unsafe {
+                use core::arch::aarch64::*;
+                let pr = re.as_mut_ptr();
+                let pi = im.as_mut_ptr();
+                let mut base = 0;
+                if !inverse {
+                    while base + 8 <= m {
+                        let xr = vld4q_f64(pr.add(base));
+                        let xi = vld4q_f64(pi.add(base));
+                        let t0r = vaddq_f64(xr.0, xr.2);
+                        let t1r = vsubq_f64(xr.0, xr.2);
+                        let t2r = vaddq_f64(xr.1, xr.3);
+                        let t3r = vsubq_f64(xr.1, xr.3);
+                        let t0i = vaddq_f64(xi.0, xi.2);
+                        let t1i = vsubq_f64(xi.0, xi.2);
+                        let t2i = vaddq_f64(xi.1, xi.3);
+                        let t3i = vsubq_f64(xi.1, xi.3);
+                        vst4q_f64(
+                            pr.add(base),
+                            float64x2x4_t(
+                                vaddq_f64(t0r, t2r),
+                                vaddq_f64(t1r, t3i),
+                                vsubq_f64(t0r, t2r),
+                                vsubq_f64(t1r, t3i),
+                            ),
+                        );
+                        vst4q_f64(
+                            pi.add(base),
+                            float64x2x4_t(
+                                vaddq_f64(t0i, t2i),
+                                vsubq_f64(t1i, t3r),
+                                vsubq_f64(t0i, t2i),
+                                vaddq_f64(t1i, t3r),
+                            ),
+                        );
+                        base += 8;
+                    }
+                } else {
+                    while base + 8 <= m {
+                        let xr = vld4q_f64(pr.add(base));
+                        let xi = vld4q_f64(pi.add(base));
+                        let t0r = vaddq_f64(xr.0, xr.2);
+                        let t1r = vsubq_f64(xr.0, xr.2);
+                        let t2r = vaddq_f64(xr.1, xr.3);
+                        let t3r = vsubq_f64(xr.1, xr.3);
+                        let t0i = vaddq_f64(xi.0, xi.2);
+                        let t1i = vsubq_f64(xi.0, xi.2);
+                        let t2i = vaddq_f64(xi.1, xi.3);
+                        let t3i = vsubq_f64(xi.1, xi.3);
+                        vst4q_f64(
+                            pr.add(base),
+                            float64x2x4_t(
+                                vaddq_f64(t0r, t2r),
+                                vsubq_f64(t1r, t3i),
+                                vsubq_f64(t0r, t2r),
+                                vaddq_f64(t1r, t3i),
+                            ),
+                        );
+                        vst4q_f64(
+                            pi.add(base),
+                            float64x2x4_t(
+                                vaddq_f64(t0i, t2i),
+                                vaddq_f64(t1i, t3r),
+                                vsubq_f64(t0i, t2i),
+                                vsubq_f64(t1i, t3r),
+                            ),
+                        );
+                        base += 8;
+                    }
+                }
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                let mut base = 0;
+                while base < m {
+                    let (x0r, x1r, x2r, x3r) = (re[base], re[base + 1], re[base + 2], re[base + 3]);
+                    let (x0i, x1i, x2i, x3i) = (im[base], im[base + 1], im[base + 2], im[base + 3]);
+                    let (t0r, t1r, t2r, t3r) = (x0r + x2r, x0r - x2r, x1r + x3r, x1r - x3r);
+                    let (t0i, t1i, t2i, t3i) = (x0i + x2i, x0i - x2i, x1i + x3i, x1i - x3i);
+                    re[base] = t0r + t2r;
+                    im[base] = t0i + t2i;
+                    re[base + 2] = t0r - t2r;
+                    im[base + 2] = t0i - t2i;
+                    if !inverse {
+                        re[base + 1] = t1r + t3i;
+                        im[base + 1] = t1i - t3r;
+                        re[base + 3] = t1r - t3i;
+                        im[base + 3] = t1i + t3r;
+                    } else {
+                        re[base + 1] = t1r - t3i;
+                        im[base + 1] = t1i + t3r;
+                        re[base + 3] = t1r + t3i;
+                        im[base + 3] = t1i - t3r;
+                    }
+                    base += 4;
+                }
+            }
+            4
+        };
+
+        while s < m {
+            let span = s * 4;
+            let w1r = &tw_re[tw_at..tw_at + s];
+            let w2r = &tw_re[tw_at + s..tw_at + 2 * s];
+            let w3r = &tw_re[tw_at + 2 * s..tw_at + 3 * s];
+            let w1i = &tw_im[tw_at..tw_at + s];
+            let w2i = &tw_im[tw_at + s..tw_at + 2 * s];
+            let w3i = &tw_im[tw_at + 2 * s..tw_at + 3 * s];
+            tw_at += 3 * s;
+
+            #[cfg(target_arch = "aarch64")]
+            // SAFETY: NEON is mandatory on aarch64; `s >= 2` is even, `base + 3*s + k + 2 <= m`.
+            unsafe {
+                use core::arch::aarch64::*;
+                let pr = re.as_mut_ptr();
+                let pi = im.as_mut_ptr();
+                let pw1r = w1r.as_ptr();
+                let pw2r = w2r.as_ptr();
+                let pw3r = w3r.as_ptr();
+                let pw1i = w1i.as_ptr();
+                let pw2i = w2i.as_ptr();
+                let pw3i = w3i.as_ptr();
+                let mut base = 0;
+                if !inverse {
+                    while base < m {
+                        let r0 = pr.add(base);
+                        let r1 = pr.add(base + s);
+                        let r2 = pr.add(base + 2 * s);
+                        let r3 = pr.add(base + 3 * s);
+                        let i0 = pi.add(base);
+                        let i1 = pi.add(base + s);
+                        let i2 = pi.add(base + 2 * s);
+                        let i3 = pi.add(base + 3 * s);
+                        let mut k = 0;
+                        while k < s {
+                            let x0r = vld1q_f64(r0.add(k));
+                            let x0i = vld1q_f64(i0.add(k));
+                            let a1r = vld1q_f64(r1.add(k));
+                            let a1i = vld1q_f64(i1.add(k));
+                            let a2r = vld1q_f64(r2.add(k));
+                            let a2i = vld1q_f64(i2.add(k));
+                            let a3r = vld1q_f64(r3.add(k));
+                            let a3i = vld1q_f64(i3.add(k));
+
+                            let v1r = vld1q_f64(pw1r.add(k));
+                            let v1i = vld1q_f64(pw1i.add(k));
+                            let x1r = vsubq_f64(vmulq_f64(a1r, v1r), vmulq_f64(a1i, v1i));
+                            let x1i = vaddq_f64(vmulq_f64(a1r, v1i), vmulq_f64(a1i, v1r));
+
+                            let v2r = vld1q_f64(pw2r.add(k));
+                            let v2i = vld1q_f64(pw2i.add(k));
+                            let x2r = vsubq_f64(vmulq_f64(a2r, v2r), vmulq_f64(a2i, v2i));
+                            let x2i = vaddq_f64(vmulq_f64(a2r, v2i), vmulq_f64(a2i, v2r));
+
+                            let v3r = vld1q_f64(pw3r.add(k));
+                            let v3i = vld1q_f64(pw3i.add(k));
+                            let x3r = vsubq_f64(vmulq_f64(a3r, v3r), vmulq_f64(a3i, v3i));
+                            let x3i = vaddq_f64(vmulq_f64(a3r, v3i), vmulq_f64(a3i, v3r));
+
+                            let t0r = vaddq_f64(x0r, x2r);
+                            let t1r = vsubq_f64(x0r, x2r);
+                            let t2r = vaddq_f64(x1r, x3r);
+                            let t3r = vsubq_f64(x1r, x3r);
+                            let t0i = vaddq_f64(x0i, x2i);
+                            let t1i = vsubq_f64(x0i, x2i);
+                            let t2i = vaddq_f64(x1i, x3i);
+                            let t3i = vsubq_f64(x1i, x3i);
+
+                            vst1q_f64(r0.add(k), vaddq_f64(t0r, t2r));
+                            vst1q_f64(i0.add(k), vaddq_f64(t0i, t2i));
+                            vst1q_f64(r1.add(k), vaddq_f64(t1r, t3i));
+                            vst1q_f64(i1.add(k), vsubq_f64(t1i, t3r));
+                            vst1q_f64(r2.add(k), vsubq_f64(t0r, t2r));
+                            vst1q_f64(i2.add(k), vsubq_f64(t0i, t2i));
+                            vst1q_f64(r3.add(k), vsubq_f64(t1r, t3i));
+                            vst1q_f64(i3.add(k), vaddq_f64(t1i, t3r));
+                            k += 2;
+                        }
+                        base += span;
+                    }
+                } else {
+                    while base < m {
+                        let r0 = pr.add(base);
+                        let r1 = pr.add(base + s);
+                        let r2 = pr.add(base + 2 * s);
+                        let r3 = pr.add(base + 3 * s);
+                        let i0 = pi.add(base);
+                        let i1 = pi.add(base + s);
+                        let i2 = pi.add(base + 2 * s);
+                        let i3 = pi.add(base + 3 * s);
+                        let mut k = 0;
+                        while k < s {
+                            let x0r = vld1q_f64(r0.add(k));
+                            let x0i = vld1q_f64(i0.add(k));
+                            let a1r = vld1q_f64(r1.add(k));
+                            let a1i = vld1q_f64(i1.add(k));
+                            let a2r = vld1q_f64(r2.add(k));
+                            let a2i = vld1q_f64(i2.add(k));
+                            let a3r = vld1q_f64(r3.add(k));
+                            let a3i = vld1q_f64(i3.add(k));
+
+                            let v1r = vld1q_f64(pw1r.add(k));
+                            let v1i = vld1q_f64(pw1i.add(k));
+                            let x1r = vsubq_f64(vmulq_f64(a1r, v1r), vmulq_f64(a1i, v1i));
+                            let x1i = vaddq_f64(vmulq_f64(a1r, v1i), vmulq_f64(a1i, v1r));
+
+                            let v2r = vld1q_f64(pw2r.add(k));
+                            let v2i = vld1q_f64(pw2i.add(k));
+                            let x2r = vsubq_f64(vmulq_f64(a2r, v2r), vmulq_f64(a2i, v2i));
+                            let x2i = vaddq_f64(vmulq_f64(a2r, v2i), vmulq_f64(a2i, v2r));
+
+                            let v3r = vld1q_f64(pw3r.add(k));
+                            let v3i = vld1q_f64(pw3i.add(k));
+                            let x3r = vsubq_f64(vmulq_f64(a3r, v3r), vmulq_f64(a3i, v3i));
+                            let x3i = vaddq_f64(vmulq_f64(a3r, v3i), vmulq_f64(a3i, v3r));
+
+                            let t0r = vaddq_f64(x0r, x2r);
+                            let t1r = vsubq_f64(x0r, x2r);
+                            let t2r = vaddq_f64(x1r, x3r);
+                            let t3r = vsubq_f64(x1r, x3r);
+                            let t0i = vaddq_f64(x0i, x2i);
+                            let t1i = vsubq_f64(x0i, x2i);
+                            let t2i = vaddq_f64(x1i, x3i);
+                            let t3i = vsubq_f64(x1i, x3i);
+
+                            vst1q_f64(r0.add(k), vaddq_f64(t0r, t2r));
+                            vst1q_f64(i0.add(k), vaddq_f64(t0i, t2i));
+                            vst1q_f64(r1.add(k), vsubq_f64(t1r, t3i));
+                            vst1q_f64(i1.add(k), vaddq_f64(t1i, t3r));
+                            vst1q_f64(r2.add(k), vsubq_f64(t0r, t2r));
+                            vst1q_f64(i2.add(k), vsubq_f64(t0i, t2i));
+                            vst1q_f64(r3.add(k), vaddq_f64(t1r, t3i));
+                            vst1q_f64(i3.add(k), vsubq_f64(t1i, t3r));
+                            k += 2;
+                        }
+                        base += span;
+                    }
+                }
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                let mut base = 0;
+                while base < m {
+                    for k in 0..s {
+                        let x0r = re[base + k];
+                        let x0i = im[base + k];
+                        let (a1r, a1i) = (re[base + s + k], im[base + s + k]);
+                        let (a2r, a2i) = (re[base + 2 * s + k], im[base + 2 * s + k]);
+                        let (a3r, a3i) = (re[base + 3 * s + k], im[base + 3 * s + k]);
+                        let x1r = a1r * w1r[k] - a1i * w1i[k];
+                        let x1i = a1r * w1i[k] + a1i * w1r[k];
+                        let x2r = a2r * w2r[k] - a2i * w2i[k];
+                        let x2i = a2r * w2i[k] + a2i * w2r[k];
+                        let x3r = a3r * w3r[k] - a3i * w3i[k];
+                        let x3i = a3r * w3i[k] + a3i * w3r[k];
+                        let (t0r, t1r, t2r, t3r) = (x0r + x2r, x0r - x2r, x1r + x3r, x1r - x3r);
+                        let (t0i, t1i, t2i, t3i) = (x0i + x2i, x0i - x2i, x1i + x3i, x1i - x3i);
+                        re[base + k] = t0r + t2r;
+                        im[base + k] = t0i + t2i;
+                        re[base + 2 * s + k] = t0r - t2r;
+                        im[base + 2 * s + k] = t0i - t2i;
+                        if !inverse {
+                            re[base + s + k] = t1r + t3i;
+                            im[base + s + k] = t1i - t3r;
+                            re[base + 3 * s + k] = t1r - t3i;
+                            im[base + 3 * s + k] = t1i + t3r;
+                        } else {
+                            re[base + s + k] = t1r - t3i;
+                            im[base + s + k] = t1i + t3r;
+                            re[base + 3 * s + k] = t1r + t3i;
+                            im[base + 3 * s + k] = t1i - t3r;
+                        }
+                    }
+                    base += span;
+                }
+            }
+            s = span;
+        }
+    }
+
+    /// Split-complex FFT of length `self.n` (divides by `self.n` when `inverse` is true).
+    fn execute_soa(&self, re: &mut [f64], im: &mut [f64], scr_re: &mut [f64], scr_im: &mut [f64], inverse: bool) {
+        let n = self.n;
+        let m = self.m;
+        debug_assert_eq!(re.len(), n);
+        debug_assert_eq!(im.len(), n);
+        if !self.has_radix3 {
+            for (i, &src_idx) in self.perm.iter().enumerate() {
+                scr_re[i] = re[src_idx];
+                scr_im[i] = im[src_idx];
+            }
+            self.fft_m_soa(&mut scr_re[..m], &mut scr_im[..m], inverse);
+            if inverse {
+                let scale = 1.0 / n as f64;
+                for i in 0..m {
+                    re[i] = scr_re[i] * scale;
+                    im[i] = scr_im[i] * scale;
+                }
+            } else {
+                re.copy_from_slice(&scr_re[..m]);
+                im.copy_from_slice(&scr_im[..m]);
+            }
+            return;
+        }
+
+        // Gather all 3 strided sub-transforms in digit-reversed order directly into scratch.
+        for r in 0..3 {
+            let dr = &mut scr_re[r * m..(r + 1) * m];
+            let di = &mut scr_im[r * m..(r + 1) * m];
+            for (i, &p) in self.perm.iter().enumerate() {
+                let idx = 3 * p + r;
+                dr[i] = re[idx];
+                di[i] = im[idx];
+            }
+            self.fft_m_soa(dr, di, inverse);
+        }
+
+        const SQRT3_HALF: f64 = 0.866025403784438646763723170752936183;
+        let (tw_re, tw_im) =
+            if inverse { (&self.inv_r3_re, &self.inv_r3_im) } else { (&self.fwd_r3_re, &self.fwd_r3_im) };
+        let scale = if inverse { 1.0 / n as f64 } else { 1.0 };
+        let c = if inverse { SQRT3_HALF } else { -SQRT3_HALF };
+
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is mandatory on aarch64; `m >= 8` is even, slices have length `3 * m`.
+        unsafe {
+            use core::arch::aarch64::*;
+            let sr0 = scr_re.as_ptr();
+            let sr1 = scr_re.as_ptr().add(m);
+            let sr2 = scr_re.as_ptr().add(2 * m);
+            let si0 = scr_im.as_ptr();
+            let si1 = scr_im.as_ptr().add(m);
+            let si2 = scr_im.as_ptr().add(2 * m);
+            let dr0 = re.as_mut_ptr();
+            let dr1 = re.as_mut_ptr().add(m);
+            let dr2 = re.as_mut_ptr().add(2 * m);
+            let di0 = im.as_mut_ptr();
+            let di1 = im.as_mut_ptr().add(m);
+            let di2 = im.as_mut_ptr().add(2 * m);
+            let w1r = tw_re.as_ptr();
+            let w2r = tw_re.as_ptr().add(m);
+            let w1i = tw_im.as_ptr();
+            let w2i = tw_im.as_ptr().add(m);
+            let v_half = vdupq_n_f64(0.5);
+            let v_c = vdupq_n_f64(c);
+            let v_scale = vdupq_n_f64(scale);
+            let mut k = 0;
+            while k < m {
+                let x0r = vld1q_f64(sr0.add(k));
+                let x0i = vld1q_f64(si0.add(k));
+                let a1r = vld1q_f64(sr1.add(k));
+                let a1i = vld1q_f64(si1.add(k));
+                let a2r = vld1q_f64(sr2.add(k));
+                let a2i = vld1q_f64(si2.add(k));
+                let v1r = vld1q_f64(w1r.add(k));
+                let v1i = vld1q_f64(w1i.add(k));
+                let v2r = vld1q_f64(w2r.add(k));
+                let v2i = vld1q_f64(w2i.add(k));
+                let x1r = vsubq_f64(vmulq_f64(a1r, v1r), vmulq_f64(a1i, v1i));
+                let x1i = vaddq_f64(vmulq_f64(a1r, v1i), vmulq_f64(a1i, v1r));
+                let x2r = vsubq_f64(vmulq_f64(a2r, v2r), vmulq_f64(a2i, v2i));
+                let x2i = vaddq_f64(vmulq_f64(a2r, v2i), vmulq_f64(a2i, v2r));
+                let t1r = vaddq_f64(x1r, x2r);
+                let t1i = vaddq_f64(x1i, x2i);
+                let t2r = vsubq_f64(x1r, x2r);
+                let t2i = vsubq_f64(x1i, x2i);
+                let midr = vsubq_f64(x0r, vmulq_f64(v_half, t1r));
+                let midi = vsubq_f64(x0i, vmulq_f64(v_half, t1i));
+                let rotr = vmulq_f64(v_c, t2i);
+                let roti = vmulq_f64(v_c, t2r);
+                let y0r = vaddq_f64(x0r, t1r);
+                let y0i = vaddq_f64(x0i, t1i);
+                let y1r = vsubq_f64(midr, rotr);
+                let y1i = vaddq_f64(midi, roti);
+                let y2r = vaddq_f64(midr, rotr);
+                let y2i = vsubq_f64(midi, roti);
+                if inverse {
+                    vst1q_f64(dr0.add(k), vmulq_f64(y0r, v_scale));
+                    vst1q_f64(di0.add(k), vmulq_f64(y0i, v_scale));
+                    vst1q_f64(dr1.add(k), vmulq_f64(y1r, v_scale));
+                    vst1q_f64(di1.add(k), vmulq_f64(y1i, v_scale));
+                    vst1q_f64(dr2.add(k), vmulq_f64(y2r, v_scale));
+                    vst1q_f64(di2.add(k), vmulq_f64(y2i, v_scale));
+                } else {
+                    vst1q_f64(dr0.add(k), y0r);
+                    vst1q_f64(di0.add(k), y0i);
+                    vst1q_f64(dr1.add(k), y1r);
+                    vst1q_f64(di1.add(k), y1i);
+                    vst1q_f64(dr2.add(k), y2r);
+                    vst1q_f64(di2.add(k), y2i);
+                }
+                k += 2;
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        for k in 0..m {
+            let (x0r, x0i) = (scr_re[k], scr_im[k]);
+            let (a1r, a1i) = (scr_re[m + k], scr_im[m + k]);
+            let (a2r, a2i) = (scr_re[2 * m + k], scr_im[2 * m + k]);
+            let x1r = a1r * tw_re[k] - a1i * tw_im[k];
+            let x1i = a1r * tw_im[k] + a1i * tw_re[k];
+            let x2r = a2r * tw_re[m + k] - a2i * tw_im[m + k];
+            let x2i = a2r * tw_im[m + k] + a2i * tw_re[m + k];
+            let t1r = x1r + x2r;
+            let t1i = x1i + x2i;
+            let t2r = x1r - x2r;
+            let t2i = x1i - x2i;
+            let midr = x0r - 0.5 * t1r;
+            let midi = x0i - 0.5 * t1i;
+            let rotr = -c * t2i;
+            let roti = c * t2r;
+            re[k] = (x0r + t1r) * scale;
+            im[k] = (x0i + t1i) * scale;
+            re[m + k] = (midr + rotr) * scale;
+            im[m + k] = (midi + roti) * scale;
+            re[2 * m + k] = (midr - rotr) * scale;
+            im[2 * m + k] = (midi - roti) * scale;
+        }
+    }
+
+    /// Real-to-complex forward FFT of length `2 * self.n` producing `self.n + 1` bins.
+    #[allow(clippy::too_many_arguments)]
+    fn forward_real_soa(
+        &self,
+        pack_re: &mut [f64],
+        pack_im: &mut [f64],
+        scr_re: &mut [f64],
+        scr_im: &mut [f64],
+        bins_re: &mut [f64],
+        bins_im: &mut [f64],
+    ) {
+        let half = self.n;
+        self.execute_soa(pack_re, pack_im, scr_re, scr_im, false);
+        bins_re[0] = pack_re[0] + pack_im[0];
+        bins_im[0] = 0.0;
+        bins_re[half] = pack_re[0] - pack_im[0];
+        bins_im[half] = 0.0;
+        let q = half / 2;
+        for k in 1..q {
+            let (zkr, zki) = (pack_re[k], pack_im[k]);
+            let (zmkr, zmki) = (pack_re[half - k], pack_im[half - k]);
+            let (er, ei) = (0.5 * (zkr + zmkr), 0.5 * (zki - zmki));
+            let (or, oi) = (0.5 * (zki + zmki), 0.5 * (zmkr - zkr));
+            let (wr, wi) = (self.r2c_re[k], self.r2c_im[k]);
+            let rr = or * wr - oi * wi;
+            let ri = or * wi + oi * wr;
+            bins_re[k] = er + rr;
+            bins_im[k] = ei + ri;
+            bins_re[half - k] = er - rr;
+            bins_im[half - k] = ri - ei;
+        }
+        if half % 2 == 0 {
+            bins_re[q] = pack_re[q];
+            bins_im[q] = -pack_im[q];
+        }
+    }
+
+    /// Complex-to-real inverse FFT from `self.n + 1` conjugate-symmetric bins
+    /// to `2 * self.n` real samples stored as `pack_re[k] = out[2k]`, `pack_im[k] = out[2k+1]`.
+    #[allow(clippy::too_many_arguments)]
+    fn inverse_real_soa(
+        &self,
+        bins_re: &[f64],
+        bins_im: &[f64],
+        pack_re: &mut [f64],
+        pack_im: &mut [f64],
+        scr_re: &mut [f64],
+        scr_im: &mut [f64],
+    ) {
+        let half = self.n;
+        let x0 = bins_re[0];
+        let xh = bins_re[half];
+        pack_re[0] = 0.5 * (x0 + xh);
+        pack_im[0] = 0.5 * (x0 - xh);
+        let q = half / 2;
+        for k in 1..q {
+            let (xkr, xki) = (bins_re[k], bins_im[k]);
+            let (xmkr, xmki) = (bins_re[half - k], bins_im[half - k]);
+            let (er, ei) = (0.5 * (xkr + xmkr), 0.5 * (xki - xmki));
+            let (orr, ori) = (0.5 * (xkr - xmkr), 0.5 * (xki + xmki));
+            let (wr, wi) = (self.r2c_re[k], -self.r2c_im[k]);
+            let (or, oi) = (orr * wr - ori * wi, orr * wi + ori * wr);
+            pack_re[k] = er - oi;
+            pack_im[k] = ei + or;
+            pack_re[half - k] = er + oi;
+            pack_im[half - k] = or - ei;
+        }
+        if half % 2 == 0 {
+            pack_re[q] = bins_re[q];
+            pack_im[q] = -bins_im[q];
+        }
+        self.execute_soa(pack_re, pack_im, scr_re, scr_im, true);
     }
 }
 
@@ -595,13 +1273,15 @@ struct MaskDetector {
     at: usize,
     low_history: Box<[f64]>,
     high_history: Box<[f64]>,
-    low: Box<[Complex]>,
-    high: Box<[Complex]>,
+    /// Dual-real packed split-complex FFT buffers: `re = windowed low`, `im = windowed high`.
+    re: Box<[f64]>,
+    im: Box<[f64]>,
     /// Unweighted LF (velocity) magnitudes of the latest hop; the limiter's
     /// water-fill detector.
     low_magnitude: Box<[f64]>,
-    scratch: Box<[Complex]>,
-    twiddles: Box<[Complex]>,
+    scratch_re: Box<[f64]>,
+    scratch_im: Box<[f64]>,
+    fft: FftPlan,
     window: Box<[f64]>,
     pressure_magnitude: Box<[f64]>,
     tweeter_magnitude: Box<[f64]>,
@@ -629,15 +1309,9 @@ impl MaskDetector {
         for value in &mut window {
             *value /= norm;
         }
-        let mut twiddles = vec![Complex::default(); n];
-        for (i, value) in twiddles.iter_mut().enumerate() {
-            let phase = -2.0 * core::f64::consts::PI * i as f64 / n as f64;
-            *value = Complex { re: libm::cos(phase), im: libm::sin(phase) };
-        }
-        // The LF lane reaches this detector after `AnalogGain` and the
-        // velocity filter, so its response applies no second input gain.
-        let pressure_magnitude = response_magnitude(&model.pressure_response, n, 1.0, &twiddles);
-        let tweeter_magnitude = response_magnitude(&model.tweeter_response, n, model.tweeter_gain, &twiddles);
+        let fft = FftPlan::new(n);
+        let pressure_magnitude = response_magnitude(&model.pressure_response, n, 1.0, &fft);
+        let tweeter_magnitude = response_magnitude(&model.tweeter_response, n, model.tweeter_gain, &fft);
         let boundaries = mask_boundaries(n);
         let lower_hz = |band: usize| {
             if band == 0 {
@@ -657,11 +1331,12 @@ impl MaskDetector {
             at: 0,
             low_history: vec![0.0; n].into_boxed_slice(),
             high_history: vec![0.0; n].into_boxed_slice(),
-            low: vec![Complex::default(); n].into_boxed_slice(),
-            high: vec![Complex::default(); n].into_boxed_slice(),
+            re: vec![0.0; n].into_boxed_slice(),
+            im: vec![0.0; n].into_boxed_slice(),
             low_magnitude: vec![0.0; n / 2 + 1].into_boxed_slice(),
-            scratch: vec![Complex::default(); n].into_boxed_slice(),
-            twiddles: twiddles.into_boxed_slice(),
+            scratch_re: vec![0.0; n].into_boxed_slice(),
+            scratch_im: vec![0.0; n].into_boxed_slice(),
+            fft,
             window: window.into_boxed_slice(),
             pressure_magnitude,
             tweeter_magnitude,
@@ -681,18 +1356,188 @@ impl MaskDetector {
         self.at = 0;
         self.low_history.fill(0.0);
         self.high_history.fill(0.0);
-        self.low.fill(Complex::default());
-        self.high.fill(Complex::default());
+        self.re.fill(0.0);
+        self.im.fill(0.0);
         self.low_magnitude.fill(0.0);
-        self.scratch.fill(Complex::default());
+        self.scratch_re.fill(0.0);
+        self.scratch_im.fill(0.0);
         self.band_energy.fill(0.0);
         self.concentration = 1.0;
         self.peak_db = 0.0;
         self.db = 0.0;
     }
 
+    /// Runs one completed 128-frame hop through the dual-real packed SoA FFT
+    /// and updates `self.low_magnitude` and `self.db`.
+    fn analyze_hop(&mut self) {
+        let n = self.n;
+        for i in 0..n {
+            let w = self.window[i];
+            self.re[i] = self.low_history[i] * w;
+            self.im[i] = self.high_history[i] * w;
+        }
+        self.fft.execute_soa(&mut self.re, &mut self.im, &mut self.scratch_re, &mut self.scratch_im, false);
+        let half = n / 2;
+        let bin_count = half + 1;
+        let mut sum = 0.0;
+        let mut square_sum = 0.0;
+
+        // Bin 0 (DC).
+        let (lm0, hm0) = (libm::fabs(self.re[0]), libm::fabs(self.im[0]));
+        self.low_magnitude[0] = lm0;
+        let m0 = 2.0 * lm0 * self.pressure_magnitude[0] + 2.0 * hm0 * self.tweeter_magnitude[0];
+        let m02 = m0 * m0;
+        sum += m0;
+        square_sum += m02;
+        self.band_energy[0] = m02;
+        self.scratch_re[0] = m02;
+
+        // Bins 1..half: unpack both real spectra and compute magnitudes via NEON `vsqrtq_f64`.
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is mandatory on aarch64; `bin + 1 < half` stays within `1..half` and `n - bin - 1 >= half + 1`.
+        unsafe {
+            use core::arch::aarch64::*;
+            let pre = self.re.as_ptr();
+            let pim = self.im.as_ptr();
+            let p_pres = self.pressure_magnitude.as_ptr();
+            let p_tw = self.tweeter_magnitude.as_ptr();
+            let p_lm = self.low_magnitude.as_mut_ptr();
+            let p_scr = self.scratch_re.as_mut_ptr();
+            let v_half = vdupq_n_f64(0.5);
+            let v_two = vdupq_n_f64(2.0);
+            let mut bin = 1usize;
+            while bin + 1 < half {
+                let zkr = vld1q_f64(pre.add(bin));
+                let zki = vld1q_f64(pim.add(bin));
+                // Load `[n - bin - 1, n - bin]` then reverse to `[n - bin, n - bin - 1]`.
+                let mr_raw = vld1q_f64(pre.add(n - bin - 1));
+                let mi_raw = vld1q_f64(pim.add(n - bin - 1));
+                let zmkr = vextq_f64::<1>(mr_raw, mr_raw);
+                let zmki = vextq_f64::<1>(mi_raw, mi_raw);
+                let lr = vmulq_f64(v_half, vaddq_f64(zkr, zmkr));
+                let li = vmulq_f64(v_half, vsubq_f64(zki, zmki));
+                let hr = vmulq_f64(v_half, vaddq_f64(zki, zmki));
+                let hi = vmulq_f64(v_half, vsubq_f64(zmkr, zkr));
+                let lm = vsqrtq_f64(vaddq_f64(vmulq_f64(lr, lr), vmulq_f64(li, li)));
+                let hm = vsqrtq_f64(vaddq_f64(vmulq_f64(hr, hr), vmulq_f64(hi, hi)));
+                vst1q_f64(p_lm.add(bin), lm);
+                let low = vmulq_f64(vmulq_f64(v_two, lm), vld1q_f64(p_pres.add(bin)));
+                let high = vmulq_f64(vmulq_f64(v_two, hm), vld1q_f64(p_tw.add(bin)));
+                let mag = vaddq_f64(low, high);
+                let mag2 = vmulq_f64(mag, mag);
+                vst1q_f64(p_scr.add(bin), mag2);
+                let m_a = vgetq_lane_f64::<0>(mag);
+                let m_b = vgetq_lane_f64::<1>(mag);
+                let m2_a = vgetq_lane_f64::<0>(mag2);
+                let m2_b = vgetq_lane_f64::<1>(mag2);
+                sum += m_a;
+                square_sum += m2_a;
+                sum += m_b;
+                square_sum += m2_b;
+                if bin + 1 < MASK_DIRECT_BANDS {
+                    self.band_energy[bin] = m2_a;
+                    self.band_energy[bin + 1] = m2_b;
+                } else {
+                    if bin < MASK_DIRECT_BANDS {
+                        self.band_energy[bin] = m2_a;
+                    } else if bin < self.band_energy.len() {
+                        self.band_energy[bin] = 0.0;
+                    }
+                    if bin + 1 < MASK_DIRECT_BANDS {
+                        self.band_energy[bin + 1] = m2_b;
+                    } else if bin + 1 < self.band_energy.len() {
+                        self.band_energy[bin + 1] = 0.0;
+                    }
+                }
+                bin += 2;
+            }
+            while bin < half {
+                let (zkr, zki) = (self.re[bin], self.im[bin]);
+                let (zmkr, zmki) = (self.re[n - bin], self.im[n - bin]);
+                let lr = 0.5 * (zkr + zmkr);
+                let li = 0.5 * (zki - zmki);
+                let hr = 0.5 * (zki + zmki);
+                let hi = 0.5 * (zmkr - zkr);
+                let (low_mag, high_mag) = pair_magnitude(lr * lr + li * li, hr * hr + hi * hi);
+                self.low_magnitude[bin] = low_mag;
+                let magnitude =
+                    2.0 * low_mag * self.pressure_magnitude[bin] + 2.0 * high_mag * self.tweeter_magnitude[bin];
+                let mag2 = magnitude * magnitude;
+                sum += magnitude;
+                square_sum += mag2;
+                if bin < MASK_DIRECT_BANDS {
+                    self.band_energy[bin] = mag2;
+                } else if bin < self.band_energy.len() {
+                    self.band_energy[bin] = 0.0;
+                }
+                self.scratch_re[bin] = mag2;
+                bin += 1;
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        for bin in 1..half {
+            let (zkr, zki) = (self.re[bin], self.im[bin]);
+            let (zmkr, zmki) = (self.re[n - bin], self.im[n - bin]);
+            let lr = 0.5 * (zkr + zmkr);
+            let li = 0.5 * (zki - zmki);
+            let hr = 0.5 * (zki + zmki);
+            let hi = 0.5 * (zmkr - zkr);
+            let (low_mag, high_mag) = pair_magnitude(lr * lr + li * li, hr * hr + hi * hi);
+            self.low_magnitude[bin] = low_mag;
+            let magnitude = 2.0 * low_mag * self.pressure_magnitude[bin] + 2.0 * high_mag * self.tweeter_magnitude[bin];
+            let mag2 = magnitude * magnitude;
+            sum += magnitude;
+            square_sum += mag2;
+            if bin < MASK_DIRECT_BANDS {
+                self.band_energy[bin] = mag2;
+            } else if bin < self.band_energy.len() {
+                self.band_energy[bin] = 0.0;
+            }
+            self.scratch_re[bin] = mag2;
+        }
+
+        // Bin half (Nyquist).
+        let (lmh, hmh) = (libm::fabs(self.re[half]), libm::fabs(self.im[half]));
+        self.low_magnitude[half] = lmh;
+        let mh = 2.0 * lmh * self.pressure_magnitude[half] + 2.0 * hmh * self.tweeter_magnitude[half];
+        let mh2 = mh * mh;
+        sum += mh;
+        square_sum += mh2;
+        if half < MASK_DIRECT_BANDS {
+            self.band_energy[half] = mh2;
+        } else if half < self.band_energy.len() {
+            self.band_energy[half] = 0.0;
+        }
+        self.scratch_re[half] = mh2;
+
+        let concentration = libm::sqrt(bin_count as f64 * square_sum) / (sum + 1.0e-9);
+        self.concentration = 0.1 * self.concentration + 0.9 * concentration;
+        for band in MASK_DIRECT_BANDS..MASK_BANDS {
+            let start = self.boundaries[band - 1].min(bin_count);
+            let end = self.boundaries[band].clamp(start + 1, bin_count);
+            self.band_energy[band] = self.scratch_re[start..end].iter().sum::<f64>() / (end - start) as f64;
+        }
+        let region = &mut self.band_energy[self.mask_start..self.mask_end];
+        let region_len = region.len();
+        let middle = region_len / 2;
+        let (left, mid_ref, _) = region.select_nth_unstable_by(middle, f64::total_cmp);
+        let mid_val = *mid_ref;
+        let median = if region_len % 2 == 0 {
+            let prev = left.iter().copied().max_by(f64::total_cmp).unwrap_or(mid_val);
+            0.5 * (prev + mid_val)
+        } else {
+            mid_val
+        };
+        let raw_db = 10.0 * libm::log10(libm::fabs(median + 1.0e-30) + 1.0e-20) + 97.0
+            - concentration_penalty_db(self.concentration);
+        self.peak_db = mask_hold(self.peak_db, raw_db);
+        let alpha = if self.peak_db > self.db { self.attack } else { self.release };
+        self.db += alpha * (self.peak_db - self.db);
+    }
+
     /// Adds one pre-delay LF/HF frame and returns a new smoothed level at the
     /// end of each 128-frame hop.
+    #[inline]
     fn push(&mut self, low: f32, high: f32) -> Option<f64> {
         if self.at == 0 {
             self.low_history.copy_within(SPECTRAL_HOP.., 0);
@@ -706,51 +1551,20 @@ impl MaskDetector {
             return None;
         }
         self.at = 0;
-        for i in 0..self.n {
-            self.low[i] = Complex { re: self.low_history[i] * self.window[i], im: 0.0 };
-            self.high[i] = Complex { re: self.high_history[i] * self.window[i], im: 0.0 };
-        }
-        transform(&mut self.low, &mut self.scratch, &self.twiddles, false);
-        transform(&mut self.high, &mut self.scratch, &self.twiddles, false);
-        let bin_count = self.n / 2 + 1;
-        let mut sum = 0.0;
-        let mut square_sum = 0.0;
-        for bin in 0..bin_count {
-            // vDSP's real forward DFT has a factor of two. The response path
-            // removes its own factor with 0.5; the program path retains it.
-            self.low_magnitude[bin] = complex_magnitude(self.low[bin]);
-            let low = 2.0 * self.low_magnitude[bin] * self.pressure_magnitude[bin];
-            let high = 2.0 * complex_magnitude(self.high[bin]) * self.tweeter_magnitude[bin];
-            let magnitude = low + high;
-            sum += magnitude;
-            square_sum += magnitude * magnitude;
-            if bin < MASK_DIRECT_BANDS {
-                self.band_energy[bin] = magnitude * magnitude;
-            } else if bin < self.band_energy.len() {
-                self.band_energy[bin] = 0.0;
-            }
-            self.scratch[bin].re = magnitude * magnitude;
-        }
-        let concentration = libm::sqrt(bin_count as f64 * square_sum) / (sum + 1.0e-9);
-        self.concentration = 0.1 * self.concentration + 0.9 * concentration;
-        for band in MASK_DIRECT_BANDS..MASK_BANDS {
-            let start = self.boundaries[band - 1].min(bin_count);
-            let end = self.boundaries[band].clamp(start + 1, bin_count);
-            self.band_energy[band] =
-                self.scratch[start..end].iter().map(|value| value.re).sum::<f64>() / (end - start) as f64;
-        }
-        let region = &mut self.band_energy[self.mask_start..self.mask_end];
-        region.sort_by(f64::total_cmp);
-        let middle = region.len() / 2;
-        let median = if region.len() % 2 == 0 { 0.5 * (region[middle - 1] + region[middle]) } else { region[middle] };
-        let raw_db = 10.0 * libm::log10(libm::fabs(median + 1.0e-30) + 1.0e-20) + 97.0
-            - concentration_penalty_db(self.concentration);
-        self.peak_db = mask_hold(self.peak_db, raw_db);
-        let alpha = if self.peak_db > self.db { self.attack } else { self.release };
-        self.db += alpha * (self.peak_db - self.db);
-        self.low.fill(Complex::default());
-        self.high.fill(Complex::default());
+        self.analyze_hop();
         Some(self.db)
+    }
+
+    /// Pushes a complete 128-frame hop when `self.at == 0` and immediately runs
+    /// the hop analysis.
+    fn push_full_hop(&mut self, low: &[f64; SPECTRAL_HOP], high: &[f64; SPECTRAL_HOP]) {
+        debug_assert_eq!(self.at, 0);
+        self.low_history.copy_within(SPECTRAL_HOP.., 0);
+        self.high_history.copy_within(SPECTRAL_HOP.., 0);
+        let tail = self.n - SPECTRAL_HOP;
+        self.low_history[tail..].copy_from_slice(low);
+        self.high_history[tail..].copy_from_slice(high);
+        self.analyze_hop();
     }
 }
 
@@ -776,24 +1590,32 @@ fn mask_hold(held: f64, level: f64) -> f64 {
 }
 
 #[cfg(not(feature = "lowflow-conservative"))]
-fn complex_magnitude(value: Complex) -> f64 {
-    libm::sqrt(value.re * value.re + value.im * value.im)
+#[inline(always)]
+fn pair_magnitude(a2: f64, b2: f64) -> (f64, f64) {
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: NEON `vsqrtq_f64` is IEEE-754 exact and mandatory on aarch64.
+    unsafe {
+        use core::arch::aarch64::*;
+        let v = vsqrtq_f64(vld1q_f64([a2, b2].as_ptr()));
+        (vgetq_lane_f64::<0>(v), vgetq_lane_f64::<1>(v))
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        (libm::sqrt(a2), libm::sqrt(b2))
+    }
 }
 
 #[cfg(not(feature = "lowflow-conservative"))]
-fn response_magnitude(taps: &[f64], n: usize, gain: f64, twiddles: &[Complex]) -> Box<[f64]> {
-    let mut bins = vec![Complex::default(); n];
-    for (dst, tap) in bins.iter_mut().zip(taps) {
-        dst.re = *tap;
+fn response_magnitude(taps: &[f64], n: usize, gain: f64, fft: &FftPlan) -> Box<[f64]> {
+    let mut re = vec![0.0; n];
+    let mut im = vec![0.0; n];
+    for (dst, tap) in re.iter_mut().zip(taps) {
+        *dst = *tap;
     }
-    let mut scratch = vec![Complex::default(); n];
-    transform(&mut bins, &mut scratch, twiddles, false);
-    bins[..n / 2 + 1]
-        .iter()
-        .copied()
-        .map(|value| complex_magnitude(value) * gain)
-        .collect::<Vec<_>>()
-        .into_boxed_slice()
+    let mut scr_re = vec![0.0; n];
+    let mut scr_im = vec![0.0; n];
+    fft.execute_soa(&mut re, &mut im, &mut scr_re, &mut scr_im, false);
+    (0..n / 2 + 1).map(|k| libm::sqrt(re[k] * re[k] + im[k] * im[k]) * gain).collect::<Vec<_>>().into_boxed_slice()
 }
 
 #[cfg(not(feature = "lowflow-conservative"))]
@@ -857,10 +1679,16 @@ struct Spectral {
     history: Box<[f64]>,
     overlap: Box<[f64]>,
     window: Box<[f64]>,
-    bins: Box<[Complex]>,
+    /// Positive-frequency spectrum (`n / 2 + 1` bins), split-complex.
+    bins_re: Box<[f64]>,
+    bins_im: Box<[f64]>,
     detector_magnitude: Box<[f64]>,
-    scratch: Box<[Complex]>,
-    twiddles: Box<[Complex]>,
+    /// Length-`n / 2` split-complex work buffers for real-to-complex / complex-to-real FFT.
+    pack_re: Box<[f64]>,
+    pack_im: Box<[f64]>,
+    scr_re: Box<[f64]>,
+    scr_im: Box<[f64]>,
+    half_fft: FftPlan,
     gains: Box<[f64]>,
     target: f64,
     release: f64,
@@ -876,14 +1704,10 @@ impl Spectral {
             let hann = 0.5 - 0.5 * libm::cos(phase);
             *value = libm::sqrt((hann * SPECTRAL_HOP as f64 / n as f64).max(0.0));
         }
-        let mut twiddles = vec![Complex::default(); n];
-        for (i, value) in twiddles.iter_mut().enumerate() {
-            let phase = -2.0 * core::f64::consts::PI * i as f64 / n as f64;
-            *value = Complex { re: libm::cos(phase), im: libm::sin(phase) };
-        }
         let min_bin = libm::round(model.min_frequency_hz * n as f64 / fs) as usize;
         let max_bin = libm::round(model.max_frequency_hz * n as f64 / fs) as usize;
-        let bin_count = n / 2 + 1;
+        let half = n / 2;
+        let bin_count = half + 1;
         Self {
             n,
             min_bin: min_bin.min(bin_count - 1),
@@ -891,10 +1715,14 @@ impl Spectral {
             history: vec![0.0; n].into_boxed_slice(),
             overlap: vec![0.0; n].into_boxed_slice(),
             window: window.into_boxed_slice(),
-            bins: vec![Complex::default(); n].into_boxed_slice(),
+            bins_re: vec![0.0; bin_count].into_boxed_slice(),
+            bins_im: vec![0.0; bin_count].into_boxed_slice(),
             detector_magnitude: vec![0.0; bin_count].into_boxed_slice(),
-            scratch: vec![Complex::default(); n].into_boxed_slice(),
-            twiddles: twiddles.into_boxed_slice(),
+            pack_re: vec![0.0; half].into_boxed_slice(),
+            pack_im: vec![0.0; half].into_boxed_slice(),
+            scr_re: vec![0.0; half].into_boxed_slice(),
+            scr_im: vec![0.0; half].into_boxed_slice(),
+            half_fft: FftPlan::new(half),
             gains: vec![1.0; bin_count].into_boxed_slice(),
             target: 1.0,
             release: hop_coefficient(model.release_s, fs),
@@ -904,9 +1732,13 @@ impl Spectral {
     fn reset(&mut self) {
         self.history.fill(0.0);
         self.overlap.fill(0.0);
-        self.bins.fill(Complex::default());
+        self.bins_re.fill(0.0);
+        self.bins_im.fill(0.0);
         self.detector_magnitude.fill(0.0);
-        self.scratch.fill(Complex::default());
+        self.pack_re.fill(0.0);
+        self.pack_im.fill(0.0);
+        self.scr_re.fill(0.0);
+        self.scr_im.fill(0.0);
         self.gains.fill(1.0);
         self.target = 1.0;
     }
@@ -917,9 +1749,7 @@ impl Spectral {
 
     /// Takes the water-fill detector magnitudes for the current hop.
     fn set_detector(&mut self, magnitude: &[f64]) {
-        for (dst, src) in self.detector_magnitude.iter_mut().zip(magnitude) {
-            *dst = *src;
-        }
+        self.detector_magnitude.copy_from_slice(&magnitude[..self.detector_magnitude.len()]);
     }
 
     /// Shifts one completed low-lane hop into the analysis history and
@@ -931,22 +1761,80 @@ impl Spectral {
         for (dst, src) in self.history[tail..].iter_mut().zip(low.iter()) {
             *dst = f64::from(finite(*src));
         }
-        for i in 0..self.n {
-            self.bins[i] = Complex { re: self.history[i] * self.window[i], im: 0.0 };
+        let half = self.n / 2;
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is mandatory on aarch64; `half` is even, `history`/`window` have length `2 * half`.
+        unsafe {
+            use core::arch::aarch64::*;
+            let ph = self.history.as_ptr();
+            let pw = self.window.as_ptr();
+            let pr = self.pack_re.as_mut_ptr();
+            let pi = self.pack_im.as_mut_ptr();
+            let mut k = 0;
+            while k + 2 <= half {
+                let h = vld2q_f64(ph.add(2 * k));
+                let w = vld2q_f64(pw.add(2 * k));
+                vst1q_f64(pr.add(k), vmulq_f64(h.0, w.0));
+                vst1q_f64(pi.add(k), vmulq_f64(h.1, w.1));
+                k += 2;
+            }
         }
-        transform(&mut self.bins, &mut self.scratch, &self.twiddles, false);
+        #[cfg(not(target_arch = "aarch64"))]
+        for k in 0..half {
+            self.pack_re[k] = self.history[2 * k] * self.window[2 * k];
+            self.pack_im[k] = self.history[2 * k + 1] * self.window[2 * k + 1];
+        }
+        self.half_fft.forward_real_soa(
+            &mut self.pack_re,
+            &mut self.pack_im,
+            &mut self.scr_re,
+            &mut self.scr_im,
+            &mut self.bins_re,
+            &mut self.bins_im,
+        );
     }
 
     fn render_hop(&mut self, io: &mut [f32]) {
         debug_assert_eq!(io.len(), SPECTRAL_HOP);
-        for i in 0..self.n {
-            let bin = if i <= self.n / 2 { i } else { self.n - i };
-            self.bins[i].re *= self.gains[bin];
-            self.bins[i].im *= self.gains[bin];
+        for k in 0..self.gains.len() {
+            let g = self.gains[k];
+            self.bins_re[k] *= g;
+            self.bins_im[k] *= g;
         }
-        transform(&mut self.bins, &mut self.scratch, &self.twiddles, true);
-        for i in 0..self.n {
-            self.overlap[i] += 2.0 * self.window[i] * self.bins[i].re;
+        self.half_fft.inverse_real_soa(
+            &self.bins_re,
+            &self.bins_im,
+            &mut self.pack_re,
+            &mut self.pack_im,
+            &mut self.scr_re,
+            &mut self.scr_im,
+        );
+        let half = self.n / 2;
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is mandatory on aarch64; `half` is even, `overlap`/`window` have length `2 * half`.
+        unsafe {
+            use core::arch::aarch64::*;
+            let po = self.overlap.as_mut_ptr();
+            let pw = self.window.as_ptr();
+            let pr = self.pack_re.as_ptr();
+            let pi = self.pack_im.as_ptr();
+            let v2 = vdupq_n_f64(2.0);
+            let mut k = 0;
+            while k + 2 <= half {
+                let ov = vld2q_f64(po.add(2 * k));
+                let w = vld2q_f64(pw.add(2 * k));
+                let r = vld1q_f64(pr.add(k));
+                let im = vld1q_f64(pi.add(k));
+                let n0 = vaddq_f64(ov.0, vmulq_f64(vmulq_f64(v2, w.0), r));
+                let n1 = vaddq_f64(ov.1, vmulq_f64(vmulq_f64(v2, w.1), im));
+                vst2q_f64(po.add(2 * k), float64x2x2_t(n0, n1));
+                k += 2;
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        for k in 0..half {
+            self.overlap[2 * k] += 2.0 * self.window[2 * k] * self.pack_re[k];
+            self.overlap[2 * k + 1] += 2.0 * self.window[2 * k + 1] * self.pack_im[k];
         }
         for (dst, value) in io.iter_mut().zip(&self.overlap[..SPECTRAL_HOP]) {
             *dst = if value.is_finite() { *value as f32 } else { 0.0 };
@@ -984,75 +1872,17 @@ impl Spectral {
     }
 }
 
-#[cfg(not(feature = "lowflow-conservative"))]
-fn transform(values: &mut [Complex], scratch: &mut [Complex], twiddles: &[Complex], inverse: bool) {
+#[cfg(all(test, not(feature = "lowflow-conservative")))]
+fn transform(values: &mut [Complex], _scratch: &mut [Complex], _twiddles: &[Complex], inverse: bool) {
     let n = values.len();
-    if n.is_power_of_two() {
-        fft_pow2(values, twiddles, inverse);
-    } else {
-        debug_assert_eq!(n, 3 * SPECTRAL_HOP);
-        for r in 0..3 {
-            for k in 0..SPECTRAL_HOP {
-                scratch[r * SPECTRAL_HOP + k] = values[3 * k + r];
-            }
-            fft_pow2(&mut scratch[r * SPECTRAL_HOP..(r + 1) * SPECTRAL_HOP], twiddles, inverse);
-        }
-        for q in 0..3 {
-            for k in 0..SPECTRAL_HOP {
-                let index = k + q * SPECTRAL_HOP;
-                let mut sum = Complex::default();
-                for r in 0..3 {
-                    let mut twiddle = twiddles[index * r % n];
-                    if inverse {
-                        twiddle.im = -twiddle.im;
-                    }
-                    let value = scratch[r * SPECTRAL_HOP + k].mul(twiddle);
-                    sum.re += value.re;
-                    sum.im += value.im;
-                }
-                values[index] = sum;
-            }
-        }
-    }
-    if inverse {
-        for value in values {
-            value.re /= n as f64;
-            value.im /= n as f64;
-        }
-    }
-}
-
-#[cfg(not(feature = "lowflow-conservative"))]
-fn fft_pow2(values: &mut [Complex], twiddles: &[Complex], inverse: bool) {
-    let n = values.len();
-    let table_n = twiddles.len();
-    let mut j = 0;
-    for i in 1..n {
-        let mut bit = n >> 1;
-        while j & bit != 0 {
-            j ^= bit;
-            bit >>= 1;
-        }
-        j ^= bit;
-        if i < j {
-            values.swap(i, j);
-        }
-    }
-    let mut len = 2;
-    while len <= n {
-        for base in (0..n).step_by(len) {
-            for k in 0..len / 2 {
-                let mut twiddle = twiddles[k * table_n / len];
-                if inverse {
-                    twiddle.im = -twiddle.im;
-                }
-                let even = values[base + k];
-                let odd = values[base + k + len / 2].mul(twiddle);
-                values[base + k] = Complex { re: even.re + odd.re, im: even.im + odd.im };
-                values[base + k + len / 2] = Complex { re: even.re - odd.re, im: even.im - odd.im };
-            }
-        }
-        len <<= 1;
+    let plan = FftPlan::new(n);
+    let mut re: Vec<f64> = values.iter().map(|c| c.re).collect();
+    let mut im: Vec<f64> = values.iter().map(|c| c.im).collect();
+    let mut scr_re = vec![0.0; n];
+    let mut scr_im = vec![0.0; n];
+    plan.execute_soa(&mut re, &mut im, &mut scr_re, &mut scr_im, inverse);
+    for (dst, (&r, &i)) in values.iter_mut().zip(re.iter().zip(im.iter())) {
+        *dst = Complex { re: r, im: i };
     }
 }
 
@@ -1324,26 +2154,55 @@ impl Run {
         while chunk_at < frames {
             let chunk_frames = SPECTRAL_HOP.min(frames - chunk_at);
             let full_hop = chunk_frames == SPECTRAL_HOP;
-            for frame in chunk_at..chunk_at + chunk_frames {
+            let aligned_fast = full_hop
+                && !self.conservative_fallback
+                && self.latency_frames >= SPECTRAL_HOP
+                && self.state[..self.models].iter().all(|s| s.mask.at == 0 && s.velocity_block_frames == 0);
+            if aligned_fast {
+                let mut low_hop = [0.0f64; SPECTRAL_HOP];
+                let mut high_hop = [0.0f64; SPECTRAL_HOP];
                 for c in 0..self.models {
-                    let woofer_sample = finite(bufs[c][frame]);
-                    let tweeter_sample =
-                        if c + self.models < channels { finite(bufs[c + self.models][frame]) } else { 0.0 };
                     let state = &mut self.state[c];
-                    let velocity = state.velocity.run(woofer_sample);
-                    state.mask.push(velocity, tweeter_sample);
-                    let velocity = f64::from(velocity);
-                    state.velocity_block_energy += velocity * velocity;
-                    state.velocity_block_frames += 1;
-                    // The physical detector reports the largest 8-frame RMS
-                    // in each spectral hop, preserving the signed cone/front
-                    // cancellation before energy is measured.
-                    if state.velocity_block_frames == 8 {
-                        let rms = libm::sqrt(state.velocity_block_energy / 8.0);
-                        state.hop_velocity = state.hop_velocity.max(rms);
-                        state.velocity_block_energy = 0.0;
-                        state.velocity_block_frames = 0;
+                    let woofer = &bufs[c][chunk_at..chunk_at + SPECTRAL_HOP];
+                    let has_tweeter = c + self.models < channels;
+                    let tweeter: &[f32] =
+                        if has_tweeter { &bufs[c + self.models][chunk_at..chunk_at + SPECTRAL_HOP] } else { &[] };
+                    let ig = state.velocity.input_gain;
+                    let s0 = state.velocity.sections[0];
+                    let s1 = state.velocity.sections[1];
+                    let (mut z01, mut z02) = (s0.z1, s0.z2);
+                    let (mut z11, mut z12) = (s1.z1, s1.z2);
+                    let mut hop_vel = state.hop_velocity;
+                    for blk in 0..(SPECTRAL_HOP / 8) {
+                        let base = blk * 8;
+                        let mut energy = 0.0f64;
+                        for k in 0..8 {
+                            let i = base + k;
+                            let w = finite(woofer[i]);
+                            let t = if has_tweeter { finite(tweeter[i]) } else { 0.0 };
+                            let x0 = w * ig;
+                            let y0_raw = s0.b0 * x0 + z01;
+                            z01 = s0.b1 * x0 - s0.a1 * y0_raw + z02;
+                            z02 = s0.b2 * x0 - s0.a2 * y0_raw;
+                            let y0 = if y0_raw.is_finite() { y0_raw } else { 0.0 };
+                            let y1_raw = s1.b0 * y0 + z11;
+                            z11 = s1.b1 * y0 - s1.a1 * y1_raw + z12;
+                            z12 = s1.b2 * y0 - s1.a2 * y1_raw;
+                            let vel = if y1_raw.is_finite() { y1_raw } else { 0.0 };
+                            let vel_d = f64::from(vel);
+                            low_hop[i] = vel_d;
+                            high_hop[i] = f64::from(t);
+                            energy += vel_d * vel_d;
+                        }
+                        let rms = libm::sqrt(energy / 8.0);
+                        hop_vel = hop_vel.max(rms);
                     }
+                    state.velocity.sections[0].z1 = z01;
+                    state.velocity.sections[0].z2 = z02;
+                    state.velocity.sections[1].z1 = z11;
+                    state.velocity.sections[1].z2 = z12;
+                    state.hop_velocity = hop_vel;
+                    state.mask.push_full_hop(&low_hop, &high_hop);
                 }
                 if self.link_masks && self.models > 1 {
                     let linked = self.state[..self.models].iter().map(|state| state.mask.db).fold(0.0_f64, f64::max);
@@ -1355,18 +2214,86 @@ impl Run {
                         state.mask_output_db = state.mask.db.max(0.0);
                     }
                 }
+                // Advance delay line for all channels in 1 or 2 contiguous slices.
+                let lat = self.latency_frames;
+                let line_at = self.line_at;
+                let first = SPECTRAL_HOP.min(lat - line_at);
+                let second = SPECTRAL_HOP - first;
                 for c in 0..channels {
-                    let slot = c * self.latency_frames + self.line_at;
-                    let delayed = self.line[slot];
-                    self.line[slot] = finite(bufs[c][frame]);
+                    let base = c * lat;
+                    let io = &mut bufs[c][chunk_at..chunk_at + SPECTRAL_HOP];
                     if c >= self.models {
-                        bufs[c][frame] = delayed;
-                    } else if self.conservative_fallback || !full_hop {
-                        let fallback = self.state[c].floor * db_gain(-CONSERVATIVE_GUARD_DB);
-                        bufs[c][frame] = (f64::from(delayed) * fallback) as f32;
+                        let mut tmp = [0.0f32; SPECTRAL_HOP];
+                        for (dst, &src) in tmp.iter_mut().zip(io.iter()) {
+                            *dst = finite(src);
+                        }
+                        io[..first].copy_from_slice(&self.line[base + line_at..base + line_at + first]);
+                        self.line[base + line_at..base + line_at + first].copy_from_slice(&tmp[..first]);
+                        if second > 0 {
+                            io[first..].copy_from_slice(&self.line[base..base + second]);
+                            self.line[base..base + second].copy_from_slice(&tmp[first..]);
+                        }
+                    } else {
+                        // LF lanes keep `io` intact for `spectral.prepare_hop`; only update delay ring.
+                        for (dst, &src) in
+                            self.line[base + line_at..base + line_at + first].iter_mut().zip(&io[..first])
+                        {
+                            *dst = finite(src);
+                        }
+                        if second > 0 {
+                            for (dst, &src) in self.line[base..base + second].iter_mut().zip(&io[first..]) {
+                                *dst = finite(src);
+                            }
+                        }
                     }
                 }
-                self.line_at = (self.line_at + 1) % self.latency_frames;
+                self.line_at = (line_at + SPECTRAL_HOP) % lat;
+            } else {
+                for frame in chunk_at..chunk_at + chunk_frames {
+                    for c in 0..self.models {
+                        let woofer_sample = finite(bufs[c][frame]);
+                        let tweeter_sample =
+                            if c + self.models < channels { finite(bufs[c + self.models][frame]) } else { 0.0 };
+                        let state = &mut self.state[c];
+                        let velocity = state.velocity.run(woofer_sample);
+                        state.mask.push(velocity, tweeter_sample);
+                        let velocity = f64::from(velocity);
+                        state.velocity_block_energy += velocity * velocity;
+                        state.velocity_block_frames += 1;
+                        // The physical detector reports the largest 8-frame RMS
+                        // in each spectral hop, preserving the signed cone/front
+                        // cancellation before energy is measured.
+                        if state.velocity_block_frames == 8 {
+                            let rms = libm::sqrt(state.velocity_block_energy / 8.0);
+                            state.hop_velocity = state.hop_velocity.max(rms);
+                            state.velocity_block_energy = 0.0;
+                            state.velocity_block_frames = 0;
+                        }
+                    }
+                    if self.link_masks && self.models > 1 {
+                        let linked =
+                            self.state[..self.models].iter().map(|state| state.mask.db).fold(0.0_f64, f64::max);
+                        for state in &mut self.state[..self.models] {
+                            state.mask_output_db = linked;
+                        }
+                    } else {
+                        for state in &mut self.state[..self.models] {
+                            state.mask_output_db = state.mask.db.max(0.0);
+                        }
+                    }
+                    for c in 0..channels {
+                        let slot = c * self.latency_frames + self.line_at;
+                        let delayed = self.line[slot];
+                        self.line[slot] = finite(bufs[c][frame]);
+                        if c >= self.models {
+                            bufs[c][frame] = delayed;
+                        } else if self.conservative_fallback || !full_hop {
+                            let fallback = self.state[c].floor * db_gain(-CONSERVATIVE_GUARD_DB);
+                            bufs[c][frame] = (f64::from(delayed) * fallback) as f32;
+                        }
+                    }
+                    self.line_at = (self.line_at + 1) % self.latency_frames;
+                }
             }
             if full_hop && !self.conservative_fallback {
                 for c in 0..self.models {
@@ -1616,7 +2543,7 @@ mod tests {
     #[cfg(not(feature = "lowflow-conservative"))]
     #[test]
     fn mixed_radix_transforms_round_trip() {
-        for n in [384, 512] {
+        for n in [256, 384, 512] {
             let mut values: Vec<_> =
                 (0..n).map(|i| Complex { re: libm::sin(0.031 * i as f64), im: libm::cos(0.017 * i as f64) }).collect();
             let original = values.clone();
@@ -1628,10 +2555,49 @@ mod tests {
                 })
                 .collect();
             transform(&mut values, &mut scratch, &twiddles, false);
+            // Check forward transform against direct DFT at sample bins.
+            for &bin in &[0, 1, 7, n / 4, n / 2, n - 1] {
+                let (mut dr, mut di) = (0.0, 0.0);
+                for (t, src) in original.iter().enumerate() {
+                    let ph = -2.0 * core::f64::consts::PI * (bin * t) as f64 / n as f64;
+                    let (c, s) = (libm::cos(ph), libm::sin(ph));
+                    dr += src.re * c - src.im * s;
+                    di += src.re * s + src.im * c;
+                }
+                assert!((values[bin].re - dr).abs() < 1.0e-9, "n={n} bin={bin} re");
+                assert!((values[bin].im - di).abs() < 1.0e-9, "n={n} bin={bin} im");
+            }
             transform(&mut values, &mut scratch, &twiddles, true);
             for (actual, expected) in values.iter().zip(original) {
                 assert!((actual.re - expected.re).abs() < 1.0e-9);
                 assert!((actual.im - expected.im).abs() < 1.0e-9);
+            }
+            // Check real-to-complex and complex-to-real round-trip against direct DFT.
+            let real_in: Vec<f64> =
+                (0..n).map(|i| libm::sin(0.043 * i as f64) + 0.3 * libm::cos(0.11 * i as f64)).collect();
+            let half = n / 2;
+            let half_plan = FftPlan::new(half);
+            let mut pr: Vec<f64> = (0..half).map(|k| real_in[2 * k]).collect();
+            let mut pi: Vec<f64> = (0..half).map(|k| real_in[2 * k + 1]).collect();
+            let mut sr = vec![0.0; half];
+            let mut si = vec![0.0; half];
+            let mut br = vec![0.0; half + 1];
+            let mut bi = vec![0.0; half + 1];
+            half_plan.forward_real_soa(&mut pr, &mut pi, &mut sr, &mut si, &mut br, &mut bi);
+            for &bin in &[0, 1, 13, half / 2, half - 1, half] {
+                let (mut dr, mut di) = (0.0, 0.0);
+                for (t, &x) in real_in.iter().enumerate() {
+                    let ph = -2.0 * core::f64::consts::PI * (bin * t) as f64 / n as f64;
+                    dr += x * libm::cos(ph);
+                    di += x * libm::sin(ph);
+                }
+                assert!((br[bin] - dr).abs() < 1.0e-9, "rfft n={n} bin={bin} re");
+                assert!((bi[bin] - di).abs() < 1.0e-9, "rfft n={n} bin={bin} im");
+            }
+            half_plan.inverse_real_soa(&br, &bi, &mut pr, &mut pi, &mut sr, &mut si);
+            for k in 0..half {
+                assert!((pr[k] - real_in[2 * k]).abs() < 1.0e-9);
+                assert!((pi[k] - real_in[2 * k + 1]).abs() < 1.0e-9);
             }
         }
     }
@@ -1886,6 +2852,22 @@ mod tests {
             assert!(run.state.iter().all(|s| s.spectral.history.iter().all(|v| *v == 0.0)));
             assert!(run.state.iter().all(|s| s.velocity_history == [0.0; 2]));
             assert!(run.state.iter().all(|s| s.mask.db == 0.0 && s.mask.at == 0));
+        }
+    }
+
+    #[test]
+    fn from_words_rejects_unsupported_latency_frames() {
+        let p = synthetic();
+        let mut words = vec![0.0; Params::WORDS];
+        p.to_words(&mut words);
+        for ok_delay in [256usize, 384, 512] {
+            words[2] = ok_delay as f64;
+            let parsed = Params::from_words(&words).expect("supported delay must parse");
+            assert_eq!(parsed.latency_frames, ok_delay);
+        }
+        for bad_delay in [0usize, 1, 128, 300, 320, 640, 4096] {
+            words[2] = bad_delay as f64;
+            assert!(Params::from_words(&words).is_none(), "delay {bad_delay} must be refused");
         }
     }
 }

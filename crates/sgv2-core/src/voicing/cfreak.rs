@@ -1432,7 +1432,29 @@ impl Run {
         self.release_fir_state[at + RELEASE_FIR_TAPS] = linked;
         if self.release_decimate_1_at == 0 {
             let mut filtered = 0.0f32;
-            for (&tap, &hv) in RELEASE_FIR.iter().zip(&self.release_fir_state[at..at + RELEASE_FIR_TAPS]) {
+            let hist = &self.release_fir_state[at..at + RELEASE_FIR_TAPS];
+            #[cfg(target_arch = "aarch64")]
+            // SAFETY: NEON is mandatory on aarch64; both slices have length RELEASE_FIR_TAPS (31).
+            unsafe {
+                use core::arch::aarch64::*;
+                let pt = RELEASE_FIR.as_ptr();
+                let ph = hist.as_ptr();
+                let mut i = 0;
+                while i + 4 <= RELEASE_FIR_TAPS {
+                    let prod = vmulq_f32(vld1q_f32(pt.add(i)), vld1q_f32(ph.add(i)));
+                    filtered += vgetq_lane_f32::<0>(prod);
+                    filtered += vgetq_lane_f32::<1>(prod);
+                    filtered += vgetq_lane_f32::<2>(prod);
+                    filtered += vgetq_lane_f32::<3>(prod);
+                    i += 4;
+                }
+                while i < RELEASE_FIR_TAPS {
+                    filtered += *pt.add(i) * *ph.add(i);
+                    i += 1;
+                }
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            for (&tap, &hv) in RELEASE_FIR.iter().zip(hist) {
                 filtered += tap * hv;
             }
 
@@ -1548,6 +1570,145 @@ impl Run {
         }
     }
 
+    /// Computes BS.1770 4-phase stereo true-peak magnitudes for `sat_buf[..n]`
+    /// into `peaks[..n]`, updating `self.hist2` / `self.hist_at`.
+    /// Outlined to eliminate register spills in `process_block` and unrolled
+    /// 2 frames at a time (0 ULP exact vs per-frame loop).
+    #[allow(clippy::needless_range_loop)]
+    #[inline(never)]
+    fn true_peak_stereo_block(&mut self, sat_buf: &[[f64; 2]], n: usize, peaks: &mut [f64]) {
+        let mut xbuf = [[0.0f64; 2]; TAPS - 1 + DRIVE_BLOCK];
+        let tail = TAPS - 1;
+        // `self.hist2[self.hist_at + j]` is oldest-increasing (newest at `hist_at`).
+        // Store oldest-to-newest in `xbuf` so frame `i`'s `t`-th oldest sample is `xbuf[tail + i - t]`.
+        for j in 0..tail {
+            xbuf[tail - 1 - j] = self.hist2[self.hist_at + j];
+        }
+        xbuf[tail..tail + n].copy_from_slice(&sat_buf[..n]);
+        let total = tail + n;
+        let keep = TAPS.min(total);
+        self.hist_at = 0;
+        for j in 0..keep {
+            let v = xbuf[total - 1 - j];
+            self.hist2[j] = v;
+            self.hist2[j + TAPS] = v;
+        }
+        let tp_scale = self.tp_scale;
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is mandatory on aarch64; `tail + i - t` stays in `0..tail + n`.
+        unsafe {
+            use core::arch::aarch64::*;
+            let px = xbuf.as_ptr().cast::<f64>();
+            let mut i = 0;
+            while i + 4 <= n {
+                let base = tail + i;
+                let mut a0 = vdupq_n_f64(0.0);
+                let mut a1 = vdupq_n_f64(0.0);
+                let mut a2 = vdupq_n_f64(0.0);
+                let mut a3 = vdupq_n_f64(0.0);
+                let mut b0 = vdupq_n_f64(0.0);
+                let mut b1 = vdupq_n_f64(0.0);
+                let mut b2 = vdupq_n_f64(0.0);
+                let mut b3 = vdupq_n_f64(0.0);
+                let mut c0 = vdupq_n_f64(0.0);
+                let mut c1 = vdupq_n_f64(0.0);
+                let mut c2 = vdupq_n_f64(0.0);
+                let mut c3 = vdupq_n_f64(0.0);
+                let mut d0 = vdupq_n_f64(0.0);
+                let mut d1 = vdupq_n_f64(0.0);
+                let mut d2 = vdupq_n_f64(0.0);
+                let mut d3 = vdupq_n_f64(0.0);
+                let mut h0 = vld1q_f64(px.add(2 * base));
+                let mut h1 = vld1q_f64(px.add(2 * (base + 1)));
+                let mut h2 = vld1q_f64(px.add(2 * (base + 2)));
+                let mut h3 = vld1q_f64(px.add(2 * (base + 3)));
+                for t in 0..TAPS {
+                    let k0 = vdupq_n_f64(BS1770_PHASES[0][t]);
+                    let k1 = vdupq_n_f64(BS1770_PHASES[1][t]);
+                    let k2 = vdupq_n_f64(BS1770_PHASES[2][t]);
+                    let k3 = vdupq_n_f64(BS1770_PHASES[3][t]);
+                    a0 = vaddq_f64(a0, vmulq_f64(k0, h0));
+                    b0 = vaddq_f64(b0, vmulq_f64(k0, h1));
+                    c0 = vaddq_f64(c0, vmulq_f64(k0, h2));
+                    d0 = vaddq_f64(d0, vmulq_f64(k0, h3));
+                    a1 = vaddq_f64(a1, vmulq_f64(k1, h0));
+                    b1 = vaddq_f64(b1, vmulq_f64(k1, h1));
+                    c1 = vaddq_f64(c1, vmulq_f64(k1, h2));
+                    d1 = vaddq_f64(d1, vmulq_f64(k1, h3));
+                    a2 = vaddq_f64(a2, vmulq_f64(k2, h0));
+                    b2 = vaddq_f64(b2, vmulq_f64(k2, h1));
+                    c2 = vaddq_f64(c2, vmulq_f64(k2, h2));
+                    d2 = vaddq_f64(d2, vmulq_f64(k2, h3));
+                    a3 = vaddq_f64(a3, vmulq_f64(k3, h0));
+                    b3 = vaddq_f64(b3, vmulq_f64(k3, h1));
+                    c3 = vaddq_f64(c3, vmulq_f64(k3, h2));
+                    d3 = vaddq_f64(d3, vmulq_f64(k3, h3));
+                    if t + 1 < TAPS {
+                        h3 = h2;
+                        h2 = h1;
+                        h1 = h0;
+                        h0 = vld1q_f64(px.add(2 * (base - t - 1)));
+                    }
+                }
+                let bests = [
+                    vmaxnmq_f64(vmaxnmq_f64(vabsq_f64(a0), vabsq_f64(a1)), vmaxnmq_f64(vabsq_f64(a2), vabsq_f64(a3))),
+                    vmaxnmq_f64(vmaxnmq_f64(vabsq_f64(b0), vabsq_f64(b1)), vmaxnmq_f64(vabsq_f64(b2), vabsq_f64(b3))),
+                    vmaxnmq_f64(vmaxnmq_f64(vabsq_f64(c0), vabsq_f64(c1)), vmaxnmq_f64(vabsq_f64(c2), vabsq_f64(c3))),
+                    vmaxnmq_f64(vmaxnmq_f64(vabsq_f64(d0), vabsq_f64(d1)), vmaxnmq_f64(vabsq_f64(d2), vabsq_f64(d3))),
+                ];
+                for m in 0..4 {
+                    let x = sat_buf[i + m];
+                    let p0 = libm::fabs(x[0]).max(tp_scale * vgetq_lane_f64::<0>(bests[m]));
+                    let p1 = libm::fabs(x[1]).max(tp_scale * vgetq_lane_f64::<1>(bests[m]));
+                    peaks[i + m] = p0.max(p1);
+                }
+                i += 4;
+            }
+            while i < n {
+                let base0 = tail + i;
+                let mut a0 = vdupq_n_f64(0.0);
+                let mut a1 = vdupq_n_f64(0.0);
+                let mut a2 = vdupq_n_f64(0.0);
+                let mut a3 = vdupq_n_f64(0.0);
+                for t in 0..TAPS {
+                    let h0 = vld1q_f64(px.add(2 * (base0 - t)));
+                    a0 = vaddq_f64(a0, vmulq_f64(vdupq_n_f64(BS1770_PHASES[0][t]), h0));
+                    a1 = vaddq_f64(a1, vmulq_f64(vdupq_n_f64(BS1770_PHASES[1][t]), h0));
+                    a2 = vaddq_f64(a2, vmulq_f64(vdupq_n_f64(BS1770_PHASES[2][t]), h0));
+                    a3 = vaddq_f64(a3, vmulq_f64(vdupq_n_f64(BS1770_PHASES[3][t]), h0));
+                }
+                let best0 =
+                    vmaxnmq_f64(vmaxnmq_f64(vabsq_f64(a0), vabsq_f64(a1)), vmaxnmq_f64(vabsq_f64(a2), vabsq_f64(a3)));
+                let x0 = sat_buf[i];
+                let p00 = libm::fabs(x0[0]).max(tp_scale * vgetq_lane_f64::<0>(best0));
+                let p01 = libm::fabs(x0[1]).max(tp_scale * vgetq_lane_f64::<1>(best0));
+                peaks[i] = p00.max(p01);
+                i += 1;
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        for i in 0..n {
+            let base = tail + i;
+            let (mut p00, mut p10, mut p20, mut p30) = (0.0, 0.0, 0.0, 0.0);
+            let (mut p01, mut p11, mut p21, mut p31) = (0.0, 0.0, 0.0, 0.0);
+            for t in 0..TAPS {
+                let h = xbuf[base - t];
+                p00 += BS1770_PHASES[0][t] * h[0];
+                p10 += BS1770_PHASES[1][t] * h[0];
+                p20 += BS1770_PHASES[2][t] * h[0];
+                p30 += BS1770_PHASES[3][t] * h[0];
+                p01 += BS1770_PHASES[0][t] * h[1];
+                p11 += BS1770_PHASES[1][t] * h[1];
+                p21 += BS1770_PHASES[2][t] * h[1];
+                p31 += BS1770_PHASES[3][t] * h[1];
+            }
+            let b0 = libm::fabs(p00).max(libm::fabs(p10)).max(libm::fabs(p20)).max(libm::fabs(p30));
+            let b1 = libm::fabs(p01).max(libm::fabs(p11)).max(libm::fabs(p21)).max(libm::fabs(p31));
+            let x = sat_buf[i];
+            peaks[i] = libm::fabs(x[0]).max(tp_scale * b0).max(libm::fabs(x[1]).max(tp_scale * b1));
+        }
+    }
+
     /// Frames `at..at + n` of the call: one drive block.
     fn process_block(&mut self, bufs: &mut [&mut [f32]], ch: usize, at: usize, n: usize) {
         for (c, b) in bufs[..ch].iter().enumerate() {
@@ -1592,63 +1753,24 @@ impl Run {
                     *slot = [self.piece[i], self.piece[DRIVE_BLOCK + i]];
                 }
             }
+            let mut peaks = [0.0f64; DRIVE_BLOCK];
+            if self.true_peak {
+                self.true_peak_stereo_block(&sat_buf[..n], n, &mut peaks[..n]);
+            } else {
+                for i in 0..n {
+                    let x = sat_buf[i];
+                    let hist_at = if self.hist_at == 0 { TAPS - 1 } else { self.hist_at - 1 };
+                    self.hist_at = hist_at;
+                    self.hist2[hist_at] = x;
+                    self.hist2[hist_at + TAPS] = x;
+                    peaks[i] = libm::fabs(x[0]).max(libm::fabs(x[1]));
+                }
+            }
             for i in 0..n {
                 let x = sat_buf[i];
-                let hist_at = if self.hist_at == 0 { TAPS - 1 } else { self.hist_at - 1 };
-                self.hist_at = hist_at;
-                self.hist2[hist_at] = x;
-                self.hist2[hist_at + TAPS] = x;
-                let peak = if self.true_peak {
-                    #[cfg(target_arch = "aarch64")]
-                    // SAFETY: NEON is mandatory on aarch64; `hist_at + TAPS <= 2 * TAPS`.
-                    unsafe {
-                        use core::arch::aarch64::*;
-                        let ph = self.hist2.as_ptr().add(hist_at).cast::<f64>();
-                        let mut p0 = vdupq_n_f64(0.0);
-                        let mut p1 = vdupq_n_f64(0.0);
-                        let mut p2 = vdupq_n_f64(0.0);
-                        let mut p3 = vdupq_n_f64(0.0);
-                        for t in 0..TAPS {
-                            let hv = vld1q_f64(ph.add(2 * t));
-                            p0 = vaddq_f64(p0, vmulq_f64(vdupq_n_f64(BS1770_PHASES[0][t]), hv));
-                            p1 = vaddq_f64(p1, vmulq_f64(vdupq_n_f64(BS1770_PHASES[1][t]), hv));
-                            p2 = vaddq_f64(p2, vmulq_f64(vdupq_n_f64(BS1770_PHASES[2][t]), hv));
-                            p3 = vaddq_f64(p3, vmulq_f64(vdupq_n_f64(BS1770_PHASES[3][t]), hv));
-                        }
-                        let m01 = vmaxnmq_f64(vabsq_f64(p0), vabsq_f64(p1));
-                        let m23 = vmaxnmq_f64(vabsq_f64(p2), vabsq_f64(p3));
-                        let best = vmaxnmq_f64(m01, m23);
-                        let a0 = libm::fabs(x[0]).max(self.tp_scale * vgetq_lane_f64::<0>(best));
-                        let a1 = libm::fabs(x[1]).max(self.tp_scale * vgetq_lane_f64::<1>(best));
-                        a0.max(a1)
-                    }
-                    #[cfg(not(target_arch = "aarch64"))]
-                    {
-                        let win = &self.hist2[hist_at..hist_at + TAPS];
-                        let (mut p00, mut p10, mut p20, mut p30) = (0.0, 0.0, 0.0, 0.0);
-                        let (mut p01, mut p11, mut p21, mut p31) = (0.0, 0.0, 0.0, 0.0);
-                        for t in 0..TAPS {
-                            let h0 = win[t][0];
-                            let h1 = win[t][1];
-                            p00 += BS1770_PHASES[0][t] * h0;
-                            p10 += BS1770_PHASES[1][t] * h0;
-                            p20 += BS1770_PHASES[2][t] * h0;
-                            p30 += BS1770_PHASES[3][t] * h0;
-                            p01 += BS1770_PHASES[0][t] * h1;
-                            p11 += BS1770_PHASES[1][t] * h1;
-                            p21 += BS1770_PHASES[2][t] * h1;
-                            p31 += BS1770_PHASES[3][t] * h1;
-                        }
-                        let b0 = libm::fabs(p00).max(libm::fabs(p10)).max(libm::fabs(p20)).max(libm::fabs(p30));
-                        let b1 = libm::fabs(p01).max(libm::fabs(p11)).max(libm::fabs(p21)).max(libm::fabs(p31));
-                        libm::fabs(x[0]).max(self.tp_scale * b0).max(libm::fabs(x[1]).max(self.tp_scale * b1))
-                    }
-                } else {
-                    libm::fabs(x[0]).max(libm::fabs(x[1]))
-                };
                 let linked = (x[0] as f32) + (x[1] as f32);
                 self.release_control(linked);
-                let g = self.gain(peak);
+                let g = self.gain(peaks[i]);
                 let line_at = self.line_at;
                 let d0 = self.line[line_at];
                 let d1 = self.line[l + line_at];

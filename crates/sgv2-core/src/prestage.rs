@@ -1903,8 +1903,9 @@ impl PreStage {
             }
         }
         let gains = [gain[0] as f32, gain[1] as f32, gain[2] as f32, gain[3] as f32];
-        const CHUNK: usize = 64;
+        const CHUNK: usize = 256;
         let mut work = [[0.0f32; 4]; CHUNK];
+        let mut z_before = [[[0.0f64; 2]; MAX_SECTIONS]; 4];
         let mut at = 0;
         while at < len_all {
             let len = CHUNK.min(len_all - at);
@@ -1916,13 +1917,99 @@ impl PreStage {
                 }
                 work[i] = lane;
             }
-            let mut z_before = [[[0.0f64; 2]; MAX_SECTIONS]; 4];
-            z_before[..n].copy_from_slice(&self.state[..n]);
+            for c in 0..n {
+                let f = from[c];
+                let t = f + counts[c];
+                z_before[c][f..t].copy_from_slice(&self.state[c][f..t]);
+            }
             // SAFETY: NEON is mandatory on aarch64; `s_idx < max_sec <= MAX_SECTIONS`
             // and `i < len <= CHUNK`.
             unsafe {
                 let ptr = work.as_mut_ptr().cast::<f32>();
                 let mut s_idx = 0;
+                while s_idx + 2 < max_sec {
+                    let mut z00_a = [0.0f32; 4];
+                    let mut z01_a = [0.0f32; 4];
+                    let mut z10_a = [0.0f32; 4];
+                    let mut z11_a = [0.0f32; 4];
+                    let mut z20_a = [0.0f32; 4];
+                    let mut z21_a = [0.0f32; 4];
+                    for c in 0..n {
+                        if s_idx < counts[c] {
+                            let st = self.state[c][from[c] + s_idx];
+                            z00_a[c] = st[0] as f32;
+                            z01_a[c] = st[1] as f32;
+                        }
+                        if s_idx + 1 < counts[c] {
+                            let st = self.state[c][from[c] + s_idx + 1];
+                            z10_a[c] = st[0] as f32;
+                            z11_a[c] = st[1] as f32;
+                        }
+                        if s_idx + 2 < counts[c] {
+                            let st = self.state[c][from[c] + s_idx + 2];
+                            z20_a[c] = st[0] as f32;
+                            z21_a[c] = st[1] as f32;
+                        }
+                    }
+                    let vb00 = vld1q_f32(b0s[s_idx].as_ptr());
+                    let vb01 = vld1q_f32(b1s[s_idx].as_ptr());
+                    let vb02 = vld1q_f32(b2s[s_idx].as_ptr());
+                    let vna01 = vld1q_f32(na1s[s_idx].as_ptr());
+                    let vna02 = vld1q_f32(na2s[s_idx].as_ptr());
+                    let mut vz00 = vld1q_f32(z00_a.as_ptr());
+                    let mut vz01 = vld1q_f32(z01_a.as_ptr());
+
+                    let vb10 = vld1q_f32(b0s[s_idx + 1].as_ptr());
+                    let vb11 = vld1q_f32(b1s[s_idx + 1].as_ptr());
+                    let vb12 = vld1q_f32(b2s[s_idx + 1].as_ptr());
+                    let vna11 = vld1q_f32(na1s[s_idx + 1].as_ptr());
+                    let vna12 = vld1q_f32(na2s[s_idx + 1].as_ptr());
+                    let mut vz10 = vld1q_f32(z10_a.as_ptr());
+                    let mut vz11 = vld1q_f32(z11_a.as_ptr());
+
+                    let vb20 = vld1q_f32(b0s[s_idx + 2].as_ptr());
+                    let vb21 = vld1q_f32(b1s[s_idx + 2].as_ptr());
+                    let vb22 = vld1q_f32(b2s[s_idx + 2].as_ptr());
+                    let vna21 = vld1q_f32(na1s[s_idx + 2].as_ptr());
+                    let vna22 = vld1q_f32(na2s[s_idx + 2].as_ptr());
+                    let mut vz20 = vld1q_f32(z20_a.as_ptr());
+                    let mut vz21 = vld1q_f32(z21_a.as_ptr());
+
+                    for i in 0..len {
+                        let p = ptr.add(4 * i);
+                        let v = vld1q_f32(p);
+                        let o0 = vfmaq_f32(vz00, vb00, v);
+                        vz00 = vfmaq_f32(vfmaq_f32(vz01, vb01, v), vna01, o0);
+                        vz01 = vfmaq_f32(vmulq_f32(vb02, v), vna02, o0);
+
+                        let o1 = vfmaq_f32(vz10, vb10, o0);
+                        vz10 = vfmaq_f32(vfmaq_f32(vz11, vb11, o0), vna11, o1);
+                        vz11 = vfmaq_f32(vmulq_f32(vb12, o0), vna12, o1);
+
+                        let o2 = vfmaq_f32(vz20, vb20, o1);
+                        vz20 = vfmaq_f32(vfmaq_f32(vz21, vb21, o1), vna21, o2);
+                        vz21 = vfmaq_f32(vmulq_f32(vb22, o1), vna22, o2);
+                        vst1q_f32(p, o2);
+                    }
+                    vst1q_f32(z00_a.as_mut_ptr(), vz00);
+                    vst1q_f32(z01_a.as_mut_ptr(), vz01);
+                    vst1q_f32(z10_a.as_mut_ptr(), vz10);
+                    vst1q_f32(z11_a.as_mut_ptr(), vz11);
+                    vst1q_f32(z20_a.as_mut_ptr(), vz20);
+                    vst1q_f32(z21_a.as_mut_ptr(), vz21);
+                    for c in 0..n {
+                        if s_idx < counts[c] {
+                            self.state[c][from[c] + s_idx] = [z00_a[c] as f64, z01_a[c] as f64];
+                        }
+                        if s_idx + 1 < counts[c] {
+                            self.state[c][from[c] + s_idx + 1] = [z10_a[c] as f64, z11_a[c] as f64];
+                        }
+                        if s_idx + 2 < counts[c] {
+                            self.state[c][from[c] + s_idx + 2] = [z20_a[c] as f64, z21_a[c] as f64];
+                        }
+                    }
+                    s_idx += 3;
+                }
                 while s_idx + 1 < max_sec {
                     let mut z00_a = [0.0f32; 4];
                     let mut z01_a = [0.0f32; 4];
@@ -2027,7 +2114,9 @@ impl PreStage {
             }
             for c in 0..n {
                 if non_finite[c] {
-                    self.state[c] = z_before[c];
+                    let f = from[c];
+                    let t = f + counts[c];
+                    self.state[c][f..t].copy_from_slice(&z_before[c][f..t]);
                     self.run_sections_float(c, from[c], to[c], gain[c], &mut bufs[c][at..at + len]);
                 } else {
                     let g = gains[c];

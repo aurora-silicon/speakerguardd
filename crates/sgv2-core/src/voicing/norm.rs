@@ -822,6 +822,116 @@ impl Run {
         v * v
     }
 
+    /// Vectorized stereo detector over a chunk (`len <= CALL`), filling `powers[..len]`
+    /// with `detect(0, x0) + detect(1, x1)` (0 ULP exact vs scalar `detect`).
+    fn detect_stereo_chunk(&mut self, b0: &[f32], b1: &[f32], len: usize, powers: &mut [f64]) {
+        let mut work = [[0.0f64; 2]; CALL];
+        for (i, slot) in work.iter_mut().enumerate().take(len) {
+            let x0 = b0.get(i).copied().filter(|v| v.is_finite()).unwrap_or(0.0);
+            let x1 = b1.get(i).copied().filter(|v| v.is_finite()).unwrap_or(0.0);
+            *slot = [f64::from(x0), f64::from(x1)];
+        }
+        let n_sec = self.p.sections;
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is mandatory on aarch64; `len <= CALL` and `n_sec <= MAX_SECTIONS`.
+        unsafe {
+            use core::arch::aarch64::*;
+            let ptr = work.as_mut_ptr().cast::<f64>();
+            let mut si = 0;
+            while si + 1 < n_sec {
+                let s0 = self.p.sos[si];
+                let s1 = self.p.sos[si + 1];
+                let b00 = vdupq_n_f64(s0[0]);
+                let b01 = vdupq_n_f64(s0[1]);
+                let b02 = vdupq_n_f64(s0[2]);
+                let a01 = vdupq_n_f64(s0[3]);
+                let a02 = vdupq_n_f64(s0[4]);
+                let mut z00 = vld1q_f64([self.z[0][si][0], self.z[1][si][0]].as_ptr());
+                let mut z01 = vld1q_f64([self.z[0][si][1], self.z[1][si][1]].as_ptr());
+
+                let b10 = vdupq_n_f64(s1[0]);
+                let b11 = vdupq_n_f64(s1[1]);
+                let b12 = vdupq_n_f64(s1[2]);
+                let a11 = vdupq_n_f64(s1[3]);
+                let a12 = vdupq_n_f64(s1[4]);
+                let mut z10 = vld1q_f64([self.z[0][si + 1][0], self.z[1][si + 1][0]].as_ptr());
+                let mut z11 = vld1q_f64([self.z[0][si + 1][1], self.z[1][si + 1][1]].as_ptr());
+
+                for i in 0..len {
+                    let p = ptr.add(2 * i);
+                    let v = vld1q_f64(p);
+                    let y0 = vaddq_f64(vmulq_f64(b00, v), z00);
+                    z00 = vaddq_f64(vsubq_f64(vmulq_f64(b01, v), vmulq_f64(a01, y0)), z01);
+                    z01 = vsubq_f64(vmulq_f64(b02, v), vmulq_f64(a02, y0));
+                    let y1 = vaddq_f64(vmulq_f64(b10, y0), z10);
+                    z10 = vaddq_f64(vsubq_f64(vmulq_f64(b11, y0), vmulq_f64(a11, y1)), z11);
+                    z11 = vsubq_f64(vmulq_f64(b12, y0), vmulq_f64(a12, y1));
+                    vst1q_f64(p, y1);
+                }
+                let mut t = [0.0f64; 2];
+                vst1q_f64(t.as_mut_ptr(), z00);
+                self.z[0][si][0] = t[0];
+                self.z[1][si][0] = t[1];
+                vst1q_f64(t.as_mut_ptr(), z01);
+                self.z[0][si][1] = t[0];
+                self.z[1][si][1] = t[1];
+                vst1q_f64(t.as_mut_ptr(), z10);
+                self.z[0][si + 1][0] = t[0];
+                self.z[1][si + 1][0] = t[1];
+                vst1q_f64(t.as_mut_ptr(), z11);
+                self.z[0][si + 1][1] = t[0];
+                self.z[1][si + 1][1] = t[1];
+                si += 2;
+            }
+            if si < n_sec {
+                let s = self.p.sos[si];
+                let b0 = vdupq_n_f64(s[0]);
+                let b1 = vdupq_n_f64(s[1]);
+                let b2 = vdupq_n_f64(s[2]);
+                let a1 = vdupq_n_f64(s[3]);
+                let a2 = vdupq_n_f64(s[4]);
+                let mut z0 = vld1q_f64([self.z[0][si][0], self.z[1][si][0]].as_ptr());
+                let mut z1 = vld1q_f64([self.z[0][si][1], self.z[1][si][1]].as_ptr());
+                for i in 0..len {
+                    let p = ptr.add(2 * i);
+                    let v = vld1q_f64(p);
+                    let y = vaddq_f64(vmulq_f64(b0, v), z0);
+                    z0 = vaddq_f64(vsubq_f64(vmulq_f64(b1, v), vmulq_f64(a1, y)), z1);
+                    z1 = vsubq_f64(vmulq_f64(b2, v), vmulq_f64(a2, y));
+                    vst1q_f64(p, y);
+                }
+                let mut t = [0.0f64; 2];
+                vst1q_f64(t.as_mut_ptr(), z0);
+                self.z[0][si][0] = t[0];
+                self.z[1][si][0] = t[1];
+                vst1q_f64(t.as_mut_ptr(), z1);
+                self.z[0][si][1] = t[0];
+                self.z[1][si][1] = t[1];
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        for si in 0..n_sec {
+            let s = self.p.sos[si];
+            let (mut z00, mut z01) = (self.z[0][si][0], self.z[0][si][1]);
+            let (mut z10, mut z11) = (self.z[1][si][0], self.z[1][si][1]);
+            for pair in &mut work[..len] {
+                let y0 = s[0] * pair[0] + z00;
+                z00 = s[1] * pair[0] - s[3] * y0 + z01;
+                z01 = s[2] * pair[0] - s[4] * y0;
+                pair[0] = y0;
+                let y1 = s[0] * pair[1] + z10;
+                z10 = s[1] * pair[1] - s[3] * y1 + z11;
+                z11 = s[2] * pair[1] - s[4] * y1;
+                pair[1] = y1;
+            }
+            self.z[0][si] = [z00, z01];
+            self.z[1][si] = [z10, z11];
+        }
+        for i in 0..len {
+            powers[i] = work[i][0] * work[i][0] + work[i][1] * work[i][1];
+        }
+    }
+
     /// The 64-frame meter clock. The long path reads the window before the
     /// current power joins it, and its reading joins the 512-frame event on
     /// the boundary `LONG_DELAY` windows later.
@@ -945,28 +1055,60 @@ impl Run {
         let nch = self.channels.min(bufs.len());
         let la = self.p.lookahead;
         let start_target = self.target;
-        for n in 0..frames {
-            let mut power = 0.0;
-            for (ch, b) in bufs.iter().enumerate().take(nch) {
-                let x = b.get(n).copied().filter(|v| v.is_finite()).unwrap_or(0.0);
-                power += self.detect(ch, f64::from(x));
-            }
-            if self.p.algorithm1 {
-                let y = self.ema as f32;
-                let x = power.max(1e-12) as f32;
-                let a = self.ema_a as f32;
-                self.ema = f64::from(a * y + (1.0 - a) * x);
-            } else {
-                self.ema = self.ema_a * self.ema + (1.0 - self.ema_a) * power.max(1e-12);
-            }
-            if self.in_step == 0 {
-                self.on_step();
-                if self.p.algorithm1 && self.steps_in_call < self.step_target.len() {
-                    self.step_target[self.steps_in_call] = (n, self.target);
-                    self.steps_in_call += 1;
+        if nch == 2 {
+            let mut powers = [0.0f64; CALL];
+            let mut at = 0;
+            while at < frames {
+                let len = CALL.min(frames - at);
+                let b0 = &bufs[0][at.min(bufs[0].len())..];
+                let b1 = &bufs[1][at.min(bufs[1].len())..];
+                self.detect_stereo_chunk(b0, b1, len, &mut powers[..len]);
+                for (k, &power) in powers[..len].iter().enumerate() {
+                    let n = at + k;
+                    if self.p.algorithm1 {
+                        let y = self.ema as f32;
+                        let x = power.max(1e-12) as f32;
+                        let a = self.ema_a as f32;
+                        self.ema = f64::from(a * y + (1.0 - a) * x);
+                    } else {
+                        self.ema = self.ema_a * self.ema + (1.0 - self.ema_a) * power.max(1e-12);
+                    }
+                    if self.in_step == 0 {
+                        self.on_step();
+                        if self.p.algorithm1 && self.steps_in_call < self.step_target.len() {
+                            self.step_target[self.steps_in_call] = (n, self.target);
+                            self.steps_in_call += 1;
+                        }
+                    }
+                    let next_step = self.in_step + 1;
+                    self.in_step = if next_step == STEP { 0 } else { next_step };
                 }
+                at += len;
             }
-            self.in_step = (self.in_step + 1) % STEP;
+        } else {
+            for n in 0..frames {
+                let mut power = 0.0;
+                for (ch, b) in bufs.iter().enumerate().take(nch) {
+                    let x = b.get(n).copied().filter(|v| v.is_finite()).unwrap_or(0.0);
+                    power += self.detect(ch, f64::from(x));
+                }
+                if self.p.algorithm1 {
+                    let y = self.ema as f32;
+                    let x = power.max(1e-12) as f32;
+                    let a = self.ema_a as f32;
+                    self.ema = f64::from(a * y + (1.0 - a) * x);
+                } else {
+                    self.ema = self.ema_a * self.ema + (1.0 - self.ema_a) * power.max(1e-12);
+                }
+                if self.in_step == 0 {
+                    self.on_step();
+                    if self.p.algorithm1 && self.steps_in_call < self.step_target.len() {
+                        self.step_target[self.steps_in_call] = (n, self.target);
+                        self.steps_in_call += 1;
+                    }
+                }
+                self.in_step = (self.in_step + 1) % STEP;
+            }
         }
         if self.events != 0 {
             if !self.p.algorithm1 {
