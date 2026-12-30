@@ -2006,16 +2006,16 @@ def _cmd_run(a):
             say("switched on record, but speakerguardd v2 does not hold the speakers in this boot: switching again")
     if getattr(a, "at_boot", False) and not switched_here and not boot_allowed(identity.acoustic):
         aid = f"AID{identity.acoustic}"
-        say(f"{aid}: Aurora has not run the speakers on this model yet (not in playback_rows or "
+        say(f"{aid}: nobody has run the speakers on this model with Aurora yet (not in playback_rows or "
             "boot_allow_aids), so the boot unit leaves the speakers muted "
             "('sudo aurora-speaker-upgrade' runs the silent safety check and switches them on)")
         floor_notice(
             a, mode,
-            f"Aurora has not enabled the speakers automatically on this model ({aid}) yet.",
+            f"nobody has run the speakers on this model ({aid}) with Aurora yet.",
             "To run the silent safety check and turn them on: sudo aurora-speaker-upgrade.",
             desktop=(
-                f"Built-in speakers stay muted on this Mac ({aid}) until you run a silent safety check "
-                "and turn them on with: sudo aurora-speaker-upgrade"
+                f"Built-in speakers stay muted because nobody has run them on this Mac ({aid}) with Aurora yet; "
+                "run a silent safety check and turn them on with: sudo aurora-speaker-upgrade"
             ),
             always=True,
         )

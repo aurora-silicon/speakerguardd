@@ -1378,9 +1378,11 @@ class FirstBootNoSeatRetry(unittest.TestCase):
                 self.assertFalse(res["refused_exists"])
                 self.assertFalse(res["marker_exists"])
                 self.assertIn(f"AID{aid}", res["notice"])
+                self.assertIn("nobody has run", res["notice"])
                 self.assertIn("sudo aurora-speaker-upgrade", res["notice"])
                 self.assertIsNotNone(res["desktop_notice"])
                 self.assertIn(f"AID{aid}", res["desktop_notice"])
+                self.assertIn("nobody has run", res["desktop_notice"])
                 self.assertIn("silent safety check", res["desktop_notice"])
                 self.assertIn("sudo aurora-speaker-upgrade", res["desktop_notice"])
                 self.assertNotIn("\n", res["desktop_notice"].strip())
@@ -2096,15 +2098,15 @@ class BootMigrationNeedsPlaybackRows(unittest.TestCase):
         self.assertTrue(up.playback_proof(42, paths=paths))
         self.assertTrue(up.playback_proof(49, paths=paths))
         self.assertEqual(up.playback_proof(50, paths=paths), [])
-        # boot_allow_aids: AID14 (merged on main) + the 6 types already run on a real Mac;
-        # the 11 unrun types, AID50 (lsid) and AID26 (parity refused) stay off at boot.
+        # boot_allow_aids: AID14 (merged on main) + the 5 types already run on a real Mac;
+        # the 12 unrun types (incl. AID15), AID50 (lsid) and AID26 (parity refused) stay off at boot.
         self.assertEqual(
             up.boot_allow_aids(paths=paths),
-            {"AID8", "AID14", "AID15", "AID20", "AID28", "AID38", "AID43"},
+            {"AID8", "AID14", "AID20", "AID28", "AID38", "AID43"},
         )
-        for aid in (8, 14, 15, 20, 28, 38, 43):
+        for aid in (8, 14, 20, 28, 38, 43):
             self.assertTrue(up.boot_allowed(aid, paths=paths), aid)
-        for aid in (3, 10, 18, 24, 25, 26, 27, 29, 30, 32, 33, 36, 50):
+        for aid in (3, 10, 15, 18, 24, 25, 26, 27, 29, 30, 32, 33, 36, 50):
             self.assertFalse(up.boot_allowed(aid, paths=paths), aid)
 
 
