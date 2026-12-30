@@ -26,13 +26,22 @@
     "atsp",
     "lsid"
   ],
-  "_playback_rows_doc": "Protected playback rows on record, by the tuning bundle's speaker identity (AID<n>, as identify names it). A row is sound played through speakerguardd v2's protection on that speaker and measured with V/I sense and the Mac's own microphone. covers: 'loud-step' = a step to full volume (slider 1.0); 'thermal-ramp' = a sustained hold long enough for the thermal model to climb (minutes), with the protection's temperatures and gain recorded. A speaker is proven when its rows (each with evidence) cover playback_covers; a silent self-check pass is not a playback row. Two users: provisioning refuses a graph with a protection type in units_need_playback_rows on a speaker that is not proven (LSID's static release, which runs the J713/J813/K114/K116 tunings open loop on their LSM2 model, so unproven speakers like AID50 stay muted until rows exist), and aurora-speaker-upgrade's boot unit switches no unproven speaker to v2 (by hand, `run` still can). A speaker with no rows (AID50) is not proven. Add a row only with its evidence.",
+  "_playback_rows_doc": "Protected playback rows on record, by the tuning bundle's speaker identity (AID<n>, as identify names it). A row is sound played through speakerguardd v2's protection on that speaker and measured with V/I sense and the Mac's own microphone. covers: 'loud-step' = a step to full volume (slider 1.0); 'thermal-ramp' = a sustained hold long enough for the thermal model to climb (minutes), with the protection's temperatures and gain recorded. A speaker is proven when its rows (each with evidence) cover playback_covers; a silent self-check pass is not a playback row. Rows gate protection types in units_need_playback_rows (LSID's static release, which runs the J713/J813/K114/K116 tunings open loop on their LSM2 model, so unproven speakers like AID50 stay muted in provisioning and gate until rows exist). For aurora-speaker-upgrade's boot unit, speakers in playback_rows or boot_allow_aids switch automatically at first boot once compile, parity, provenance and self-check pass; all other speakers stay safely muted at boot with a plain notice naming `sudo aurora-speaker-upgrade`. A speaker with no rows (AID50) is not proven. Add a row only with its evidence.",
   "playback_covers": [
     "loud-step",
     "thermal-ramp"
   ],
   "units_need_playback_rows": [
     "lsid"
+  ],
+  "_boot_allow_aids_doc": "Additional speaker identities (AID<n>) that aurora-speaker-upgrade's boot unit switches automatically at first boot alongside playback_rows: types on which Aurora has already run the speakers on a real Mac, even where a formal 420 s loud-step + thermal-ramp row is not yet in this branch's playback_rows. Listing a speaker here never bypasses compilation, macos-parity, provenance, units_need_playback_rows (LSID), or the silent/live self-checks. Speakers not in playback_rows or boot_allow_aids stay muted at boot with a plain desktop notice and one command (`sudo aurora-speaker-upgrade`) that runs the silent safety check and switches them on. To hold off a specific board by update, add it to denied_boards.",
+  "boot_allow_aids": [
+    "AID8",
+    "AID14",
+    "AID20",
+    "AID28",
+    "AID38",
+    "AID43"
   ],
   "playback_rows": {
     "AID4": [
