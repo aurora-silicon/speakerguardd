@@ -141,5 +141,20 @@ pub fn generate() -> (String, String) {
         p.push_str(&ports.join(" ,\n    "));
         p.push_str(" .\n");
     }
+    let u = uri(crate::balance::URI);
+    let _ =
+        write!(m, "\n<{u}>\n    a lv2:Plugin ;\n    lv2:binary <libsgv2_lv2.so> ;\n    rdfs:seeAlso <sgv2.ttl> .\n");
+    let _ = write!(p, "\n<{u}>\n    a lv2:Plugin, lv2:UtilityPlugin ;\n    doap:name \"sgv2 speaker balance\" ;\n    doap:license <https://opensource.org/licenses/MIT> ;\n    lv2:optionalFeature lv2:hardRTCapable ;\n    lv2:port ");
+    let ports = [
+        "[ a lv2:AudioPort, lv2:InputPort ; lv2:index 0 ; lv2:symbol \"in_0\" ; lv2:name \"In 0\" ]",
+        "[ a lv2:AudioPort, lv2:InputPort ; lv2:index 1 ; lv2:symbol \"in_1\" ; lv2:name \"In 1\" ]",
+        "[ a lv2:AudioPort, lv2:OutputPort ; lv2:index 2 ; lv2:symbol \"out_0\" ; lv2:name \"Out 0\" ]",
+        "[ a lv2:AudioPort, lv2:OutputPort ; lv2:index 3 ; lv2:symbol \"out_1\" ; lv2:name \"Out 1\" ]",
+        "[ a lv2:ControlPort, lv2:InputPort ; lv2:index 4 ; lv2:symbol \"volume_l\" ; lv2:name \"Left volume\" ; lv2:default 1 ; lv2:minimum 0 ; lv2:maximum 1 ]",
+        "[ a lv2:ControlPort, lv2:InputPort ; lv2:index 5 ; lv2:symbol \"volume_r\" ; lv2:name \"Right volume (-1 = as left)\" ; lv2:default -1 ; lv2:minimum -1 ; lv2:maximum 1 ]",
+        "[ a lv2:ControlPort, lv2:OutputPort ; lv2:index 6 ; lv2:symbol \"volume\" ; lv2:name \"Volume\" ; lv2:minimum 0 ; lv2:maximum 1 ]",
+    ];
+    p.push_str(&ports.join(" ,\n    "));
+    p.push_str(" .\n");
     (m, p)
 }

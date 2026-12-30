@@ -76,9 +76,9 @@ It runs in the user's session, beside PipeWire, and does three things:
 
 6. **The user's volume.** The generated voicing sink (`sgv2.voicing.<m>`)
    carries the user's volume (filter-chain maps its channel volumes onto
-   the plugin's `voicing:volume` control, cubic). WirePlumber may or may not
-   hold a record for this sink (its key depends on the node's names), and on
-   a first start it has none, so the sink would start at PipeWire's 100 %.
+   the graph's volume controls, cubic). WirePlumber may or may not hold a
+   record for this sink (its key depends on the node's names), and on a
+   first start it has none, so the sink would start at PipeWire's 100 %.
    The helper stores the sink's channel volumes and mute itself
    (`$XDG_STATE_HOME/speakerguardd/voicing-<m>.json`). A new sink that
    WirePlumber restored keeps that volume; one still at the default after

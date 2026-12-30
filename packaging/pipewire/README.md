@@ -67,8 +67,13 @@ second gets the stored volume, or 30 % on the cubic slider (channel volume
 lists is a snapshot PipeWire does not refresh on every volume change; the
 plugin's control itself follows each change (filter-graph's info log shows
 each write).
-Zero/non-finite scalar mutes residual history as well as the input. Balance
-controls are not exposed; the chain uses its centred defaults. The sink's
+Zero/non-finite scalar mutes residual history as well as the input. The
+chain's own balance parameters are not exposed and keep their centred
+defaults. The sink's left/right balance is the `#balance` stage in front of
+the voicing: `capture.volumes` maps the left and the right channel's volume
+to its `volume_l` and `volume_r`, it sets `voicing:volume` to the louder one
+and turns the other side's program down by the difference. It never raises a
+sample, and with both sides alike the audio passes unchanged. The sink's
 `capture.props` also pins `channelmix.min-volume = 1.0` and
 `channelmix.max-volume = 1.0` so PipeWire's `audioconvert` never applies
 `channelVolumes` a second time ahead of `voicing:volume` (PipeWire's
@@ -91,9 +96,9 @@ sequence; provisioning recompiles the interim pre-stage and restores the
 software-dsp convolver. No target was changed by the implementation tests.
 
 The LV2 binary remains `libsgv2_lv2.so` in `sgv2.lv2`; the generated Turtle
-files advertise additional `#voicing-{1,2,4,6}ch` descriptors. Install the
-binary and both Turtle files together. The DSP core and artifact decoder
-remain `no_std`; the existing LV2 host shim uses `std` for non-RT loading.
+files advertise additional `#voicing-{1,2,4,6}ch` and `#balance` descriptors.
+Install the binary and both Turtle files together. The DSP core and artifact
+decoder remain `no_std`; the existing LV2 host shim uses `std` for non-RT loading.
 All chain storage is allocated before `run()`, which chunks host callbacks
 into at most 512 frames without allocation, locks, file I/O or logging.
 

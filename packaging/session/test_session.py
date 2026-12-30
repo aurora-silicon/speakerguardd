@@ -1785,13 +1785,14 @@ assert (ev2.target == nil and not destroyed2 and stopped2 and #errs2 == 0)
             lp = gen.voicing_lowpass(c["aid"])
             if lp is None:
                 self.assertNotIn("bq_lowpass", conf)
-                self.assertIn('inputs = [ "voicing:in_0" "voicing:in_1" ]', conf)
+                for ch in (0, 1):
+                    self.assertIn(f'{{ output = "balance:out_{ch}" input = "voicing:in_{ch}" }}', conf)
                 continue
             hz, order = lp
             self.assertEqual(conf.count("label = bq_lowpass"), order)
             self.assertEqual(conf.count(f'"Freq" = {hz:.1f}'), order)
-            self.assertIn('inputs = [ "lp0s0:In" "lp1s0:In" ]', conf)
             for ch in (0, 1):
+                self.assertIn(f'{{ output = "balance:out_{ch}" input = "lp{ch}s0:In" }}', conf)
                 self.assertIn(f'{{ output = "lp{ch}s{order // 2 - 1}:Out" input = "voicing:in_{ch}" }}', conf)
         # A corner at or above Nyquist refuses the board.
         m = next(m for m in gen.machines() if gen.fixture(m)["hw"]["board"] == "j700")
@@ -1813,7 +1814,7 @@ assert (ev2.target == nil and not destroyed2 and stopped2 and #errs2 == 0)
             self.assertEqual(generated.count("context.modules = ["), 1)
             self.assertIn(f'target.object = "{gen.PROTECT_INPUT}"', generated)
             self.assertIn('audio.position = [ FL FR ]', generated)
-            self.assertIn('capture.volumes = [ { control = "voicing:volume"', generated)
+            self.assertIn('{ output = "balance:volume" input = "voicing:volume" }', generated)
             self.assertIn('scale = cubic', generated)
             self.assertIn('scale = cubic soft-mute = false }', generated)
             b = gen.voicing_bound(c["aid"]) or []
@@ -1825,6 +1826,30 @@ assert (ev2.target == nil and not destroyed2 and stopped2 and #errs2 == 0)
             self.assertNotIn("create-filter", wp_new)
             self.assertNotIn("graph.json", wp_new)
             self.assertIn("node.disabled = true", wp_new)
+
+    def test_each_side_of_the_speaker_sink_has_its_own_volume(self):
+        # PipeWire's filter-graph (sync_volume) writes channel volume i to
+        # control i % n of capture.volumes, in order. The voicing's one
+        # volume as the only control left the last channel's volume on both
+        # sides: a balance fully to the left silenced the speakers, and one
+        # to the right changed nothing.
+        for m in gen.machines():
+            c, w = voiced(m)
+            for mod in self.voicing_modules(gen.pipewire_conf(m, c, w, voicing_pre=True)):
+                positions = re.search(r"audio\.position = \[ (.*?) \]", mod).group(1).split()
+                line = re.search(r"capture\.volumes = \[(.*)\]", mod).group(1)
+                controls = re.findall(r'control = "([^"]+)"', line)
+                self.assertEqual(line.count("scale = cubic soft-mute = false"), len(controls), m)
+                for left, right in ((0.4, 0.0), (0.0, 0.4), (0.4, 0.1), (0.4, 0.4)):
+                    # the desktop's balance scales the channels of each side
+                    # and leaves the middle ones
+                    volumes = [left if p.endswith("L") else right if p.endswith("R") else max(left, right)
+                               for p in positions]
+                    got = {}
+                    for i, v in enumerate(volumes):
+                        got[controls[i % len(controls)]] = v
+                    sides = [got.get(f"balance:volume_{s}", got.get("voicing:volume")) for s in "lr"]
+                    self.assertEqual(sides, [left, right], (m, positions))
 
     def test_voicing_sink_pins_channelmix_gain_to_unity(self):
         # PipeWire's filter-graph omits softMute/softVolumes when a Props

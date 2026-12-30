@@ -2663,6 +2663,7 @@ class Capabilities(unittest.TestCase):
             manifest = f.read()
             self.assertIn("https://aurora-silicon.org/lv2/sgv2#spatial-8ch", manifest)
             self.assertIn("https://aurora-silicon.org/lv2/sgv2#spatial-12ch", manifest)
+            self.assertIn(f"<{gen.BALANCE_PLUGIN}>", manifest)
 
     def test_pipewire_adapters_and_modules_are_nofail(self):
         """Every generated PipeWire adapter object and filter-chain module must

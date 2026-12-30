@@ -86,11 +86,14 @@ SGV2 (speakerguardd#355). There is no second "(Spatial Audio)" sink:
   any surround source. `channelmix.upmix = false` on the sink cannot
   prevent it (the sink's converter never sees the stereo program; measured
   on PipeWire 1.6.7).
-- The sink's volume is one control (`voicing:volume`). PipeWire's
-  filter-chain sets it from the channel volumes in order, so the last
-  channel (SR on the 8-channel spatial sink, FR on the stereo one) wins. Desktop
-  sliders set every channel alike; a balance or fade that makes the
-  channels differ is not a balance here.
+- The voicing has one volume (`voicing:volume`), the sink one per channel.
+  PipeWire's filter-chain sets volume control `i % n` from channel `i`, in
+  order, so the graph gives it two: `volume_l` and `volume_r` of the
+  `#balance` stage ahead of the voicing. The louder side is the voicing's
+  volume and the other side's program is turned down by the difference, so a
+  desktop's balance works. On the 8-channel spatial sink the last pair (SL,
+  SR) wins and the balance applies to the renderer's two outputs; a fade
+  between front and rear does nothing.
 - When the spatial blob goes bad during a session (removed by a later
   provisioning run, or present but rejected by the renderer), the speaker
   sink is silent until PipeWire restarts with the stereo variant (the next

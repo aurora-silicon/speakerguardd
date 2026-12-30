@@ -56,6 +56,7 @@
 //! clock floor (`uclamp`).
 
 pub mod attach;
+pub mod balance;
 #[cfg(target_os = "linux")]
 pub mod cpus;
 pub mod gate;
@@ -688,8 +689,10 @@ pub extern "C" fn lv2_descriptor(index: u32) -> *const Lv2Descriptor {
         voicing::descriptor(i)
     } else if i - voicing::VARIANTS.len() < mic::VARIANTS.len() {
         mic::descriptor(i - voicing::VARIANTS.len())
-    } else {
+    } else if i - voicing::VARIANTS.len() - mic::VARIANTS.len() < spatial::VARIANTS.len() {
         spatial::descriptor(i - voicing::VARIANTS.len() - mic::VARIANTS.len())
+    } else {
+        balance::descriptor(i - voicing::VARIANTS.len() - mic::VARIANTS.len() - spatial::VARIANTS.len())
     }
 }
 
@@ -1004,10 +1007,9 @@ mod tests {
         assert!(!d.is_null());
         assert!(!lv2_descriptor(VARIANTS.len() as u32).is_null());
         assert!(!lv2_descriptor((VARIANTS.len() + voicing::VARIANTS.len()) as u32).is_null());
-        assert!(lv2_descriptor(
-            (VARIANTS.len() + voicing::VARIANTS.len() + mic::VARIANTS.len() + spatial::VARIANTS.len()) as u32
-        )
-        .is_null());
+        let balance = (VARIANTS.len() + voicing::VARIANTS.len() + mic::VARIANTS.len() + spatial::VARIANTS.len()) as u32;
+        assert_eq!(lv2_descriptor(balance), balance::descriptor(0));
+        assert!(lv2_descriptor(balance + 1).is_null());
         unsafe {
             let h = ((*d).instantiate)(d, 48_000.0, core::ptr::null(), core::ptr::null());
             // past the ramp in that follows activate (gate::RAMP_IN_MS)

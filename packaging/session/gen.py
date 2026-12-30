@@ -236,6 +236,7 @@ def operating_volume_cap_db(board, gate=None):
     return float(v)
 
 
+BALANCE_PLUGIN = "https://aurora-silicon.org/lv2/sgv2#balance"
 LOWPASS_ORDERS = (2, 4, 6, 8, 10, 12)
 
 
@@ -289,6 +290,9 @@ def voicing_conf(m, c, w, spatial=False):
     """One stereo chain, in unit-lane order, mapped to physical AUX ports
     with the same map as the protection input. Volume is handled by the
     chain control, so PipeWire must not attenuate the audio a second time.
+    That control is one for both sides, so the balance stage in front of it
+    takes the left and the right channel's volume, sets the control to the
+    louder one and turns the other side's program down by the rest.
 
     With `spatial`, the same sink takes the 7.1 (8-channel) program instead:
     the spatial renderer (8 channels to stereo, docs/SPATIAL-AUDIO.md) runs in
@@ -331,6 +335,9 @@ def voicing_conf(m, c, w, spatial=False):
             links += "".join(f' {{ output = "{a}:Out" input = "{b}:In" }}' for a, b in zip(chain, chain[1:]))
             links += f' {{ output = "{chain[-1]}:Out" input = "voicing:in_{ch}" }}'
         inputs = '"lp0s0:In" "lp1s0:In"'
+    links = "".join(f' {{ output = "balance:out_{ch}" input = {port} }}' for ch, port in enumerate(inputs.split())) \
+        + ' { output = "balance:volume" input = "voicing:volume" }' + links
+    inputs = '"balance:in_0" "balance:in_1"'
     channels, positions, condition, spatial_node, spatial_prop = 2, "[ FL FR ]", "", "", ""
     if spatial:
         # the renderer's stereo output takes the place of the sink's two
@@ -343,7 +350,11 @@ def voicing_conf(m, c, w, spatial=False):
         spatial_prop = f"\n               sgv2.spatial = true"
     if spatial_variant(c):
         condition = f"\n       condition = [ {{ {spatial_property(m)} = {'true' if spatial else '!true'} }} ]"
-    links_line = f"\n               links = [{links} ]" if links else ""
+    # One entry per side. PipeWire sets entry i % 2 from channel i, in order:
+    # with one entry the last channel's volume was both sides', so a balance
+    # to the left silenced the speakers. The 7.1 sink's last pair is SL, SR.
+    volumes = " ".join(f'{{ control = "balance:volume_{side}" min = 0.0 max = 1.0 scale = cubic soft-mute = false }}'
+                       for side in "lr")
     return f"""
     {{ name = libpipewire-module-filter-chain
        flags = [ nofail ]{condition}
@@ -351,7 +362,8 @@ def voicing_conf(m, c, w, spatial=False):
            node.description = "{speakers_name(c)}"
            media.name = "{speakers_name(c)}"
            filter.graph = {{
-               nodes = [{spatial_node}{pre_nodes} {{ type = lv2 name = voicing plugin = "https://aurora-silicon.org/lv2/sgv2#voicing-{amps}ch" }}{extra_nodes} ]{links_line}
+               nodes = [{spatial_node} {{ type = lv2 name = balance plugin = "{BALANCE_PLUGIN}" }}{pre_nodes} {{ type = lv2 name = voicing plugin = "https://aurora-silicon.org/lv2/sgv2#voicing-{amps}ch" }}{extra_nodes} ]
+               links = [{links} ]
                inputs = [ {inputs} ]
                outputs = [ {outputs} ]
                # soft-mute = false: a mute or a zero volume reaches the
@@ -360,7 +372,7 @@ def voicing_conf(m, c, w, spatial=False):
                # of the graph, the voicing filters see their input cut in one
                # cycle and ring (a burst on mute and on unmute). PipeWire
                # without the key logs it as unexpected and keeps cutting.
-               capture.volumes = [ {{ control = "voicing:volume" min = 0.0 max = 1.0 scale = cubic soft-mute = false }} ]
+               capture.volumes = [ {volumes} ]
            }}
            capture.props = {{
                node.name = "sgv2.voicing.{m}"
