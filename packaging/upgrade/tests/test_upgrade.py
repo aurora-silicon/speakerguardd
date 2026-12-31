@@ -927,7 +927,8 @@ class FirstBootNoSeatRetry(unittest.TestCase):
 
     def run_upgrade(self, at_boot, prov_rc, prov_stderr="", selfcheck_err=None, existing_marker=False,
                     prov_sequence=None, seat_after_mark=None, acquire_exc=None, rows=True, mode="dual",
-                    existing_notice=False, store_setup=None, sessions=(None,), v2_starts=True, v2_err=None, **args):
+                    existing_notice=False, store_setup=None, sessions=(None,), v2_starts=True, v2_err=None,
+                    v2_owns=False, wait_exc=None, acoustic=34, **args):
         import contextlib
         import stat
         import subprocess
@@ -941,15 +942,18 @@ class FirstBootNoSeatRetry(unittest.TestCase):
             pconf = os.path.join(d, "etc", "provision.conf")
             marker = os.path.join(d, "run", "seat-pending")
             notice = os.path.join(d, "run", "motd.d", "50-aurora-speakers.motd")
+            desktop_notice = os.path.join(d, "run", "aurora-speaker-notice")
             if existing_marker:
                 up.mark_seat_pending(marker)
             if existing_notice:
                 up.write_notice("old", notice)
-            bundle = {"manifest.json": json.dumps({"unit_id": "u1", "aid": "AID34", "macos_build": "27.2"}).encode()}
-            ident = types.SimpleNamespace(unit="u1", acoustic=34, board="j1", spts=b"ts", matches_dt=lambda: True)
+                up.write_notice("old desktop", desktop_notice)
+            bundle = {"manifest.json": json.dumps({"unit_id": "u1", "aid": f"AID{acoustic}", "macos_build": "27.2"}).encode()}
+            ident = types.SimpleNamespace(unit="u1", acoustic=acoustic, board="j1", spts=b"ts", matches_dt=lambda: True)
             a = types.SimpleNamespace(
                 store=store, adt=None, at_boot=at_boot, force=False, no_switch=False,
-                seat_pending=marker, notice=notice, scratch=os.path.join(d, "scratch"),
+                seat_pending=marker, notice=notice, desktop_notice=desktop_notice,
+                scratch=os.path.join(d, "scratch"),
                 chosen=collect.CHOSEN_SPID, installer_dirs=[], ipsw=None,
             )
             vars(a).update(args)
@@ -1003,10 +1007,15 @@ class FirstBootNoSeatRetry(unittest.TestCase):
                 events.append(f"seat0_user:marker={os.path.exists(marker)}")
                 return seat_after_mark
 
+            def fake_wait_iface(wait):
+                if wait_exc is not None:
+                    raise wait_exc
+                return mode, "0"
+
             patches = [
                 (collect, "Identity", lambda adt=None: ident),
                 (up, "refusal_key", lambda *_a, **_kw: "k1"),
-                (up, "wait_interface_mode", lambda wait: (mode, "0")),
+                (up, "wait_interface_mode", fake_wait_iface),
                 (up, "interface_mode", lambda: (mode, "0")),
                 (up, "playback_proof", lambda aid: [{"evidence": "x", "covers": ["a"]}] if rows else []),
                 (up, "card_identity", lambda c: "AppleJ614"),
@@ -1023,6 +1032,7 @@ class FirstBootNoSeatRetry(unittest.TestCase):
                 (up, "selfcheck", fake_selfcheck),
                 (up, "systemctl", lambda *args: subprocess.CompletedProcess(args, 0, "", "")),
                 (up, "wait_v2", fake_wait_v2),
+                (up, "v2_owns_speakers", lambda _m, _c: v2_owns),
                 (up, "back_to_floor", spy_back),
                 (up, "mark_seat_pending", spy_mark),
                 (up, "seat0_user", fake_seat0_user),
@@ -1051,6 +1061,7 @@ class FirstBootNoSeatRetry(unittest.TestCase):
                     "marker_dir_mode": stat.S_IMODE(os.stat(os.path.dirname(marker)).st_mode) if os.path.exists(marker) else None,
                     "switched": up.Store(store).state().get("switched"),
                     "notice": open(notice).read() if os.path.exists(notice) else None,
+                    "desktop_notice": open(desktop_notice).read() if os.path.exists(desktop_notice) else None,
                     "acquire_waits": acquire_waits,
                     "state": up.Store(store).state(),
                     "notice_dir_mode": stat.S_IMODE(os.stat(os.path.dirname(notice)).st_mode)
@@ -1333,20 +1344,124 @@ class FirstBootNoSeatRetry(unittest.TestCase):
         self.assertTrue(res["marker_exists"])
         self.assertIsNone(res["notice"])
 
-    def test_no_playback_rows_at_boot_says_how_to_switch(self):
+    def test_no_playback_rows_at_boot_switches_when_checks_pass(self):
         from aurora_speaker_upgrade import upgrade as up
-        res = self.run_upgrade(at_boot=True, prov_rc=0, rows=False)
-        self.assertEqual(res["rc"], up.EXIT_OK)
-        self.assertEqual(res["prov_calls"], 0)
-        self.assertFalse(res["marker_exists"])
-        self.assertIn("AID34", res["notice"])
-        self.assertIn("sudo aurora-speaker-upgrade --check", res["notice"])
-        res = self.run_upgrade(at_boot=True, prov_rc=0, rows=False, mode="v2-only")
-        self.assertIsNone(res["notice"])
-        res = self.run_upgrade(at_boot=False, prov_rc=0, rows=False, existing_notice=True)
+        for mode in ("dual", "v2-only"):
+            with self.subTest(mode=mode):
+                res = self.run_upgrade(at_boot=True, prov_rc=0, rows=False, mode=mode, existing_notice=True, acoustic=28)
+                self.assertEqual(res["rc"], up.EXIT_OK)
+                self.assertEqual(res["prov_calls"], 1)
+                self.assertTrue(res["switched"])
+                self.assertFalse(res["marker_exists"])
+                self.assertIsNone(res["notice"])
+                self.assertIsNone(res["desktop_notice"])
+        res = self.run_upgrade(at_boot=False, prov_rc=0, rows=False, existing_notice=True, acoustic=28)
         self.assertEqual(res["rc"], up.EXIT_OK)
         self.assertTrue(res["switched"])
         self.assertIsNone(res["notice"])
+        self.assertIsNone(res["desktop_notice"])
+
+    def test_lsid_without_playback_rows_stays_muted_with_desktop_notice(self):
+        from aurora_speaker_upgrade import upgrade as up
+        lsid_err = (
+            "speakerguardd-provision: FAILED on k116s (7.4.0); speakerguardd will not start and the "
+            "speakers stay at the kernel's floor:\n"
+            "speakerguardd-provision:   - lsid on AID50: no protected playback row (loud step, thermal ramp) "
+            "is on record for this speaker yet, so it stays muted\n"
+        )
+        res = self.run_upgrade(at_boot=True, prov_rc=1, prov_stderr=lsid_err, rows=False, acoustic=50)
+        self.assertIsInstance(res["exc"], up.Refused)
+        self.assertIn("AID50", str(res["exc"]))
+        self.assertFalse(res["switched"])
+        self.assertTrue(res["refused_exists"])
+        self.assertIsNotNone(res["desktop_notice"])
+        self.assertIn("AID50", res["desktop_notice"])
+        self.assertIn("recorded playback test", res["desktop_notice"])
+        # One plain sentence.
+        self.assertEqual(res["desktop_notice"].strip().count("."), 1)
+
+        # Cached refusal on a later boot still writes the same one-sentence notice.
+        def seed_refused(_up, store, _ident, _a):
+            store.ensure()
+            with open(os.path.join(store.root, "refused.json"), "w") as f:
+                json.dump({"key": "k1", "reason": str(res["exc"]).splitlines()[0], "when": "2026-12-30"}, f)
+
+        res2 = self.run_upgrade(at_boot=True, prov_rc=0, rows=False, acoustic=50, store_setup=seed_refused)
+        self.assertEqual(res2["rc"], up.EXIT_OK)
+        self.assertEqual(res2["prov_calls"], 0)
+        self.assertEqual(res2["desktop_notice"], res["desktop_notice"])
+
+    def test_parity_refusal_writes_one_sentence_desktop_notice(self):
+        from aurora_speaker_upgrade import upgrade as up
+        parity_err = up.Refused(
+            "the speaker self-check refused this Mac (tuning: macos-parity: macOS parity gate refused this tuning: "
+            "1 cell(s) quieter than macOS by more than 1.0 dB): nothing switched"
+        )
+        res = self.run_upgrade(at_boot=True, prov_rc=0, selfcheck_err=parity_err, rows=False, acoustic=26)
+        self.assertIsInstance(res["exc"], up.Refused)
+        self.assertFalse(res["switched"])
+        self.assertTrue(res["refused_exists"])
+        self.assertEqual(
+            res["desktop_notice"].strip(),
+            "Built-in speakers stay muted because this Mac's speaker tuning did not pass the macOS safety parity check.",
+        )
+
+    def test_no_speaker_card_dt_writes_one_sentence_desktop_notice(self):
+        from aurora_speaker_upgrade import upgrade as up
+        dt_err = up.Retry("the device tree describes no speaker card (no enabled apple,macaudio node with a Speaker link)")
+        res = self.run_upgrade(at_boot=True, prov_rc=0, wait_exc=dt_err, rows=False, mode="none", acoustic=5)
+        self.assertIsInstance(res["exc"], up.Retry)
+        self.assertEqual(
+            res["desktop_notice"].strip(),
+            "Built-in speakers are not supported on this Mac in this kernel version yet.",
+        )
+
+        card_err = up.Retry("no speaker card yet (waited 120 s)")
+        res2 = self.run_upgrade(at_boot=True, prov_rc=0, wait_exc=card_err, rows=False, mode="none", acoustic=5)
+        self.assertIsInstance(res2["exc"], up.Retry)
+        self.assertEqual(
+            res2["desktop_notice"].strip(),
+            "Built-in speakers could not be enabled because this kernel did not expose a speaker sound card.",
+        )
+
+    def test_v2_only_refusal_writes_desktop_notice_unless_v2_active(self):
+        from aurora_speaker_upgrade import upgrade as up
+        res = self.run_upgrade(at_boot=True, prov_rc=1, prov_stderr="speakerguardd-provision:   - compile failed\n",
+                               mode="v2-only", v2_owns=False)
+        self.assertIsInstance(res["exc"], up.Refused)
+        self.assertIsNotNone(res["desktop_notice"])
+        self.assertIsNotNone(res["notice"])
+        # If v2 is already active on the speakers, do not emit a false muted notice.
+        res_active = self.run_upgrade(at_boot=True, prov_rc=1, prov_stderr="speakerguardd-provision:   - compile failed\n",
+                                      mode="v2-only", v2_owns=True)
+        self.assertIsInstance(res_active["exc"], up.Refused)
+        self.assertIsNone(res_active["desktop_notice"])
+        self.assertIsNone(res_active["notice"])
+
+    def test_desktop_reason_all_cases_are_one_plain_sentence(self):
+        from aurora_speaker_upgrade import upgrade as up
+        samples = [
+            "speakerguardd v2 refused this Mac: lsid on AID50: no protected playback row (loud step, thermal ramp)",
+            "the speaker self-check refused this Mac (tuning: macos-parity: refused)",
+            "speakerguardd v2 refused this Mac: protection types not at parity: foo",
+            "speakerguardd v2 refused this Mac: j999 is denied by board policy",
+            up.AMP_FAULT,
+            "this kernel has no v2 speaker interface, so no switch is possible",
+            "lzfse",
+            "the Linux device tree and the ADT name different units",
+            "speakerguardd v2 could not compile this Mac's tuning (exit 1)",
+            "the speaker self-check refused this Mac (exit 1)",
+            "speakerguardd v2 is not installed",
+            "unexpected failure detail",
+            "",
+        ]
+        for s in samples:
+            with self.subTest(s=s):
+                msg = up.desktop_reason(s)
+                self.assertTrue(msg.startswith("Built-in speakers stay muted because "), msg)
+                self.assertTrue(msg.endswith("."), msg)
+                self.assertNotIn("\n", msg)
+                self.assertEqual(msg.count("."), 1, msg)
 
     def test_switch_clears_notice(self):
         from aurora_speaker_upgrade import upgrade as up
@@ -1827,7 +1942,7 @@ class BootMigrationNeedsPlaybackRows(unittest.TestCase):
                 mock.patch.object(up, "card_identity", return_value="AppleJ713"), \
                 mock.patch.object(up, "playback_proof", return_value=[{"evidence": "x"}] if proven else []), \
                 mock.patch.object(up, "acquire", side_effect=lambda *x: acquired.append(1) or (_ for _ in ()).throw(up.Retry("stop here"))):
-            a = types.SimpleNamespace(store="/x", adt=None, at_boot=at_boot)
+            a = types.SimpleNamespace(store="/x", adt=None, at_boot=at_boot, force=False, ipsw=None)
             err = io.StringIO()
             with contextlib.redirect_stderr(err):
                 try:
@@ -1836,16 +1951,14 @@ class BootMigrationNeedsPlaybackRows(unittest.TestCase):
                     rc = "switching"
         return rc, acquired, err.getvalue()
 
-    def test_boot_leaves_an_unproven_speaker_alone(self):
-        rc, acquired, err = self.run_with(True, False)
-        self.assertEqual((rc, acquired), (self.up.EXIT_OK, []))
-        self.assertIn("AID37: no protected playback row", err)
+    def test_boot_attempts_a_speaker_without_playback_rows(self):
+        rc, acquired, _err = self.run_with(True, False)
+        self.assertEqual((rc, acquired), ("switching", [1]))
 
-    def test_a_switched_record_of_another_unit_does_not_skip_the_rule(self):
+    def test_a_switched_record_of_another_unit_attempts_switch(self):
         # A root file system moved from a switched Mac onto another one.
-        rc, acquired, err = self.run_with(True, False, switched=True, bundle_unit="OTHER")
-        self.assertEqual((rc, acquired), (self.up.EXIT_OK, []))
-        self.assertIn("no protected playback row", err)
+        rc, acquired, _err = self.run_with(True, False, switched=True, bundle_unit="OTHER")
+        self.assertEqual((rc, acquired), ("switching", [1]))
 
     def test_boot_moves_a_proven_speaker(self):
         self.assertEqual(self.run_with(True, True)[:2], ("switching", [1]))
