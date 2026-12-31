@@ -1892,7 +1892,7 @@ class BootMigrationNeedsPlaybackRows(unittest.TestCase):
 
     def test_reads_the_shipped_gate_data(self):
         # The source tree's gate.json (installed by speakerguardd-v2 as
-        # /usr/share/speakerguardd/gate.json): AID44, AID12, AID21, AID37, AID42 and AID49 are proven, AID50 not.
+        # /usr/share/speakerguardd/gate.json): AID44, AID12, AID21, AID37, AID42, AID43 and AID49 are proven, AID50 not.
         up = self.up
         paths = up.gate_paths()[1:]
         self.assertTrue(os.path.isfile(paths[0]), paths)
@@ -1901,6 +1901,7 @@ class BootMigrationNeedsPlaybackRows(unittest.TestCase):
         self.assertTrue(up.playback_proof(21, paths=paths))
         self.assertTrue(up.playback_proof(37, paths=paths))
         self.assertTrue(up.playback_proof(42, paths=paths))
+        self.assertTrue(up.playback_proof(43, paths=paths))
         self.assertTrue(up.playback_proof(49, paths=paths))
         self.assertEqual(up.playback_proof(50, paths=paths), [])
 

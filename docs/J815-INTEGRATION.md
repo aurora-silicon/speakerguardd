@@ -18,9 +18,12 @@ Where it differs from the J813 is the speaker system and the tuning:
 | Plugin | `4ch` | `6ch-vi` |
 
 Because AID43 uses SPP3, which is in `units_at_parity`, the J815 qualifies
-the same way as every other SPP3 Mac. It needs no entry in `gate.json`, and
-it has none. The J815's speaker tuning is the same one macOS uses on the
-J615 and J415, the earlier 15-inch Airs.
+the same way as every other SPP3 Mac without a board override in `gate.json`.
+Its protected playback row (`AID43`) is recorded in
+`packaging/session/gate.json` (`playback_rows`) so `aurora-speaker-upgrade`'s
+boot unit can move AID43 installs to v2 automatically. The J815's speaker
+tuning is the same one macOS uses on the J615 and J415, the earlier 15-inch
+Airs.
 
 ## Fixture
 
@@ -53,9 +56,26 @@ its macOS install (26B123, and later 26B131), on 7.3.0 J815 kernels:
   was silent because `/etc/speakerguardd` had been created as `0700`, which
   is not specific to the J815 (#186).
 
-Not checked yet: a long run at full volume with thermal logging, and the
-behavior when a stream starts or restarts late. The J813 notes on late
-capture apply here too.
+- Full 420 s `AID43` protected playback ladder (`0.3 / 0.6 / 1.0` for `60 / 60 /
+  300 s`, `-8.10 dBFS` RMS stereo pink noise) with `speakerguardd-v2`
+  `1.0.0alpha.2-1` (`2be6c1831cd5`) on `linux-aurora 7.3.0.aurora22-1`
+  (`7.3.0-22-1-ARCH`) and Aura `1.0.0b21.3-1` (macOS `27.2` `26B123` tuning):
+  `39,896` records (`512`-frame quantum), `lost = 0`, `health_or = 0x0`,
+  `sense_delay 1600..1632`, `0` xruns, `0,0,0` faults across all six SN012776
+  amps before/during/after, woofers up to `127.95 / 124.88 / 123.72 / 120.82 C`
+  open-loop (`120.17 / 109.26 / 105.63 / 101.04 C` closed-loop fresh), tweeters
+  up to `115.84 / 116.71 C` open-loop (`0.554 / 0.536 W` max modeled power,
+  closed-loop idle because the pilot-band V/I power stayed below the tuning's
+  floors), SPP3 limiter `0.00 dB`, built-in mic RMS
+  `-38.61 / -29.72 / -20.55 dBFS` (`-20.59 dBFS` post-kill, `0` clips), clean
+  human listening check at 20% and full volume, `kill -9` at `270.0 s` withdrew
+  at once (`owner gone`), offered saved thermal state (`0 s ago`), and
+  re-granted in `0.889 s` (`0.818 s` kernel withdrawn-to-granted, `0` starts
+  refused), idle released to `Speaker Protection = 0`, `0` kernel audio errors,
+  and `0` failed units.
+
+Not checked yet: the behavior when a stream starts or restarts late. The J813
+notes on late capture apply here too.
 
 ## Attribution
 
