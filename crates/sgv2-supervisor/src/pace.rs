@@ -2,7 +2,8 @@
 //!
 //! With a stream playing, the loop ticks every 10 ms, the speaker PCM's
 //! `/proc` poller runs every millisecond (so a fault releases the grant within
-//! a poll), and the session helper's liveness checker runs every 10 ms. With
+//! a poll), and the session helper's liveness checker watches the helper's
+//! pidfd for immediate exit notification with a 50 ms periodic check. With
 //! nothing playing there is no grant to release: the kernel holds the amps
 //! at its floor and refuses every start. Polling at full rate then only
 //! costs power (over 1,100 wakeups a second from the pollers alone),
