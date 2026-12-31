@@ -11,6 +11,8 @@ pub mod lease;
 pub mod machine;
 pub mod observe;
 pub mod pace;
+#[cfg(target_os = "linux")]
+pub mod pcm_events;
 pub mod selfcheck;
 pub mod supervise;
 pub mod thermal;
