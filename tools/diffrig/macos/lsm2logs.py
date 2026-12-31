@@ -3,8 +3,8 @@
 """Black-box decoder for the lsm2 debug logs the rig captures (LSMv2EnableLogging).
 
 File layout: little-endian float32. Word 0 is the system (channel) count N. Then
-records, each `n` (frames covered) followed by a payload whose size depends on the
-log, N and n (the lsm2 behaviour specification, native logging contract).
+records, each `n` (audio frames or controller substeps) followed by a payload
+whose size depends on the log, N and n.
 """
 import glob, os, sys
 import numpy as np
@@ -69,4 +69,5 @@ if __name__ == "__main__":
             print("overwrites", v)
             continue
         ns = np.unique(v["n"])
-        print(k, "records", len(v["data"]), "n values", ns, "frames covered", int(v["n"].sum()))
+        units = "substeps" if k in ("ControllerThermalLog", "ControllerPowerLog") else "frames"
+        print(k, "records", len(v["data"]), "n values", ns, units, "covered", int(v["n"].sum()))

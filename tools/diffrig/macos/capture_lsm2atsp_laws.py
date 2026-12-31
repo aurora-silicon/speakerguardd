@@ -98,7 +98,11 @@ def run_case(c, outroot, force=False):
         args += ["--param", p if p.count(".") >= 2 and "=" in p and p.split("=")[0].count(".") == 2 else f"0.0.{p}"]
     for ev in c.get("events", []):
         args += ["--event", ev]
-    key = capture.inputs_key(args + [json.dumps(cc, sort_keys=True, default=str)], sig, runtime_file, cfprops)
+    inputs = args + [json.dumps(cc, sort_keys=True, default=str)]
+    if unit == "lsm2":
+        # Older traces can repeat a stale decision through the onset.
+        inputs.append("full-controller-coverage-substeps")
+    key = capture.inputs_key(inputs, sig, runtime_file, cfprops)
     if not force and capture.cached(d, key):
         return d
     shutil.rmtree(d, ignore_errors=True)
@@ -128,7 +132,8 @@ def run_case(c, outroot, force=False):
     # schema trace (the shared writers), then compact storage
     old_sig = capture.SIG
     if unit == "lsm2":
-        capture.write_trace(d, dict(cc, ch=nch), meta)
+        full = c.get("logs", True) and str(c.get("logmask", LOGS_ALL)) == LOGS_ALL
+        capture.write_trace(d, dict(cc, ch=nch), meta, require_full_controller=full)
         _npz_logs(d, c.get("keep_signal", True))
     else:
         ce.write_trace(d, dict(cc, aid=aid), meta)
