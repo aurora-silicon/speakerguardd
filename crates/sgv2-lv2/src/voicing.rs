@@ -21,6 +21,9 @@ pub const BLOCK: usize = 512;
 /// Exact digital silence, in frames, after which the instance stops running
 /// the chain (5 s at 48 kHz: longer than any box's tail).
 pub const IDLE_AFTER: u64 = 240_000;
+/// How long a chain that rested under a mute runs before it is heard (64 ms at
+/// 48 kHz): the old and the new program meet inside it, which overshoots.
+pub const WAKE_FRAMES: usize = 3072;
 /// The last processed block must also be this quiet (about -120 dBFS)
 /// before the chain stops, so stopping never cuts an audible tail.
 pub const IDLE_PEAK: f32 = 1.0e-6;
@@ -49,6 +52,8 @@ pub struct Voicing {
     /// Whether a block has been processed since load or reset: before the
     /// first one the fade is installed, not ramped to.
     started: bool,
+    /// Frames the chain still runs silently after a rest under a mute.
+    warm: usize,
     /// Set while the volume is 0 and the input has gone to exact zero: the
     /// host cut the stream ahead of the graph (a PipeWire whose filter-graph
     /// does not honour `soft-mute = false`). Fading then only lets the graph
@@ -74,7 +79,7 @@ impl Voicing {
             None => (None, Curve::Cubic),
         };
         let fade_step = if rate.is_finite() && rate > 0.0 { (1.0 / (MUTE_FADE_S * rate)) as f32 } else { 1.0 };
-        Self { chain, curve, scalar: f64::NAN, db: f64::NAN, fade: 1.0, fade_step, started: false, cut: false }
+        Self { chain, curve, scalar: f64::NAN, db: f64::NAN, fade: 1.0, fade_step, started: false, warm: 0, cut: false }
     }
     /// The loaded volume law.
     pub fn curve(&self) -> Curve {
@@ -98,7 +103,16 @@ impl Voicing {
             c.reset();
         }
         self.started = false;
+        self.warm = 0;
         self.cut = false;
+    }
+    /// The chain rested under a mute: it runs for WAKE_FRAMES before the fade-in.
+    pub fn wake(&mut self) {
+        self.warm = WAKE_FRAMES;
+    }
+    /// A mute has faded all the way out.
+    pub fn muted(&self) -> bool {
+        self.started && self.fade == 0.0
     }
     /// RT: control values are checked before reaching any box. A zero
     /// volume (a mute, or the slider at zero) fades the output out over
@@ -151,7 +165,9 @@ impl Voicing {
             }
             return;
         }
-        let target = if scalar == 0.0 { 0.0 } else { 1.0 };
+        let warm = self.warm > 0;
+        self.warm = self.warm.saturating_sub(frames);
+        let target = if scalar == 0.0 || warm { 0.0 } else { 1.0 };
         if !self.started {
             // nothing played yet: installed, not faded to
             self.fade = target;
@@ -183,12 +199,13 @@ struct Instance {
     ports: [*mut f32; MAX_CHANNELS + 5],
     input: [[f32; BLOCK]; 2],
     output: [[f32; BLOCK]; MAX_CHANNELS],
-    /// Frames of exact zero input in a row.
+    /// Frames of exact zero input or full mute in a row.
     silent: u64,
-    /// The chain is reset and not running: the input has been exactly zero
-    /// for IDLE_AFTER frames and the output had decayed below IDLE_PEAK.
-    /// The first nonzero sample runs it again from the state a fresh
-    /// activate gives, so a resumed program renders as on a new stream.
+    /// The chain is not running: the input has been exactly zero, or the
+    /// mute complete, for IDLE_AFTER frames and the output had decayed below
+    /// IDLE_PEAK. A nonzero sample outside a mute ends it. The chain then runs
+    /// from the state a fresh activate gives, or after a mute from the state
+    /// it had.
     idle: bool,
 }
 
@@ -276,12 +293,20 @@ unsafe extern "C" fn run(h: *mut c_void, frames: u32) {
                 *d = if s.is_finite() { *s } else { 0.0 };
             }
         }
-        let quiet = i.input.iter().all(|c| c[..len].iter().all(|&x| x == 0.0));
+        let muted = scalar <= 0.0 && i.engine.muted();
+        let quiet = muted || i.input.iter().all(|c| c[..len].iter().all(|&x| x == 0.0));
         i.silent = if quiet { i.silent.saturating_add(len as u64) } else { 0 };
         if !quiet {
+            if i.idle && i.engine.muted() {
+                i.engine.wake();
+            }
             i.idle = false;
         }
         if i.idle {
+            // unmuted with nothing to play: a later program has no mute to fade in from
+            if scalar > 0.0 && i.engine.muted() {
+                i.engine.reset();
+            }
             for o in &mut i.output[..n] {
                 o[..len].fill(0.0);
             }
@@ -294,7 +319,10 @@ unsafe extern "C" fn run(h: *mut c_void, frames: u32) {
             // node because of it, so without this the whole voicing runs on
             // silence forever).
             if i.silent >= IDLE_AFTER && i.output[..n].iter().all(|c| c[..len].iter().all(|x| x.abs() < IDLE_PEAK)) {
-                i.engine.reset();
+                // a mute keeps the levels the chain has settled on
+                if !muted {
+                    i.engine.reset();
+                }
                 i.idle = true;
                 for o in &mut i.output[..n] {
                     o[..len].fill(0.0);

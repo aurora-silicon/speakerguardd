@@ -303,6 +303,136 @@ fn long_silence_stops_the_chain_and_a_new_program_renders_as_on_a_fresh_stream()
         .unwrap();
 }
 
+#[test]
+fn a_long_mute_stops_the_chain_and_the_unmute_keeps_the_level() {
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            const Q: usize = 1024;
+            // SAFETY: static descriptor storage.
+            let d = unsafe { &*voicing::descriptor(2) };
+            let good = blob::with_voicing(&fixture::unit("j413", 4), &fixture::spec(4)).unwrap();
+            // 0 is muted, 1 is muted for longer over another program, 2 plays on
+            let h: [_; 3] = core::array::from_fn(|_| voicing::instantiate_offline(Some(&good), "j413", 48000.0, 4));
+            let mut buf: [[Vec<f32>; 6]; 3] = core::array::from_fn(|_| core::array::from_fn(|_| vec![0.0; Q]));
+            let mut scalar = [1.0f32; 3];
+            let feed = |b: &mut [Vec<f32>; 6], q: usize, level: f64| {
+                for ch in &mut b[..2] {
+                    for (k, s) in ch.iter_mut().enumerate() {
+                        *s = (((q * Q + k) as f64 * 0.071).sin() * level) as f32;
+                    }
+                }
+            };
+            let peak = |b: &[f32]| b.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            // SAFETY: buffers, scalars and handles outlive every callback below.
+            unsafe {
+                for n in 0..3 {
+                    connect4(d, h[n], &mut buf[n], &mut scalar[n]);
+                }
+                let long = (voicing::IDLE_AFTER as usize).div_ceil(Q) + 4;
+                for q in 0..60 + long {
+                    if q == 60 {
+                        core::ptr::write_volatile(&mut scalar[0], 0.0);
+                        core::ptr::write_volatile(&mut scalar[1], 0.0);
+                    }
+                    for n in 0..3 {
+                        feed(&mut buf[n], q, 0.3);
+                        (d.run)(h[n], Q as u32);
+                    }
+                }
+                for q in 0..60 {
+                    feed(&mut buf[1], q, 0.9);
+                    (d.run)(h[1], Q as u32);
+                }
+                core::ptr::write_volatile(&mut scalar[0], 1.0);
+                core::ptr::write_volatile(&mut scalar[1], 1.0);
+                for q in 60 + long..68 + long {
+                    for n in 0..3 {
+                        feed(&mut buf[n], q, 0.3);
+                        (d.run)(h[n], Q as u32);
+                    }
+                    assert_eq!(&buf[0][2..], &buf[1][2..], "the chain ran under the mute");
+                    for (muted, played) in buf[0][2..].iter().zip(&buf[2][2..]) {
+                        let (muted, played) = (peak(muted), peak(played));
+                        assert!(muted <= played * 1.05, "{muted} against {played}");
+                        let woken = (q - 60 - long) * Q >= voicing::WAKE_FRAMES + Q;
+                        assert!(!woken || muted >= played * 0.95, "{muted} against {played}");
+                    }
+                }
+                for n in h {
+                    (d.cleanup)(n);
+                }
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn an_unmute_of_a_paused_stream_leaves_nothing_to_fade_in() {
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            const Q: usize = 1024;
+            // SAFETY: static descriptor storage.
+            let d = unsafe { &*voicing::descriptor(2) };
+            let good = blob::with_voicing(&fixture::unit("j413", 4), &fixture::spec(4)).unwrap();
+            let a = voicing::instantiate_offline(Some(&good), "j413", 48000.0, 4);
+            let b = voicing::instantiate_offline(Some(&good), "j413", 48000.0, 4);
+            let mut ba: [Vec<f32>; 6] = core::array::from_fn(|_| vec![0.0; Q]);
+            let mut bb: [Vec<f32>; 6] = core::array::from_fn(|_| vec![0.0; Q]);
+            let (mut sa, mut sb) = (1.0f32, 1.0f32);
+            let feed = |b: &mut [Vec<f32>; 6], on: bool| {
+                for ch in &mut b[..2] {
+                    for (k, s) in ch.iter_mut().enumerate() {
+                        *s = if on { ((k as f64 * 0.071).sin() * 0.3) as f32 } else { 0.0 };
+                    }
+                }
+            };
+            let long = (voicing::IDLE_AFTER as usize).div_ceil(Q) + 4;
+            // SAFETY: buffers, scalars and handles outlive every callback below.
+            unsafe {
+                connect4(d, a, &mut ba, &mut sa);
+                connect4(d, b, &mut bb, &mut sb);
+                for _ in 0..8 {
+                    feed(&mut ba, true);
+                    (d.run)(a, Q as u32);
+                }
+                core::ptr::write_volatile(&mut sa, 0.0);
+                let before = allocs();
+                for _ in 0..long {
+                    feed(&mut ba, true);
+                    (d.run)(a, Q as u32);
+                }
+                // paused and resumed while still muted
+                for q in 0..8 {
+                    feed(&mut ba, q >= 4);
+                    (d.run)(a, Q as u32);
+                    assert!(ba[2..].iter().flatten().all(|v| *v == 0.0));
+                }
+                core::ptr::write_volatile(&mut sa, 1.0);
+                for _ in 0..4 {
+                    feed(&mut ba, false);
+                    (d.run)(a, Q as u32);
+                }
+                assert_eq!(allocs(), before);
+                for q in 0..6 {
+                    feed(&mut ba, true);
+                    feed(&mut bb, true);
+                    (d.run)(a, Q as u32);
+                    (d.run)(b, Q as u32);
+                    assert_eq!(&ba[2..], &bb[2..], "quantum {q}");
+                }
+                (d.cleanup)(a);
+                (d.cleanup)(b);
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
 /// Runs `engine` and the reference chain one block on the same input with
 /// the same controls; returns (plugin output lane 0, reference lane 0).
 fn mute_block(
