@@ -1290,6 +1290,134 @@ class Memo(unittest.TestCase):
         g.gen += 1
         self.assertEqual(g.memo("k", f), 2)
 
+    def test_ports_links_and_session_queries_memoize_per_generation(self):
+        g = sgs.Graph.__new__(sgs.Graph)
+        g.objs, g.gen, g._memo = {}, 0, {}
+        fg = FakeGraph()
+        s = sgs.Session("j815", MACHINES["j815"])
+        p = fg.node(sgs.PROTECT_INPUT)
+        fg.objs[p]["info"]["props"]["sgv2.wiring"] = "725f518662e42388"
+        po = fg.node(s.protect_out)
+        spk = fg.node(s.speaker)
+        sns = fg.node(s.sense_name)
+        hld = fg.node(s.hold)
+        for i in range(s.amps):
+            p_out = fg.port(po, "out", f"AUX{i}")
+            s_in = fg.port(spk, "in", f"AUX{i}")
+            h_in = fg.port(hld, "in", f"AUX{i}")
+            fg.link(p_out, s_in)
+            fg.link(p_out, h_in)
+        for i in range(s.sense):
+            so = fg.port(sns, "out", f"AUX{i}")
+            pi = fg.port(p, "in", f"AUX{s.amps + i}")
+            fg.link(so, pi)
+        g.objs = dict(fg.objs)
+        # First call populates memo; subsequent calls on same generation hit cache
+        w1 = s.wanted(g)
+        h1 = s.hold_links(g)
+        self.assertIsNotNone(w1)
+        self.assertEqual(len(w1), s.amps + s.sense)
+        self.assertEqual(len(h1[1]), s.amps)
+        self.assertEqual(s.wiring(g), "725f518662e42388")
+        # Returning cached objects without re-scanning when g.gen is unchanged
+        self.assertIs(s.wanted(g), w1)
+        self.assertIs(s.hold_links(g), h1)
+        self.assertIs(g.links_by_pair(), g.links_by_pair())
+        self.assertIs(g.port_owners(), g.port_owners())
+        # Generation bump invalidates every derived entry immediately
+        g.gen += 1
+        self.assertIsNot(s.wanted(g), w1)
+        self.assertEqual(s.wanted(g), w1)
+
+    def test_steady_active_period_requires_event_watches_and_clean_state(self):
+        # STEADY_PERIOD stays well below the supervisor's 500 ms stale limit (>3x margin)
+        self.assertGreater(sgs.STEADY_PERIOD, sgs.PERIOD)
+        self.assertLessEqual(sgs.STEADY_PERIOD * 3, 0.500)
+        self.assertEqual(sgs.loop_period(True, True, True, False), sgs.IDLE_PERIOD)
+        self.assertEqual(sgs.loop_period(False, True, False, False), sgs.IDLE_PERIOD_FALLBACK)
+        self.assertEqual(sgs.loop_period(False, False, True, True), sgs.STEADY_PERIOD)
+        # Without event watches or while transitioning, keep the 50 ms fast tick
+        self.assertEqual(sgs.loop_period(False, False, False, True), sgs.PERIOD)
+        self.assertEqual(sgs.loop_period(False, False, True, False), sgs.PERIOD)
+
+        g = FakeGraph()
+        s = sgs.Session("j815", MACHINES["j815"])
+        p = g.node(sgs.PROTECT_INPUT)
+        po = g.node(s.protect_out)
+        spk = g.node(s.speaker)
+        sns = g.node(s.sense_name)
+        hld = g.node(s.hold)
+        cli = g.node("client", state="running")
+        c_out = g.port(cli, "out", "AUX0")
+        p_in0 = g.port(p, "in", "AUX0")
+        g.link(c_out, p_in0)
+        for i in range(s.amps):
+            o = g.port(po, "out", f"AUX{i}")
+            g.link(o, g.port(spk, "in", f"AUX{i}"))
+            g.link(o, g.port(hld, "in", f"AUX{i}"))
+        for i in range(s.sense):
+            g.link(g.port(sns, "out", f"AUX{i}"), g.port(p, "in", f"AUX{s.amps + i}"))
+        s.reconcile(g, True, True)
+        s.keep_hold(g, True)
+        s.pin_carrier_unity(g, 0.0)
+        links, carrier = s.check(g)
+        amps = s.amps_linked(g)
+        self.assertTrue(links and amps)
+        # Empty Props on FakeGraph leaves carrier=False and _unity_dirty=False:
+        # must stay on the fast 50 ms tick until carrier is proven.
+        self.assertFalse(carrier)
+        self.assertFalse(s._unity_dirty)
+        self.assertFalse(s.is_steady_active(g, True, True, True, False, links, carrier, amps, False))
+        # Once carrier is proven and speaker is healthy, steady period is allowed.
+        self.assertTrue(s.is_steady_active(g, True, True, True, False, links, True, amps, False))
+        # Unlinked / unproven links or amps must keep the fast 50 ms tick.
+        self.assertFalse(s.is_steady_active(g, True, True, True, False, False, True, amps, False))
+        self.assertFalse(s.is_steady_active(g, True, True, True, False, links, True, False, False))
+        # Failed speaker node stays on fast 50 ms tick even if granted is still True.
+        g.objs[spk]["info"]["state"] = "error"
+        self.assertTrue(s.speaker_failed(g))
+        self.assertFalse(s.is_steady_active(g, True, True, True, False, links, True, amps, False))
+        g.objs[spk]["info"]["state"] = "running"
+        # Missing wanted(g) (unlinked/missing sense) drops links and stays on fast tick.
+        saved_sns = g.objs.pop(sns)
+        self.assertIsNone(s.wanted(g))
+        missing_links, missing_carrier = s.check(g)
+        self.assertFalse(missing_links)
+        self.assertFalse(s.is_steady_active(g, True, True, True, False, missing_links, missing_carrier, amps, False))
+        g.objs[sns] = saved_sns
+        # Any transition / dirty state / hold / loss of grant drops back to fast tick
+        self.assertFalse(s.is_steady_active(g, False, True, True, False, links, True, amps, False))
+        self.assertFalse(s.is_steady_active(g, True, True, True, True, links, True, amps, False))
+        self.assertFalse(s.is_steady_active(g, True, True, True, False, links, True, amps, True))
+        s._reconcile_dirty = True
+        self.assertFalse(s.is_steady_active(g, True, True, True, False, links, True, amps, False))
+        s._reconcile_dirty = False
+        s.vs_id, s.vs_settled = 999, False
+        self.assertFalse(s.is_steady_active(g, True, True, True, False, links, True, amps, False))
+
+    def test_reconcile_key_separates_sleep_hold_from_selfcheck_active(self):
+        # Creating SLEEP_HOLD while SELFCHECK_ACTIVE is already present must
+        # change reconcile_key so reconcile() runs and calls suspend_for_sleep().
+        k_selfcheck = sgs.reconcile_key(False, True, False, True)
+        k_both = sgs.reconcile_key(False, True, True, True)
+        self.assertNotEqual(k_selfcheck, k_both)
+
+        g = FakeGraph()
+        s = sgs.Session("j815", MACHINES["j815"])
+        spk = g.node(s.speaker, state="running")
+        sns = g.node(s.sense_name, state="running")
+        suspended = []
+        s.suspend_for_sleep = lambda gr, nodes: (suspended.append(nodes), False)[1]
+        # SELFCHECK_ACTIVE only (sleep_hold=False), play=True, granted=False, unlinked:
+        # suspend_for_sleep() is skipped and _reconcile_dirty clears.
+        s.reconcile(g, granted=False, play=True, sleep_hold=False)
+        self.assertEqual(suspended, [])
+        self.assertFalse(s._reconcile_dirty)
+        # SLEEP_HOLD is now created while SELFCHECK_ACTIVE remains present:
+        # reconcile_key changes, so reconcile() runs and invokes suspend_for_sleep().
+        s.reconcile(g, granted=False, play=True, sleep_hold=True)
+        self.assertEqual(suspended, [(spk, sns)])
+
 
 class Generated(unittest.TestCase):
     def test_only_internal_speaker_nodes_opt_out_of_saved_mixer_state(self):

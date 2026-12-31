@@ -579,15 +579,72 @@ mod alsa {
         }
     }
 
+    /// One driver control cached by `Macaudio`: its `ElemId`, decoded name,
+    /// and (for integer level controls) its static dB TLV read once on first use.
+    pub(super) struct CachedElem {
+        pub id: ElemId,
+        pub name: String,
+        pub tlv: Option<Option<Vec<u32>>>,
+    }
+
+    pub(super) struct ElemIndex {
+        pub elems: Vec<CachedElem>,
+        pub fault_idx: Vec<(usize, String)>,
+        pub sleeps_id: Option<ElemId>,
+        pub switch_id: Option<ElemId>,
+    }
+
+    pub(super) fn index_elems(ids: Vec<ElemId>) -> ElemIndex {
+        let mut elems = Vec::with_capacity(ids.len());
+        let mut fault_idx = Vec::new();
+        let mut sleeps_id = None;
+        let mut switch_id = None;
+        for (idx, id) in ids.into_iter().enumerate() {
+            let name = id_name(&id);
+            if sleeps_id.is_none() && name == SLEEPS_CONTROL {
+                sleeps_id = Some(id);
+            }
+            if switch_id.is_none() && name == SPEAKER_SWITCH && id.iface == IFACE_MIXER {
+                switch_id = Some(id);
+            }
+            if let Some(amp) = name.strip_suffix(FAULT_CONTROL_SUFFIX) {
+                fault_idx.push((idx, amp.trim_end().to_owned()));
+            }
+            elems.push(CachedElem { id, name, tlv: None });
+        }
+        ElemIndex { elems, fault_idx, sleeps_id, switch_id }
+    }
+
+    pub(super) fn cached_tlv(elem: &mut CachedElem, fetch: impl FnOnce(u32) -> Option<Vec<u32>>) -> Option<&[u32]> {
+        elem.tlv.get_or_insert_with(|| fetch(elem.id.numid)).as_deref()
+    }
+
+    struct CtlFd(File);
+
+    impl CtlFd {
+        fn fd(&self) -> i32 {
+            self.0.as_raw_fd()
+        }
+    }
+
     /// The speaker card's control file, owning "Speaker Protection".
     /// Dropping it closes the file, which withdraws protection at once.
     pub struct Macaudio {
-        file: File,
-        /// The card's control ids, listed once (the set is fixed while the
+        ctl: CtlFd,
+        /// The card's driver controls, listed once (the set is fixed while the
         /// file is open: a card that goes away takes the file with it).
-        ids: Option<Vec<ElemId>>,
+        elems: Option<Vec<CachedElem>>,
+        /// Pre-indexed fault controls: `(index into elems, trimmed amp prefix)`.
+        fault_idx: Vec<(usize, String)>,
+        /// Pre-indexed control ids for singletons looked up on every tick.
+        sleeps_id: Option<ElemId>,
+        switch_id: Option<ElemId>,
         /// The mux's id and item names, read once.
         mux: Option<Option<(ElemId, Vec<String>)>>,
+        /// Reusable ioctl scratch buffers: avoids per-ioctl heap alloc/free on
+        /// the RT supervisor loop.
+        scratch_val: Box<ElemValue>,
+        scratch_info: Box<ElemInfo>,
     }
 
     impl Macaudio {
@@ -601,7 +658,16 @@ mod alsa {
                 .custom_flags(O_CLOEXEC)
                 .open(format!("/dev/snd/controlC{card}"))
                 .map_err(|e| open_error(e.raw_os_error()))?;
-            let k = Macaudio { file, ids: None, mux: None };
+            let k = Macaudio {
+                ctl: CtlFd(file),
+                elems: None,
+                fault_idx: Vec::new(),
+                sleeps_id: None,
+                switch_id: None,
+                mux: None,
+                scratch_val: Self::value(elem_id("")),
+                scratch_info: Self::elem_info(elem_id(""), 0),
+            };
             let id = elem_id(PROTECTION_CONTROL);
             // SAFETY: a valid fd and a pointer to a live, correctly sized ElemId.
             if unsafe { ioctl(k.fd(), ELEM_LOCK, &id as *const ElemId) } < 0 {
@@ -639,17 +705,18 @@ mod alsa {
                     e => Err(KernelError::Control(format!("lock crossover: errno {e}"))),
                 };
             }
-            let mut v = Self::value(id);
-            v.value[0] = i64::from(on);
+            let ctl = &self.ctl;
+            Self::reset_value(&mut self.scratch_val, id);
+            self.scratch_val.value[0] = i64::from(on);
             // SAFETY: a valid fd and a live, correctly sized ElemValue.
-            if unsafe { ioctl(self.fd(), ELEM_WRITE, &mut *v as *mut ElemValue) } < 0 {
+            if unsafe { ioctl(ctl.fd(), ELEM_WRITE, &mut *self.scratch_val as *mut ElemValue) } < 0 {
                 return Err(match errno() {
                     EPERM => KernelError::NotOwner,
                     EBUSY => KernelError::Control("crossover: written while granted".into()),
                     e => KernelError::Control(format!("write crossover: errno {e}")),
                 });
             }
-            if self.read(id)?.value[0] != i64::from(on) {
+            if self.read_scratch(id)?.value[0] != i64::from(on) {
                 return Err(KernelError::Control("crossover: the kernel kept another value".into()));
             }
             Ok(true)
@@ -665,17 +732,32 @@ mod alsa {
                 .custom_flags(O_CLOEXEC)
                 .open(format!("/dev/snd/controlC{card}"))
                 .map_err(|e| open_error(e.raw_os_error()))?;
-            Ok(Macaudio { file, ids: None, mux: None })
+            Ok(Macaudio {
+                ctl: CtlFd(file),
+                elems: None,
+                fault_idx: Vec::new(),
+                sleeps_id: None,
+                switch_id: None,
+                mux: None,
+                scratch_val: Self::value(elem_id("")),
+                scratch_info: Self::elem_info(elem_id(""), 0),
+            })
         }
 
-        fn ids(&mut self) -> Result<Vec<ElemId>, KernelError> {
-            if self.ids.is_none() {
-                self.ids = Some(self.list()?);
+        fn ensure_elems(&mut self) -> Result<(), KernelError> {
+            if self.elems.is_some() {
+                return Ok(());
             }
-            Ok(self.ids.clone().unwrap_or_default())
+            let ids = self.list()?;
+            let indexed = index_elems(ids);
+            self.fault_idx = indexed.fault_idx;
+            self.sleeps_id = indexed.sleeps_id;
+            self.switch_id = indexed.switch_id;
+            self.elems = Some(indexed.elems);
+            Ok(())
         }
 
-        fn elem_info(id: ElemId, item: u32) -> Box<ElemInfo> {
+        pub(super) fn elem_info(id: ElemId, item: u32) -> Box<ElemInfo> {
             let mut i =
                 Box::new(ElemInfo { id, kind: 0, access: 0, count: 0, owner: 0, value: [0; 16], reserved: [0; 64] });
             // enumerated.item: the item whose name to return
@@ -683,19 +765,31 @@ mod alsa {
             i
         }
 
-        fn info(&mut self, id: ElemId, item: u32) -> Result<Box<ElemInfo>, KernelError> {
-            let mut i = Self::elem_info(id, item);
-            // SAFETY: a valid fd and a live, correctly sized ElemInfo.
-            if unsafe { ioctl(self.fd(), ELEM_INFO, &mut *i as *mut ElemInfo) } < 0 {
-                return Err(KernelError::Control(format!("info {}: errno {}", id_name(&id), errno())));
-            }
-            Ok(i)
+        pub(super) fn reset_info(dst: &mut ElemInfo, id: ElemId, item: u32) {
+            dst.id = id;
+            dst.kind = 0;
+            dst.access = 0;
+            dst.count = 0;
+            dst.owner = 0;
+            dst.value = [0; 16];
+            dst.value[0] = u64::from(item) << 32;
+            dst.reserved = [0; 64];
         }
 
-        fn tlv(&mut self, numid: u32) -> Option<Vec<u32>> {
+        fn info_scratch(&mut self, id: ElemId, item: u32) -> Result<&ElemInfo, KernelError> {
+            let ctl = &self.ctl;
+            Self::reset_info(&mut self.scratch_info, id, item);
+            // SAFETY: a valid fd and a live, correctly sized ElemInfo.
+            if unsafe { ioctl(ctl.fd(), ELEM_INFO, &mut *self.scratch_info as *mut ElemInfo) } < 0 {
+                return Err(KernelError::Control(format!("info {}: errno {}", id_name(&id), errno())));
+            }
+            Ok(&self.scratch_info)
+        }
+
+        fn tlv_ctl(ctl: &CtlFd, numid: u32) -> Option<Vec<u32>> {
             let mut t = Tlv { numid, length: (30 * 4) as u32, tlv: [0; 30] };
             // SAFETY: a valid fd and a live Tlv whose `length` is its payload size.
-            if unsafe { ioctl(self.fd(), TLV_READ, &mut t as *mut Tlv) } < 0 {
+            if unsafe { ioctl(ctl.fd(), TLV_READ, &mut t as *mut Tlv) } < 0 {
                 return None;
             }
             let words = ((t.tlv[1] as usize + 8) / 4).min(30);
@@ -704,18 +798,26 @@ mod alsa {
 
         /// The fd to poll for control events (grant changes, amp faults).
         pub fn fd(&self) -> i32 {
-            self.file.as_raw_fd()
+            self.ctl.fd()
         }
 
-        fn value(id: ElemId) -> Box<ElemValue> {
+        pub(super) fn value(id: ElemId) -> Box<ElemValue> {
             Box::new(ElemValue { id, indirect: 0, value: [0; 128], reserved: [0; 128] })
         }
 
+        pub(super) fn reset_value(dst: &mut ElemValue, id: ElemId) {
+            dst.id = id;
+            dst.indirect = 0;
+            dst.value = [0; 128];
+            dst.reserved = [0; 128];
+        }
+
         fn write(&mut self, ms: u32) -> Result<(), KernelError> {
-            let mut v = Self::value(elem_id(PROTECTION_CONTROL));
-            v.value[0] = i64::from(ms);
+            let ctl = &self.ctl;
+            Self::reset_value(&mut self.scratch_val, elem_id(PROTECTION_CONTROL));
+            self.scratch_val.value[0] = i64::from(ms);
             // SAFETY: a valid fd and a live, correctly sized ElemValue.
-            if unsafe { ioctl(self.fd(), ELEM_WRITE, &mut *v as *mut ElemValue) } < 0 {
+            if unsafe { ioctl(ctl.fd(), ELEM_WRITE, &mut *self.scratch_val as *mut ElemValue) } < 0 {
                 return Err(match errno() {
                     ETIMEDOUT => KernelError::Lapsed,
                     EPERM => KernelError::NotOwner,
@@ -727,13 +829,14 @@ mod alsa {
             Ok(())
         }
 
-        fn read(&mut self, id: ElemId) -> Result<Box<ElemValue>, KernelError> {
-            let mut v = Self::value(id);
+        fn read_scratch(&mut self, id: ElemId) -> Result<&ElemValue, KernelError> {
+            let ctl = &self.ctl;
+            Self::reset_value(&mut self.scratch_val, id);
             // SAFETY: a valid fd and a live, correctly sized ElemValue.
-            if unsafe { ioctl(self.fd(), ELEM_READ, &mut *v as *mut ElemValue) } < 0 {
+            if unsafe { ioctl(ctl.fd(), ELEM_READ, &mut *self.scratch_val as *mut ElemValue) } < 0 {
                 return Err(KernelError::Control(format!("read {}: errno {}", id_name(&id), errno())));
             }
-            Ok(v)
+            Ok(&self.scratch_val)
         }
 
         fn list(&mut self) -> Result<Vec<ElemId>, KernelError> {
@@ -751,13 +854,15 @@ mod alsa {
                 return Err(KernelError::Control(format!("list: errno {}", errno())));
             }
             ids.truncate(l.used as usize);
+            let ctl = &self.ctl;
+            let scratch_info = &mut self.scratch_info;
             Ok(driver_elements(ids, |id| {
-                let mut i = Self::elem_info(id, 0);
+                Self::reset_info(scratch_info, id, 0);
                 // SAFETY: a valid fd and a live, correctly sized ElemInfo.
-                if unsafe { ioctl(self.fd(), ELEM_INFO, &mut *i as *mut ElemInfo) } < 0 {
+                if unsafe { ioctl(ctl.fd(), ELEM_INFO, &mut **scratch_info as *mut ElemInfo) } < 0 {
                     return Err(errno());
                 }
-                Ok(i.access)
+                Ok(scratch_info.access)
             }))
         }
     }
@@ -769,11 +874,11 @@ mod alsa {
 
         fn sense_enabled(&mut self, name: &str) -> Result<bool, KernelError> {
             let id = elem_id(name);
-            let info = self.info(id, 0)?;
+            let info = self.info_scratch(id, 0)?;
             if info.kind != ELEM_TYPE_BOOLEAN || info.count != 1 {
                 return Err(KernelError::Control(format!("{name} is not one boolean switch")));
             }
-            match self.read(id)?.value[0] {
+            match self.read_scratch(id)?.value[0] {
                 0 => Ok(false),
                 1 => Ok(true),
                 value => Err(KernelError::Control(format!("{name} returned invalid boolean {value}"))),
@@ -781,10 +886,11 @@ mod alsa {
         }
 
         fn enable_sense_switch(&mut self, name: &str) -> Result<(), KernelError> {
-            let mut v = Self::value(elem_id(name));
-            v.value[0] = 1;
+            let ctl = &self.ctl;
+            Self::reset_value(&mut self.scratch_val, elem_id(name));
+            self.scratch_val.value[0] = 1;
             // SAFETY: the owning fd and a live, correctly sized ElemValue.
-            if unsafe { ioctl(self.fd(), ELEM_WRITE, &mut *v as *mut ElemValue) } < 0 {
+            if unsafe { ioctl(ctl.fd(), ELEM_WRITE, &mut *self.scratch_val as *mut ElemValue) } < 0 {
                 return Err(KernelError::Control(format!("enable {name}: errno {}", errno())));
             }
             Ok(())
@@ -799,22 +905,25 @@ mod alsa {
             self.write(0)
         }
         fn granted(&mut self) -> Result<bool, KernelError> {
-            Ok(self.read(elem_id(PROTECTION_CONTROL))?.value[0] == 1)
+            Ok(self.read_scratch(elem_id(PROTECTION_CONTROL))?.value[0] == 1)
         }
         fn sleeps(&mut self) -> Result<Option<u32>, KernelError> {
-            let Some(id) = self.ids()?.into_iter().find(|id| id_name(id) == SLEEPS_CONTROL) else {
+            self.ensure_elems()?;
+            let Some(id) = self.sleeps_id else {
                 return Ok(None);
             };
-            Ok(Some(self.read(id)?.value[0].clamp(0, i64::from(u32::MAX)) as u32))
+            Ok(Some(self.read_scratch(id)?.value[0].clamp(0, i64::from(u32::MAX)) as u32))
         }
         fn faults(&mut self) -> Result<Vec<AmpFault>, KernelError> {
-            let mut out = Vec::new();
-            for id in self.ids()? {
-                let name = id_name(&id);
-                let Some(amp) = name.strip_suffix(FAULT_CONTROL_SUFFIX) else { continue };
-                let v = self.read(id)?;
+            self.ensure_elems()?;
+            let n = self.fault_idx.len();
+            let mut out = Vec::with_capacity(n);
+            for i in 0..n {
+                let (elem_i, amp) = (self.fault_idx[i].0, self.fault_idx[i].1.clone());
+                let id = self.elems.as_ref().unwrap()[elem_i].id;
+                let v = self.read_scratch(id)?;
                 out.push(AmpFault {
-                    amp: amp.trim_end().to_owned(),
+                    amp,
                     bits: v.value[0] as u8,
                     events: v.value[1].clamp(0, i64::from(u32::MAX)) as u32,
                     group_off: v.value[2] != 0,
@@ -823,66 +932,93 @@ mod alsa {
             Ok(out)
         }
         fn levels(&mut self, suffix: &str) -> Result<Vec<AmpLevel>, KernelError> {
+            self.ensure_elems()?;
+            let len = self.elems.as_ref().unwrap().len();
             let mut out = Vec::new();
-            for id in self.ids()? {
-                let name = id_name(&id);
-                let Some(amp) = name.strip_suffix(suffix) else { continue };
-                if !amp.is_empty() && !amp.ends_with(' ') {
+            for i in 0..len {
+                let (id, amp) = {
+                    let e = &self.elems.as_ref().unwrap()[i];
+                    let Some(amp) = e.name.strip_suffix(suffix) else { continue };
+                    if !amp.is_empty() && !amp.ends_with(' ') {
+                        continue;
+                    }
+                    (e.id, amp.trim_end().to_owned())
+                };
+                // Always read live ELEM_INFO (to observe snd_soc_limit_volume's
+                // current ceiling `max`) and live ELEM_READ (`value`).
+                let (kind, min, max) = {
+                    let info = self.info_scratch(id, 0)?;
+                    (info.kind, info.value[0] as i64, info.value[1] as i64)
+                };
+                if kind != ELEM_TYPE_INTEGER {
                     continue;
                 }
-                let info = self.info(id, 0)?;
-                if info.kind != ELEM_TYPE_INTEGER {
-                    continue;
-                }
-                let (min, max) = (info.value[0] as i64, info.value[1] as i64);
-                let value = self.read(id)?.value[0];
-                let tlv = self.tlv(id.numid);
-                let centi_db = tlv.as_deref().and_then(|t| db_scale_centi(t, value, min));
-                let step_centi_db = tlv.as_deref().and_then(db_scale_step);
+                let value = self.read_scratch(id)?.value[0];
+                // Driver dB TLV metadata is immutable while the card is bound;
+                // read once per element and cache.
+                let ctl = &self.ctl;
+                let tlv = cached_tlv(&mut self.elems.as_mut().unwrap()[i], |numid| Self::tlv_ctl(ctl, numid));
+                let centi_db = tlv.and_then(|t| db_scale_centi(t, value, min));
+                let step_centi_db = tlv.and_then(db_scale_step);
                 // the maximum as the driver limits it now (snd_soc_limit_volume)
-                let max_centi_db = tlv.as_deref().and_then(|t| db_scale_centi(t, max, min));
-                out.push(AmpLevel { amp: amp.trim_end().to_owned(), value, centi_db, step_centi_db, max_centi_db });
+                let max_centi_db = tlv.and_then(|t| db_scale_centi(t, max, min));
+                out.push(AmpLevel { amp, value, centi_db, step_centi_db, max_centi_db });
             }
             Ok(out)
         }
         fn speaker_route(&mut self) -> Result<Option<String>, KernelError> {
-            let Some((id, names)) = self.mux()? else { return Ok(None) };
+            self.ensure_mux()?;
+            let Some((id, _)) = self.mux.as_ref().and_then(|m| m.as_ref()) else { return Ok(None) };
+            let id = *id;
             // enumerated.item[0]: the low word of the first value
-            let item = self.read(id)?.value[0] as u32;
+            let item = self.read_scratch(id)?.value[0] as u32;
+            let names = &self.mux.as_ref().unwrap().as_ref().unwrap().1;
             Ok(names.get(item as usize).cloned())
         }
         fn set_speaker_route(&mut self, route: &str) -> Result<(), KernelError> {
-            let Some((id, names)) = self.mux()? else {
+            self.ensure_mux()?;
+            let Some((id, item)) = self
+                .mux
+                .as_ref()
+                .and_then(|m| m.as_ref())
+                .map(|(id, names)| (*id, names.iter().position(|n| n == route)))
+            else {
                 return Err(KernelError::Control(format!("no {SPEAKER_MUX}")));
             };
-            let Some(item) = names.iter().position(|n| n == route) else {
+            let Some(item) = item else {
                 return Err(KernelError::Control(format!("{SPEAKER_MUX} has no \"{route}\"")));
             };
-            let mut v = Self::value(id);
+            let ctl = &self.ctl;
+            Self::reset_value(&mut self.scratch_val, id);
             // enumerated.item[0]: the low word of the first value
-            v.value[0] = item as i64;
+            self.scratch_val.value[0] = item as i64;
             // SAFETY: the owning fd and a live, correctly sized ElemValue.
-            if unsafe { ioctl(self.fd(), ELEM_WRITE, &mut *v as *mut ElemValue) } < 0 {
+            if unsafe { ioctl(ctl.fd(), ELEM_WRITE, &mut *self.scratch_val as *mut ElemValue) } < 0 {
                 return Err(KernelError::Control(format!("write {SPEAKER_MUX}: errno {}", errno())));
             }
             Ok(())
         }
         fn speaker_switch(&mut self) -> Result<Option<bool>, KernelError> {
-            let Some(id) = self.switch()? else { return Ok(None) };
-            Ok(Some(self.read(id)?.value[0] != 0))
+            self.ensure_elems()?;
+            let Some(id) = self.switch_id else { return Ok(None) };
+            Ok(Some(self.read_scratch(id)?.value[0] != 0))
         }
         fn speaker_switch_on(&mut self) -> Result<(), KernelError> {
-            let Some(id) = self.switch()? else { return Ok(()) };
-            let mut v = Self::value(id);
-            v.value[0] = 1;
+            self.ensure_elems()?;
+            let Some(id) = self.switch_id else { return Ok(()) };
+            let ctl = &self.ctl;
+            Self::reset_value(&mut self.scratch_val, id);
+            self.scratch_val.value[0] = 1;
             // SAFETY: the owning fd and a live, correctly sized ElemValue.
-            if unsafe { ioctl(self.fd(), ELEM_WRITE, &mut *v as *mut ElemValue) } < 0 {
+            if unsafe { ioctl(ctl.fd(), ELEM_WRITE, &mut *self.scratch_val as *mut ElemValue) } < 0 {
                 return Err(KernelError::Control(format!("write {SPEAKER_SWITCH}: errno {}", errno())));
             }
             Ok(())
         }
         fn hold_route(&mut self) -> Result<bool, KernelError> {
-            let Some((id, _)) = self.mux()? else { return Ok(true) };
+            self.ensure_mux()?;
+            let Some((id, _)) = self.mux.as_ref().and_then(|m| m.as_ref()) else { return Ok(true) };
+            let id = *id;
             // SAFETY: the owning fd and a pointer to a live, correctly sized ElemId.
             if unsafe { ioctl(self.fd(), ELEM_LOCK, &id as *const ElemId) } < 0 {
                 return match errno() {
@@ -893,7 +1029,9 @@ mod alsa {
             Ok(true)
         }
         fn free_route(&mut self) -> Result<(), KernelError> {
-            let Some((id, _)) = self.mux()? else { return Ok(()) };
+            self.ensure_mux()?;
+            let Some((id, _)) = self.mux.as_ref().and_then(|m| m.as_ref()) else { return Ok(()) };
+            let id = *id;
             // SAFETY: the owning fd and a pointer to a live, correctly sized ElemId.
             if unsafe { ioctl(self.fd(), ELEM_UNLOCK, &id as *const ElemId) } < 0 {
                 return Err(KernelError::Control(format!("unlock {SPEAKER_MUX}: errno {}", errno())));
@@ -903,38 +1041,39 @@ mod alsa {
     }
 
     impl Macaudio {
-        /// The speaker switch's id.
-        fn switch(&mut self) -> Result<Option<ElemId>, KernelError> {
-            Ok(self.ids()?.into_iter().find(|id| id_name(id) == SPEAKER_SWITCH && id.iface == IFACE_MIXER))
-        }
-
         /// The mux's id and item names, looked up once.
-        fn mux(&mut self) -> Result<Option<(ElemId, Vec<String>)>, KernelError> {
-            if self.mux.is_none() {
-                let mut found = None;
-                for id in self.ids()? {
-                    if id_name(&id) != SPEAKER_MUX || id.iface != IFACE_MIXER {
-                        continue;
-                    }
-                    let info = self.info(id, 0)?;
-                    if info.kind != ELEM_TYPE_ENUMERATED {
-                        break;
-                    }
-                    let items = info.value[0] as u32;
+        fn ensure_mux(&mut self) -> Result<(), KernelError> {
+            if self.mux.is_some() {
+                return Ok(());
+            }
+            self.ensure_elems()?;
+            let mux_id = self
+                .elems
+                .as_ref()
+                .unwrap()
+                .iter()
+                .find(|e| e.name == SPEAKER_MUX && e.id.iface == IFACE_MIXER)
+                .map(|e| e.id);
+            let mut found = None;
+            if let Some(id) = mux_id {
+                let (kind, items) = {
+                    let info = self.info_scratch(id, 0)?;
+                    (info.kind, info.value[0] as u32)
+                };
+                if kind == ELEM_TYPE_ENUMERATED {
                     let mut names = Vec::new();
                     for k in 0..items.min(16) {
-                        let i = self.info(id, k)?;
+                        let i = self.info_scratch(id, k)?;
                         // enumerated.name: 64 bytes after items and item
                         let raw: Vec<u8> = i.value[1..9].iter().flat_map(|w| w.to_le_bytes()).collect();
                         let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
                         names.push(String::from_utf8_lossy(&raw[..end]).into_owned());
                     }
                     found = Some((id, names));
-                    break;
                 }
-                self.mux = Some(found);
             }
-            Ok(self.mux.clone().flatten())
+            self.mux = Some(found);
+            Ok(())
         }
     }
 }
@@ -1018,6 +1157,96 @@ mod tests {
         assert_eq!(&id.name[..PROTECTION_CONTROL.len()], PROTECTION_CONTROL.as_bytes());
         assert_eq!(id.name[PROTECTION_CONTROL.len()], 0);
         assert_eq!(id.iface, super::alsa::IFACE_MIXER);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cached_elems_preindex_faults_sleeps_and_mixer_switch() {
+        use super::alsa::{elem_id, index_elems, ElemId, IFACE_MIXER};
+        let ids = vec![
+            ElemId { numid: 1, iface: 0, ..elem_id(SPEAKER_SWITCH) }, // non-mixer: must not match switch_id
+            ElemId { numid: 2, ..elem_id("Left Tweeter Amp Fault Status") },
+            ElemId { numid: 3, ..elem_id(SLEEPS_CONTROL) },
+            ElemId { numid: 4, iface: IFACE_MIXER, ..elem_id(SPEAKER_SWITCH) },
+            ElemId { numid: 5, ..elem_id("Right Woofer 1 Amp Fault Status") },
+            ElemId { numid: 6, ..elem_id("Left Tweeter Speaker Volume") },
+        ];
+        let indexed = index_elems(ids);
+        assert_eq!(indexed.elems.len(), 6);
+        assert!(indexed.elems.iter().all(|e| e.tlv.is_none()));
+        assert_eq!(indexed.fault_idx, vec![(1, "Left Tweeter".to_owned()), (4, "Right Woofer 1".to_owned())]);
+        assert_eq!(indexed.sleeps_id.map(|id| id.numid), Some(3));
+        assert_eq!(indexed.switch_id.map(|id| id.numid), Some(4));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cached_elem_tlv_fetches_once_and_caches_none() {
+        use super::alsa::{cached_tlv, elem_id, CachedElem, ElemId};
+        let mut with_tlv = CachedElem {
+            id: ElemId { numid: 11, ..elem_id("Left Tweeter Amp Gain Volume") },
+            name: "Left Tweeter Amp Gain Volume".into(),
+            tlv: None,
+        };
+        let mut calls = 0u32;
+        for _ in 0..3 {
+            let got = cached_tlv(&mut with_tlv, |numid| {
+                assert_eq!(numid, 11);
+                calls += 1;
+                Some(vec![1, 8, 1100, 50])
+            });
+            assert_eq!(got, Some(&[1, 8, 1100, 50][..]));
+        }
+        assert_eq!(calls, 1);
+
+        let mut without_tlv = CachedElem {
+            id: ElemId { numid: 12, ..elem_id("Left Tweeter Amp Fault") },
+            name: "Left Tweeter Amp Fault".into(),
+            tlv: None,
+        };
+        let mut none_calls = 0u32;
+        for _ in 0..3 {
+            let got = cached_tlv(&mut without_tlv, |numid| {
+                assert_eq!(numid, 12);
+                none_calls += 1;
+                None
+            });
+            assert_eq!(got, None);
+        }
+        assert_eq!(none_calls, 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn scratch_reset_clears_stale_elem_value_and_info_fields() {
+        use super::alsa::{elem_id, ElemId, Macaudio};
+        let mut val = Macaudio::value(elem_id("Old"));
+        val.indirect = 7;
+        val.value.fill(0x55aa);
+        val.reserved.fill(0xff);
+        let new_id = ElemId { numid: 42, ..elem_id("New") };
+        Macaudio::reset_value(&mut val, new_id);
+        assert_eq!(val.id.numid, 42);
+        assert_eq!(val.indirect, 0);
+        assert!(val.value.iter().all(|&w| w == 0));
+        assert!(val.reserved.iter().all(|&b| b == 0));
+
+        let mut info = Macaudio::elem_info(elem_id("Old"), 9);
+        info.kind = 2;
+        info.access = 0x1234;
+        info.count = 6;
+        info.owner = 99;
+        info.value.fill(0xdead_beef);
+        info.reserved.fill(0xcc);
+        Macaudio::reset_info(&mut info, new_id, 3);
+        assert_eq!(info.id.numid, 42);
+        assert_eq!(info.kind, 0);
+        assert_eq!(info.access, 0);
+        assert_eq!(info.count, 0);
+        assert_eq!(info.owner, 0);
+        assert_eq!(info.value[0], 3u64 << 32);
+        assert!(info.value[1..].iter().all(|&w| w == 0));
+        assert!(info.reserved.iter().all(|&b| b == 0));
     }
 
     #[test]

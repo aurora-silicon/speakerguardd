@@ -94,11 +94,12 @@ mod linux {
     const EX_UNAVAILABLE: i32 = 69;
     /// The PCM reader's period.
     const PCM_POLL_NS: u64 = 1_000_000;
-    /// The helper checker's active period: matches the supervisor's 10 ms tick,
-    /// since the loop only reads the verdict once per tick and a dead helper is
-    /// still observed within one to two ticks (~20 ms, far below
-    /// `HELPER_CHECK_MAX_NS`).
-    const HELPER_POLL_NS: u64 = TICK_NS;
+    /// The helper checker's active period: with `pidfd_open` watching the
+    /// live helper for immediate exit notification (and kicks from the main
+    /// loop when a new helper PID appears), the periodic check runs at 20 Hz
+    /// — 5x faster than `HELPER_CHECK_MAX_NS` (250 ms) and 10x faster than
+    /// `SESSION_STALE_NS` (500 ms).
+    const HELPER_POLL_NS: u64 = 50_000_000;
     /// A PCM snapshot whose read started longer ago than this is Unknown.
     const PCM_SNAPSHOT_MAX_NS: u64 = 12_000_000;
     /// How long a status read blocked behind an open in progress reads as
@@ -108,8 +109,8 @@ mod linux {
     const PCM_OPENING_MAX_NS: u64 = sgv2_supervisor::observe::OPENING_GRACE_NS;
     /// A helper liveness check older than this vouches for nothing.
     ///
-    /// The checker thread runs every `HELPER_POLL_NS` (10 ms) while active, so
-    /// a helper that died is seen dead within 1-2 supervisor ticks (~20 ms),
+    /// The checker thread watches the helper via `pidfd_open` (waking on exit
+    /// immediately) and re-checks every `HELPER_POLL_NS` (50 ms) while active,
     /// and a "dead" verdict counts at once however fresh it is. This bound only
     /// decides how long an "alive" verdict stands while the checker itself is
     /// late: under host load (j414s, load 16-38) the checker can miss its slot,
@@ -316,6 +317,102 @@ mod linux {
         std::fs::File::open(path).and_then(|mut f| f.read_to_string(buf)).is_ok()
     }
 
+    /// Event-driven exit watch on the session helper via `pidfd_open`.
+    /// When the helper exits, the pidfd becomes readable immediately so
+    /// `sgv2-helper` wakes and notifies the main loop without waiting for
+    /// `HELPER_POLL_NS`. Falls back transparently to timed polling if
+    /// `pidfd_open` is unavailable.
+    struct HelperPidWatch {
+        target: Option<(u32, u64)>,
+        fd: Option<std::os::fd::OwnedFd>,
+    }
+
+    impl HelperPidWatch {
+        fn new() -> Self {
+            Self { target: None, fd: None }
+        }
+
+        fn clear(&mut self) {
+            self.target = None;
+            self.fd = None;
+        }
+
+        /// Attach a pidfd watch to `(pid, start)` owned by `uid`.
+        /// Returns `false` if the target exited (`ESRCH`) or failed post-open
+        /// identity verification so the caller can re-check immediately rather
+        /// than waiting a full poll period. Returns `true` when watching or
+        /// when `pidfd_open` is unavailable (transparent timed-poll fallback).
+        fn track(&mut self, pid: u32, start: u64, uid: u32, stat_path: &mut String, buf: &mut String) -> bool {
+            use std::fmt::Write as _;
+            use std::os::fd::FromRawFd;
+            use std::os::unix::fs::MetadataExt;
+            if self.target == Some((pid, start)) && self.fd.is_some() {
+                return true;
+            }
+            self.clear();
+            // SAFETY: pidfd_open takes (pid, flags) and returns a CLOEXEC fd or -1.
+            let raw =
+                unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::c_long, libc::O_NONBLOCK as libc::c_uint) };
+            if raw < 0 {
+                return std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH);
+            }
+            // SAFETY: raw >= 0 is a newly created owned pidfd.
+            let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw as i32) };
+            // Re-verify (uid, start_time) after opening the pidfd so PID reuse
+            // before pidfd_open can never pin the watch to an unrelated task.
+            stat_path.clear();
+            let _ = write!(stat_path, "/proc/{pid}");
+            let owner = std::fs::metadata(&*stat_path).ok().map(|m| m.uid());
+            let _ = stat_path.write_str("/stat");
+            let stat = read_small(stat_path, buf).then_some(buf.as_str());
+            let probe = SessionReport { helper: Some((pid, start)), ..SessionReport::default() };
+            if helper_is(&probe, stat, owner, uid) {
+                self.target = Some((pid, start));
+                self.fd = Some(fd);
+                true
+            } else {
+                false
+            }
+        }
+
+        /// Wait until `deadline`, `kick` eventfd, or helper exit (`pidfd`).
+        /// Returns true if woken by helper exit.
+        fn wait_until(&mut self, deadline: u64, kick: i32) -> bool {
+            use std::os::fd::AsRawFd;
+            let pid_fd = self.fd.as_ref().map(|f| f.as_raw_fd());
+            let mut pfds = [
+                libc::pollfd { fd: kick, events: libc::POLLIN, revents: 0 },
+                libc::pollfd { fd: pid_fd.unwrap_or(-1), events: libc::POLLIN, revents: 0 },
+            ];
+            let nfds: libc::nfds_t = if pid_fd.is_some() { 2 } else { 1 };
+            loop {
+                let now = now_ns();
+                if now >= deadline {
+                    return false;
+                }
+                let left = deadline - now;
+                let ts =
+                    libc::timespec { tv_sec: (left / 1_000_000_000) as i64, tv_nsec: (left % 1_000_000_000) as i64 };
+                // SAFETY: live pollfds and a valid timeout.
+                let r = unsafe { libc::ppoll(pfds.as_mut_ptr(), nfds, &ts, core::ptr::null()) };
+                if r > 0 {
+                    if pfds[0].revents & libc::POLLIN != 0 {
+                        drain(kick);
+                        return false;
+                    }
+                    if nfds == 2 && pfds[1].revents != 0 {
+                        // A pidfd becomes level-triggered POLLIN (or error) once
+                        // the process exits; drop it so the next loop re-checks.
+                        self.clear();
+                        return true;
+                    }
+                    pfds[0].revents = 0;
+                    pfds[1].revents = 0;
+                }
+            }
+        }
+    }
+
     /// The reader thread: every substream's `/proc` status, owners mapped
     /// from thread to process id, folded into one state.
     fn spawn_pcm_reader(
@@ -329,6 +426,7 @@ mod linux {
     ) -> std::io::Result<()> {
         let pace2 = pace.clone();
         std::thread::Builder::new().name("sgv2-pcm".into()).spawn(move || {
+            use std::fmt::Write as _;
             // SCHED_FIFO 10, below the loop's 70: desktop load (SCHED_OTHER)
             // cannot starve the snapshots the loop needs every tick. A
             // blocked /proc read only sleeps this thread.
@@ -342,6 +440,7 @@ mod linux {
             let paths: Vec<String> = (0..subs).map(|s| format!("{dir}/sub{s}/status")).collect();
             let mut buf = String::with_capacity(1024);
             let mut tbuf = String::with_capacity(2048);
+            let mut tpath = String::with_capacity(32);
             let mut states = Vec::with_capacity(paths.len());
             let mut last = PcmState::Closed;
             // The start of a read that came back too late to publish.
@@ -353,7 +452,9 @@ mod linux {
                 for p in &paths {
                     let st = if read_small(p, &mut buf) { parse_pcm_status(&buf) } else { PcmState::Unknown };
                     let mut tgid = |tid: u32| {
-                        read_small(&format!("/proc/{tid}/status"), &mut tbuf).then(|| parse_tgid(&tbuf)).flatten()
+                        tpath.clear();
+                        let _ = write!(&mut tpath, "/proc/{tid}/status");
+                        read_small(&tpath, &mut tbuf).then(|| parse_tgid(&tbuf)).flatten()
                     };
                     states.push(owner_to_tgid(st, &mut tgid));
                 }
@@ -389,10 +490,36 @@ mod linux {
             no_frequency_floor();
             prefer_efficiency_cores(0, 0);
             let mut hbuf = String::with_capacity(1024);
+            let mut pbuf = String::with_capacity(32);
+            let mut pid_watch = HelperPidWatch::new();
+            let mut was_alive = false;
             loop {
                 let started = now_ns();
-                check_helper(&report, uid, &live, &mut hbuf);
-                pace2.sleep(started, HELPER_POLL_NS, pace2.kick_helper);
+                let mut res = check_helper(&report, uid, &live, &mut pbuf, &mut hbuf);
+                let first_alive = matches!(res, Some((_, _, true)));
+                if let Some((pid, start, true)) = res {
+                    if !pid_watch.track(pid, start, uid, &mut pbuf, &mut hbuf) {
+                        // Helper exited or changed identity between check_helper() and
+                        // pidfd_open/re-verification: re-check immediately so death is
+                        // published without waiting for the next poll period.
+                        res = check_helper(&report, uid, &live, &mut pbuf, &mut hbuf);
+                        if let Some((pid2, start2, true)) = res {
+                            let _ = pid_watch.track(pid2, start2, uid, &mut pbuf, &mut hbuf);
+                        }
+                    }
+                }
+                let alive = matches!(res, Some((_, _, true)));
+                if !alive {
+                    pid_watch.clear();
+                    if was_alive || first_alive {
+                        let one: u64 = 1;
+                        // SAFETY: an eventfd we own; an 8-byte counter write.
+                        unsafe { libc::write(pace2.wake_loop, (&one as *const u64).cast(), 8) };
+                    }
+                }
+                was_alive = alive;
+                let period = if pace2.idle.load(Ordering::Acquire) { pace::IDLE_POLL_NS } else { HELPER_POLL_NS };
+                pid_watch.wait_until(started + period, pace2.kick_helper);
             }
         })?;
         Ok(())
@@ -651,9 +778,21 @@ mod linux {
             }
         }
 
+        #[cfg(test)]
         fn drain(&mut self) {
             let Some(fd) = self.fd else { return };
             if drain_inotify_invalidated(fd) || !self.valid() {
+                self.close();
+            }
+        }
+
+        /// Drain queued inotify events while active (without `lstat`ing every
+        /// ancestor on every 10 ms tick). If any watched directory moved, was
+        /// deleted, or the queue overflowed, drops the watch so the next idle
+        /// transition re-arms it cleanly.
+        fn drain_active(&mut self) {
+            let Some(fd) = self.fd else { return };
+            if drain_inotify_invalidated(fd) {
                 self.close();
             }
         }
@@ -769,11 +908,13 @@ mod linux {
     struct Session {
         path: std::ffi::CString,
         live: Arc<HelperLive>,
+        kick_helper: i32,
+        last_helper: Option<(u32, u64)>,
         last_raw: SessionReport,
     }
     impl Session {
-        fn new(path: std::ffi::CString, live: Arc<HelperLive>) -> Self {
-            Self { path, live, last_raw: SessionReport::default() }
+        fn new(path: std::ffi::CString, live: Arc<HelperLive>, kick_helper: i32) -> Self {
+            Self { path, live, kick_helper, last_helper: None, last_raw: SessionReport::default() }
         }
 
         fn wake_demand(&self, now: u64) -> bool {
@@ -784,7 +925,16 @@ mod linux {
         fn read(&mut self) -> SessionReport {
             let mut r = read_report(&self.path);
             self.last_raw = r;
-            r.helper_alive = self.live.vouches(r.helper, now_ns());
+            let now = now_ns();
+            r.helper_alive = self.live.vouches(r.helper, now);
+            if r.helper != self.last_helper {
+                self.last_helper = r.helper;
+                if r.helper.is_some() && !r.helper_alive {
+                    let one: u64 = 1;
+                    // SAFETY: an eventfd we own; an 8-byte counter write.
+                    unsafe { libc::write(self.kick_helper, (&one as *const u64).cast(), 8) };
+                }
+            }
             r
         }
     }
@@ -822,19 +972,29 @@ mod linux {
     }
 
     /// Check the report's writer: alive, started when it says, the user's.
-    fn check_helper(path: &std::ffi::CStr, uid: u32, live: &HelperLive, buf: &mut String) {
+    fn check_helper(
+        path: &std::ffi::CStr,
+        uid: u32,
+        live: &HelperLive,
+        pbuf: &mut String,
+        buf: &mut String,
+    ) -> Option<(u32, u64, bool)> {
+        use std::fmt::Write as _;
         use std::os::unix::fs::MetadataExt;
         let r = read_report(path);
         let at = now_ns();
         let Some((pid, start)) = r.helper else {
             live.publish(0, 0, false, at);
-            return;
+            return None;
         };
-        let dir = format!("/proc/{pid}");
-        let owner = std::fs::metadata(&dir).ok().map(|m| m.uid());
-        let stat = read_small(&format!("{dir}/stat"), buf).then_some(buf.as_str());
+        pbuf.clear();
+        let _ = write!(pbuf, "/proc/{pid}");
+        let owner = std::fs::metadata(&*pbuf).ok().map(|m| m.uid());
+        let _ = pbuf.write_str("/stat");
+        let stat = read_small(pbuf, buf).then_some(buf.as_str());
         let alive = helper_is(&r, stat, owner, uid);
         live.publish(pid, start, alive, at);
+        Some((pid, start, alive))
     }
 
     fn now_ns() -> u64 {
@@ -1459,7 +1619,7 @@ mod linux {
         prefer_efficiency_cores(0, 0);
         let mut engine = Page(page);
         let mut pcm_view = PcmLatest(snapshot);
-        let mut session = Session::new(session_path, live);
+        let mut session = Session::new(session_path, live, poll_pace.kick_helper);
         let mut observer = Observer::new(engine_crc, header.sample_rate, TICK_NS);
         observer.expect_wiring(bind.wiring);
         let mut sup =
@@ -1730,10 +1890,12 @@ mod linux {
                 eprintln!("protection ready: every check holds; the protect stage idles until a stream starts");
                 idle_ready_said = true;
             }
-            let watch_state = reports.rearm(now_ns());
-            let watch_live = watch_state != WatchState::Down;
-            let rearmed = watch_state == WatchState::Rebuilt;
-            let slow = pace.idle() && watch_live;
+            let (slow, rearmed) = if pace.idle() {
+                let watch_state = reports.rearm(now_ns());
+                (watch_state != WatchState::Down, watch_state == WatchState::Rebuilt)
+            } else {
+                (false, false)
+            };
             let tick_ns = if slow { pace::IDLE_TICK_NS } else { TICK_NS };
             if scheduled {
                 if slow || ticks % 20 == 0 {
@@ -1754,7 +1916,7 @@ mod linux {
             scheduled = if slow {
                 !reports.wait_until(deadline, wake)
             } else {
-                reports.drain();
+                reports.drain_active();
                 !wait_until(deadline, &[wake])
             };
         }
@@ -2057,6 +2219,56 @@ mod linux {
             // if wiring/links/carrier fail or the session goes stale.
             assert!(should_offer_sense_bind(12, true, true, true));
             assert!(!should_offer_sense_bind(12, false, true, true));
+        }
+
+        #[test]
+        fn helper_pid_watch_wakes_immediately_on_exit_and_kick() {
+            use std::process::Command;
+            let mut child = Command::new("/bin/sleep").arg("60").spawn().unwrap();
+            let pid = child.id();
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+            let start = stat
+                .rfind(')')
+                .and_then(|i| stat[i + 2..].split_whitespace().nth(19))
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap();
+            // SAFETY: getuid has no preconditions.
+            let uid = unsafe { libc::getuid() };
+            let mut pbuf = String::new();
+            let mut hbuf = String::new();
+            let mut watch = HelperPidWatch::new();
+            assert!(watch.track(pid, start, uid, &mut pbuf, &mut hbuf));
+            assert!(watch.fd.is_some(), "pidfd_open should attach to live child");
+            // SAFETY: plain non-blocking eventfd.
+            let kick = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+            assert!(kick >= 0);
+            // Deadline expiry while child is still alive -> false.
+            assert!(!watch.wait_until(now_ns() + 2_000_000, kick));
+            // Kick while child is still alive -> false, wakes before far deadline.
+            let one: u64 = 1;
+            // SAFETY: 8-byte write to owned eventfd.
+            assert_eq!(unsafe { libc::write(kick, (&one as *const u64).cast(), 8) }, 8);
+            let t0 = now_ns();
+            assert!(!watch.wait_until(t0 + 5_000_000_000, kick));
+            assert!(now_ns() - t0 < 500_000_000);
+            // Identity mismatch (wrong start time) drops pidfd and signals recheck (false).
+            assert!(!watch.track(pid, start.wrapping_add(1), uid, &mut pbuf, &mut hbuf));
+            assert!(watch.fd.is_none());
+            // Re-attach cleanly to the live child before killing it.
+            assert!(watch.track(pid, start, uid, &mut pbuf, &mut hbuf));
+            assert!(watch.fd.is_some());
+            // Killing the child wakes immediately with true (exited) and clears fd.
+            let _ = child.kill();
+            let _ = child.wait();
+            let t1 = now_ns();
+            assert!(watch.wait_until(t1 + 5_000_000_000, kick));
+            assert!(now_ns() - t1 < 500_000_000);
+            assert!(watch.fd.is_none());
+            // Attempting to track an already-exited PID (ESRCH) signals recheck (false).
+            assert!(!watch.track(pid, start, uid, &mut pbuf, &mut hbuf));
+            assert!(watch.fd.is_none());
+            // SAFETY: closing owned eventfd.
+            unsafe { libc::close(kick) };
         }
     }
 }

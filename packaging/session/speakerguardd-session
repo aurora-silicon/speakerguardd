@@ -123,6 +123,16 @@ import sys
 import time
 
 PERIOD = 0.050
+# During steady active playback with all event watches active (PipeWire
+# monitor, ALSA control events, and inotify on hold/selfcheck/helper dirs),
+# any graph, control, or hold change wakes select() immediately (< 1 ms).
+# The periodic tick only refreshes mono_ns ahead of the supervisor's 500 ms
+# SESSION_STALE_NS watchdog: 150 ms leaves 350 ms (>2 full periods) of margin
+# while cutting steady-state wakeups and report rewrites by 3x.
+STEADY_PERIOD = 0.150
+# Defensive backstop interval for HoldWatch.sync() and FaultMessage.step()
+# while inotify watches are active and no event arrived.
+WATCH_SYNC_PERIOD = 1.0
 # Once quiet for QUIET_SETTLE_S (past the supervisor's 500 ms idle transition)
 # with event watches active, the loop sleeps this long between backstop checks
 # and skips rewriting unchanged idle reports; without event watches it falls
@@ -780,21 +790,43 @@ class Graph:
         p = params.get("Props") or []
         return p[0] if p else {}
 
+    def port_owners(self):
+        """{port id: node id} computed once per graph generation."""
+        return self.memo(
+            "port_owners",
+            lambda: {o["id"]: (o["info"].get("props") or {}).get("node.id") for o in self.of_type("Port")},
+        )
+
+    def ports_by_node(self):
+        """{(node id, direction): {channel: port id}} (no monitor ports), once per generation."""
+        def build():
+            out = {}
+            for o in self.of_type("Port"):
+                p = o["info"].get("props") or {}
+                if p.get("port.monitor"):
+                    continue
+                key = (p.get("node.id"), p.get("port.direction"))
+                out.setdefault(key, {})[p.get("audio.channel")] = o["id"]
+            return out
+
+        return self.memo("ports_by_node", build)
+
     def ports(self, nid, direction):
         """{channel: port id} of a node's ports in one direction (no monitor ports)."""
-        out = {}
-        for o in self.of_type("Port"):
-            p = o["info"].get("props") or {}
-            if p.get("node.id") != nid or p.get("port.direction") != direction or p.get("port.monitor"):
-                continue
-            out[p.get("audio.channel")] = o["id"]
-        return out
+        return self.ports_by_node().get((nid, direction), {})
 
     def links(self):
-        return [
-            (o["id"], o["info"].get("output-port-id"), o["info"].get("input-port-id"))
-            for o in self.of_type("Link")
-        ]
+        return self.memo(
+            "links",
+            lambda: [
+                (o["id"], o["info"].get("output-port-id"), o["info"].get("input-port-id"))
+                for o in self.of_type("Link")
+            ],
+        )
+
+    def links_by_pair(self):
+        """{(out_port, in_port): link_id}, once per graph generation."""
+        return self.memo("links_by_pair", lambda: {(o, i): lid for lid, o, i in self.links()})
 
 
 def voicing_volume(g, nid):
@@ -880,6 +912,25 @@ def _needs_unity_reset(props):
     return isinstance(sv, list) and any(abs(v - 1.0) > 1e-6 for v in sv)
 
 
+def _memo(g, key, fn):
+    m = getattr(g, "memo", None)
+    return m(key, fn) if m is not None else fn()
+
+
+def _port_owners(g):
+    fn = getattr(g, "port_owners", None)
+    if fn is not None:
+        return fn()
+    return {o["id"]: (o["info"].get("props") or {}).get("node.id") for o in g.of_type("Port")}
+
+
+def _links_by_pair(g):
+    fn = getattr(g, "links_by_pair", None)
+    if fn is not None:
+        return fn()
+    return {(o, i): lid for lid, o, i in g.links()}
+
+
 class Session:
     def __init__(self, m, c):
         self.m, self.c = m, c
@@ -925,9 +976,17 @@ class Session:
         self.last_play = None
         # when the speakers stopped being wanted
         self.idle_since = None
+        # dirty flags so steady-state ticks with unchanged g.gen skip no-op work
+        self._reconcile_dirty = True
+        self._hold_dirty = True
+        self._unity_dirty = True
+        self._ds_settled_gen = None
 
     def wanted(self, g):
         """The links the helper owns: (out port, in port) pairs, or None if a node is missing."""
+        return _memo(g, "wanted", lambda: self._wanted(g))
+
+    def _wanted(self, g):
         protect = g.node_id(PROTECT_INPUT)
         pout = g.node_id(self.protect_out)
         spk = g.node_id(self.speaker)
@@ -1019,6 +1078,7 @@ class Session:
             targets.insert(1, ("sense source", self.sense_name, self.sense))
         active = set()
         started = False
+        needs_retry = False
         for label, name, min_ch in targets:
             nid = g.node_id(name)
             if nid is None:
@@ -1027,6 +1087,7 @@ class Session:
             props = g.node_props(nid)
             if not _needs_unity_reset(props):
                 continue
+            needs_retry = True
             if ("unity", nid) in self.pending or now - self.last_unity.get(nid, -10.0) < 1.0:
                 continue
             self.last_unity[nid] = now
@@ -1048,6 +1109,7 @@ class Session:
             started = True
         if self.last_unity:
             self.last_unity = {k: v for k, v in self.last_unity.items() if k in active}
+        self._unity_dirty = needs_retry
         return started
 
     def load_volume(self, n):
@@ -1140,6 +1202,7 @@ class Session:
         nid = g.node_id(self.voicing_sink)
         if nid is None or not g.ports(nid, "in"):
             self.ds_id = None
+            self._ds_settled_gen = g.gen
             return None
         if nid != self.ds_id:
             self.ds_id, self.ds_seen_at = nid, now
@@ -1147,13 +1210,17 @@ class Session:
         name = configured.get("name") if isinstance(configured, dict) else None
         if name == self.voicing_sink:
             self.mark_default()
+            self._ds_settled_gen = g.gen
             return None
         if now - self.ds_seen_at < DEFAULT_GRACE_S or now - self.ds_asked_at < DEFAULT_RETRY_S:
+            self._ds_settled_gen = None
             return None
         why = self.default_sink_wanted(g, configured)
         if why is None:
+            self._ds_settled_gen = g.gen
             return None
         self.ds_asked_at = now
+        self._ds_settled_gen = None
         log(f"default sink: {why}; choosing {self.voicing_sink}")
         self._spawn(
             ("default-sink", nid),
@@ -1187,7 +1254,7 @@ class Session:
         if protect is None:
             return set()
         skip = {g.node_id(self.speaker), g.node_id(self.sense_name), g.node_id(self.protect_out)} - {None}
-        port_node = {o["id"]: (o["info"].get("props") or {}).get("node.id") for o in g.of_type("Port")}
+        port_node = _port_owners(g)
         groups = {}
         for n in g.of_type("Node"):
             lg = g.node_link_group(n["id"])
@@ -1255,15 +1322,18 @@ class Session:
         spk = g.node_id(self.speaker)
         if spk is None:
             return False
-        owners = {o["id"]: (o["info"].get("props") or {}).get("node.id") for o in g.of_type("Port")}
+        owners = _port_owners(g)
         return any(owners.get(i) == spk for _, _, i in g.links())
 
     def wiring(self, g):
         """The protect stage's `sgv2.wiring` (16 hex digits), or None."""
-        protect = g.node_id(PROTECT_INPUT)
-        props = ((g.objs.get(protect) or {}).get("info") or {}).get("props") or {}
-        w = props.get("sgv2.wiring")
-        return w if isinstance(w, str) and len(w) == 16 and all(ch in "0123456789abcdef" for ch in w) else None
+        def _w():
+            protect = g.node_id(PROTECT_INPUT)
+            props = ((g.objs.get(protect) or {}).get("info") or {}).get("props") or {}
+            w = props.get("sgv2.wiring")
+            return w if isinstance(w, str) and len(w) == 16 and all(ch in "0123456789abcdef" for ch in w) else None
+
+        return _memo(g, "wiring", _w)
 
     def _spawn(self, key, argv):
         """Run pw-link without waiting: the report must not stall behind it."""
@@ -1310,7 +1380,7 @@ class Session:
             if p.poll() is not None:
                 del self.pending[k]
 
-    def reconcile(self, g, granted, play=True):
+    def reconcile(self, g, granted, play=True, sleep_hold=None):
         # The control can still show the previous grant on the tick
         # that reports the sink error. Withdraw the links immediately.
         granted = granted and not self.speaker_failed(g)
@@ -1320,15 +1390,18 @@ class Session:
             present = {lid for lid, _, _ in g.links()}
             self.unlink_sent = {k: v for k, v in self.unlink_sent.items() if k in present}
         want = self.wanted(g)
-        have = {(o, i): lid for lid, o, i in g.links()}
+        have = _links_by_pair(g)
+        dirty = False
         if granted and play and want:
             # A link pw-link could not make is tried again once a second
             now = time.monotonic()
             missing = [w for w in want if w not in have]
-            if missing and now - self.last_try >= 1.0:
-                self.last_try = now
-                for o, i in missing:
-                    self._spawn(("link", o, i), ["pw-link", str(o), str(i)])
+            if missing:
+                dirty = True
+                if now - self.last_try >= 1.0:
+                    self.last_try = now
+                    for o, i in missing:
+                        self._spawn(("link", o, i), ["pw-link", str(o), str(i)])
         elif not granted or not play:
             # Withdrawn, or nothing plays: take the amps and the sense out of
             # the graph, so the amps' sink is not started again until the
@@ -1337,21 +1410,29 @@ class Session:
             # its start without a grant is refused.
             spk = g.node_id(self.speaker)
             sense = g.node_id(self.sense_name) if self.sense else None
-            owners = {o["id"]: (o["info"].get("props") or {}).get("node.id") for o in g.of_type("Port")}
+            owners = _port_owners(g)
             linked = False
             for lid, o, i in g.links():
                 if spk in (owners.get(i), owners.get(o)) or (sense is not None and owners.get(o) == sense):
                     linked = True
+                    dirty = True
                     self._unlink(lid)
-            if (os.path.exists(SLEEP_HOLD) or not play) and not linked:
-                self.suspend_for_sleep(g, (spk, sense))
+            if sleep_hold is None:
+                sleep_hold = os.path.exists(SLEEP_HOLD)
+            if (sleep_hold or not play) and not linked:
+                if self.suspend_for_sleep(g, (spk, sense)):
+                    dirty = True
+        self._reconcile_dirty = dirty
 
     def hold_links(self, g):
         """(wanted (out, in) pairs or None, existing links into the hold)."""
+        return _memo(g, "hold_links", lambda: self._hold_links(g))
+
+    def _hold_links(self, g):
         pout, hold = g.node_id(self.protect_out), g.node_id(self.hold)
         if pout is None or hold is None:
             return None, []
-        owners = {o["id"]: (o["info"].get("props") or {}).get("node.id") for o in g.of_type("Port")}
+        owners = _port_owners(g)
         have = [(lid, o, i) for lid, o, i in g.links() if owners.get(i) == hold]
         po, hi = g.ports(pout, "out"), g.ports(hold, "in")
         want = []
@@ -1368,24 +1449,52 @@ class Session:
         has nothing to do."""
         self._reap()
         want, have = self.hold_links(g)
+        dirty = False
         if keep:
             if want is None:
+                self._hold_dirty = False
                 return
             present = {(o, i) for _, o, i in have}
             missing = [w for w in want if w not in present]
-            now = time.monotonic()
-            # the first attempt at once, a failed one again once a second
-            if missing and now - self.last_hold_try >= 1.0:
-                self.last_hold_try = now
-                for o, i in missing:
-                    self._spawn(("link", o, i), ["pw-link", str(o), str(i)])
+            if missing:
+                dirty = True
+                now = time.monotonic()
+                # the first attempt at once, a failed one again once a second
+                if now - self.last_hold_try >= 1.0:
+                    self.last_hold_try = now
+                    for o, i in missing:
+                        self._spawn(("link", o, i), ["pw-link", str(o), str(i)])
         else:
             self.last_hold_try = -10.0
             for lid, _, _ in have:
+                dirty = True
                 self._spawn(("unlink", lid), ["pw-link", "-d", str(lid)])
+        self._hold_dirty = dirty
 
     def hold_linked(self, g):
         return bool(self.hold_links(g)[1])
+
+    def is_steady_active(self, g, granted, play, reported, priming, links, carrier, amps, hold_active=False):
+        """Whether playback is steadily granted, cleanly linked, carrier-proven,
+        and healthy with no short transition timer active (see STEADY_PERIOD)."""
+        return bool(
+            granted
+            and play
+            and reported
+            and links
+            and carrier
+            and amps
+            and self.playing(g)
+            and not self.speaker_failed(g)
+            and not priming
+            and not hold_active
+            and not (self.vs_id is not None and not self.vs_settled)
+            and not self.pending
+            and not self.unlink_sent
+            and not self._reconcile_dirty
+            and not self._hold_dirty
+            and not self._unity_dirty
+        )
 
     def is_quiet(self, g, granted, reported, priming, amps, hold_active=False):
         """Whether nothing plays, nothing is linked, and no short timer
@@ -1421,15 +1530,19 @@ class Session:
         sleep has begun; a PCM held open across a sleep is unmuted by the
         resume before its I2S clocks are back (the MCA loses its state in
         sleep). speakerguardd-provision sleep waits for the PCMs to read
-        closed. Sent again every 0.5 s while a node is not suspended."""
+        closed. Sent again every 0.5 s while a node is not suspended.
+        Returns True if any node is still not suspended."""
+        unsuspended = [nid for nid in nodes if nid is not None and g.node_state(nid) not in (None, "suspended")]
+        if not unsuspended:
+            return False
         now = time.monotonic()
         if now - self.last_suspend < 0.5:
-            return
-        for nid in nodes:
-            if nid is not None and g.node_state(nid) not in (None, "suspended"):
-                self.last_suspend = now
-                # the node's Suspend command (pw-cli 1.x: id, command, args)
-                self._spawn(("suspend", nid), ["pw-cli", "send-command", str(nid), "Suspend", "{}"])
+            return True
+        for nid in unsuspended:
+            self.last_suspend = now
+            # the node's Suspend command (pw-cli 1.x: id, command, args)
+            self._spawn(("suspend", nid), ["pw-cli", "send-command", str(nid), "Suspend", "{}"])
+        return True
 
 
 class FaultMessage:
@@ -1497,6 +1610,18 @@ def report_needed(settled_quiet, report_key, last_report_key, wrote, force=False
     quiet with event watches active, unchanged idle reports are skipped so
     they do not wake the supervisor's inotify watch."""
     return not settled_quiet or force or not wrote or report_key != last_report_key
+
+
+def loop_period(settled_quiet, quiet, event_backed, steady_active):
+    """Sleep interval until the next timer tick; any PipeWire, ALSA control,
+    or hold/inotify event wakes select() immediately regardless of period."""
+    if settled_quiet:
+        return IDLE_PERIOD
+    if quiet and not event_backed:
+        return IDLE_PERIOD_FALLBACK
+    if event_backed and steady_active:
+        return STEADY_PERIOD
+    return PERIOD
 
 
 _WRITER = None
@@ -2029,6 +2154,13 @@ def preparing_main(argv):
         time.sleep(timeout)
 
 
+def reconcile_key(granted, play, sleep_hold, selfcheck_active):
+    """Reconcile memo key: keep SLEEP_HOLD and SELFCHECK_ACTIVE distinct so
+    creating SLEEP_HOLD while SELFCHECK_ACTIVE is already present still runs
+    reconcile() and suspend_for_sleep()."""
+    return (bool(granted), bool(play), bool(sleep_hold), bool(selfcheck_active))
+
+
 def main():
     if sys.argv[1:2] == ["notice"]:
         return notice_main()
@@ -2072,6 +2204,10 @@ def main():
     last = (None, None, None, None, None)
     last_report_key = None
     last_gen = -1
+    prev_reconcile_key = None
+    prev_hold_want = None
+    next_watch_sync = 0.0
+    next_fault_check = 0.0
     wrote = False
     quiet_since = None
     play = False
@@ -2092,9 +2228,15 @@ def main():
                 nxt = time.monotonic()
             else:
                 continue
+        graph_changed = g.gen != last_gen
         last_gen = g.gen
-        watch.sync()
-        hold_active = os.path.exists(SLEEP_HOLD) or os.path.exists(SELFCHECK_ACTIVE)
+        now = time.monotonic()
+        if woke_hold or not watch.active or now >= next_watch_sync:
+            watch.sync()
+            next_watch_sync = now + WATCH_SYNC_PERIOD
+        sleep_hold = os.path.exists(SLEEP_HOLD)
+        selfcheck_active = os.path.exists(SELFCHECK_ACTIVE)
+        hold_active = sleep_hold or selfcheck_active
         card.ensure()
         granted = card.granted()
         now = time.monotonic()
@@ -2119,26 +2261,39 @@ def main():
             wrote = write_report(report, links, carrier, wiring, amps, reported)
             if wrote:
                 last_report_key = report_key
-        s.reconcile(g, granted, play)
+        rkey = reconcile_key(granted, play, sleep_hold, selfcheck_active)
+        if graph_changed or rkey != prev_reconcile_key or s.pending or s.unlink_sent or s._reconcile_dirty:
+            s.reconcile(g, granted, play, sleep_hold=sleep_hold)
+            prev_reconcile_key = rkey
         # the hold stays linked while this or the last report said play=1,
         # so the supervisor reads play=0 (and gives the grant back as idle)
         # while the stage still beats
-        s.keep_hold(g, reported or s.reported_play or priming)
+        hold_want = reported or s.reported_play or priming
+        if graph_changed or hold_want != prev_hold_want or s.pending or s._hold_dirty:
+            s.keep_hold(g, hold_want)
+            prev_hold_want = hold_want
         s.reported_play = reported
-        s.pin_carrier_unity(g, now)
-        s.keep_voicing_volume(g, now)
-        s.keep_default_sink(g, now)
-        fault.step(now)
+        if graph_changed or s.pending or s._unity_dirty:
+            s.pin_carrier_unity(g, now)
+        if graph_changed or s.pending or (s.vs_id is not None and not s.vs_settled):
+            s.keep_voicing_volume(g, now)
+        if graph_changed or s.pending or s._ds_settled_gen != g.gen:
+            s.keep_default_sink(g, now)
+        if (
+            woke_hold
+            or not watch.active
+            or fault.proc is not None
+            or (fault.why is not None and fault.why not in fault.shown)
+            or now >= next_fault_check
+        ):
+            fault.step(now)
+            next_fault_check = now + WATCH_SYNC_PERIOD
         quiet = s.is_quiet(g, granted, reported, priming, amps, hold_active)
         if not quiet:
             quiet_since = None
             settled_quiet = False
-        if settled_quiet:
-            period = IDLE_PERIOD
-        elif quiet and not event_backed:
-            period = IDLE_PERIOD_FALLBACK
-        else:
-            period = PERIOD
+        steady_active = s.is_steady_active(g, granted, play, reported, priming, links, carrier, amps, hold_active)
+        period = loop_period(settled_quiet, quiet, event_backed, steady_active)
         nxt += period
         if nxt < time.monotonic():
             nxt = time.monotonic() + period
