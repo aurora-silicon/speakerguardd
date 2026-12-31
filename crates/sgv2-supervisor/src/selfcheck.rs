@@ -6,7 +6,7 @@
 //!
 //! ```text
 //! schema=1
-//! version=1
+//! version=4
 //! result=pass
 //! board=j316s
 //! kernel=7.3.0-aurora-sgv2k5
@@ -77,6 +77,11 @@ pub fn parse(text: &str) -> Result<Bind, String> {
         return Err(format!("schema {}", field("schema")?));
     }
     let num = |k: &str| field(k)?.parse::<usize>().map_err(|_| format!("{k} is not a number"));
+    // Earlier passes did not require the PCM rate to agree with its
+    // fraction. A service restart can see a bind before provisioning.
+    if field("result")? == "pass" && num("version")? < 4 {
+        return Err("self-check predates the PCM rate checks: run it again".into());
+    }
     // The operating volume itself is the machine's (the card's ceiling): a
     // record that names one is from a self-check that took it from
     // gate.json, and is checked again.
@@ -185,9 +190,16 @@ pub fn machine_for(board: &str, bind: &Bind) -> Result<&'static Machine, String>
 mod tests {
     use super::*;
 
-    const GOOD: &str = "schema=1\nversion=1\nresult=pass\nboard=j316s\nkernel=7.3.0-aurora-sgv2k5\n\
+    const GOOD: &str = "schema=1\nversion=4\nresult=pass\nboard=j316s\nkernel=7.3.0-aurora-sgv2k5\n\
         params_sha256=aa11\nwiring=0979c55ed5ddf377\ncard=AppleJ316\namps=6\nsense=12\nfamily=sn012776\n\
         key=j316\nmethod=derived\n";
+
+    #[test]
+    fn an_old_pass_does_not_prove_the_rate() {
+        for v in ["", "version=3", "version=unknown"] {
+            assert!(parse(&GOOD.replace("version=4", v).replace("\n\n", "\n")).is_err());
+        }
+    }
 
     #[test]
     fn a_passing_record_covers_exactly_its_board_kernel_and_blob() {

@@ -1274,7 +1274,7 @@ mod linux {
         if header.payload_crc == 0 {
             return refuse("payload CRC 0".into());
         }
-        if !(8_000..=192_000).contains(&header.sample_rate) {
+        if header.sample_rate != sgv2_core::QUALIFIED_SPEAKER_RATE {
             return refuse(format!("sample rate {}", header.sample_rate));
         }
         // The Mac's own filtering ahead of the unit: the plugin runs it and

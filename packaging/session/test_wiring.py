@@ -1387,6 +1387,17 @@ class NoHandMap(unittest.TestCase):
         fixture, _ = gen.machine("j616")
         self.assertEqual(dict(c, aid=w["aid"]), {key: value for key, value in fixture.items() if key not in gen.FIXTURE_DEVICES})
 
+    def test_unqualified_speaker_rates_refused_before_grant(self):
+        import argparse
+
+        for rate in (44100, 88200, 96000, 176400, 192000):
+            t = fx("j616")["tuning"]
+            t["tuning"]["selection"] = {"sample_rate": rate}
+            with self.subTest(rate=rate), mock.patch.object(wiring, "read_dt", return_value=fx("j616")["hw"]), \
+                    mock.patch.object(wiring, "tuning_dump", return_value=t), \
+                    self.assertRaisesRegex(wiring.Refused, "unqualified speaker rate"):
+                sgsc.derive_live(argparse.Namespace(tuning=[], tuning_cli="x"))
+
     def test_the_blob_header_names_its_rate(self):
         import tempfile
 
@@ -2151,6 +2162,10 @@ class SenseOpen(unittest.TestCase):
             ("S16_LE", "S32_LE"),
             ("channels: 12", "channels: 10"),
             ("48000 (48000/1)", "44100 (44100/1)"),
+            ("48000 (48000/1)", "48000 (44100/1)"),
+            ("48000 (48000/1)", "44100 (48000/1)"),
+            ("48000 (48000/1)", "48000 (0/0)"),
+            ("48000 (48000/1)", "48000 (0/1)"),
             ("period_size: 2730", "period_size: 0"),
             (good, "closed\n"),
         ):
@@ -2185,6 +2200,21 @@ class SenseOpen(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "ready for grant"):
                 st.start(3)
             proc.assert_called_once_with("/proc/asound/card3/pcm2c/sub0/hw_params")
+
+
+    def test_silent_playback_must_match_the_sense_rate(self):
+        for rate in ("", "0", "44100", "48000 (96000/1)"):
+            st = sgsc.Streams(None, "AppleJ413", 1, 2, 4, 48000)
+            with self.subTest(rate=rate), mock.patch.object(sgsc.subprocess, "Popen"), \
+                    mock.patch.object(sgsc.threading, "Thread"), mock.patch.object(sgsc, "Lease"), \
+                    mock.patch.object(st, "_owned", return_value=True), mock.patch.object(st, "_check_sense_params"), \
+                    mock.patch.object(st, "_play") as play, mock.patch.object(sgsc, "pcm_state", return_value="RUNNING"), \
+                    mock.patch.object(sgsc, "pcm_info", return_value={"rate": rate}) as info, \
+                    mock.patch.object(st, "_health"):
+                play.return_value.poll.return_value = None
+                with self.assertRaisesRegex(wiring.Refused, "playback PCM"):
+                    st.start(3)
+                info.assert_called_once_with(3, 1, "p", "hw_params")
 
 
 class StreamStop(unittest.TestCase):

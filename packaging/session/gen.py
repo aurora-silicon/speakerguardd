@@ -1556,6 +1556,8 @@ def generate_graph(state, pipewire_dir, wireplumber_dir, log=None):
         raise SystemExit("the self-check has not passed: nothing to generate")
     if not c:
         raise SystemExit("the self-check record has no machine description: run it again")
+    if c.get("rate") != wiring.QUALIFIED_SPEAKER_RATE or w.get("rate") != c["rate"]:
+        raise SystemExit("missing, conflicting or unqualified speaker rate: no graph")
     units = wiring.qualification(state, rec["board"], os.uname().release)
     qualification_policy(rec["board"], units)
     m = rec["key"]

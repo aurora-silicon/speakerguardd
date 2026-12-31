@@ -165,6 +165,33 @@ fn load_with(b: &Bundle, opts: Options) -> Result<Tuning, Error> {
 }
 
 #[test]
+fn only_the_selected_chain_needs_consistent_rate_selectors() {
+    use aurora_speaker_tuning::plist::{binary, Value};
+    let mut b = spid_bundle("e2e-rate-selectors", None);
+    let path = "DeviceDSPDatabase.plist";
+    let original = binary::parse(&b.files[path]).unwrap();
+    for (extra, valid) in [(r(48_000.0), true), (r(48_000.5), false), (i(44_100), false), (s("bad"), false)] {
+        let mut db = original.clone();
+        let mut props = &mut db;
+        for key in [AID, "Built-in Speaker", "48k - General - V7", "UnderlyingDeviceProperties"] {
+            let Value::Dict(d) = props else { panic!("no {key}") };
+            props = d.get_mut(key).unwrap();
+        }
+        let Value::Array(items) = props else { panic!("missing selectors") };
+        items.push(dict(vec![("Selector", s("nsrt")), ("Value", extra)]));
+        b.files.insert(path.into(), binary::write(&db));
+        assert!(load(&b, Some(65535)).0.is_ok());
+        let selected = load(&b, Some(7)).0;
+        if valid {
+            assert_eq!(selected.unwrap().selection.sample_rate, Some(48_000));
+        } else {
+            let Err(e) = selected else { panic!("bad rate selector accepted") };
+            assert!(e.to_string().contains("sample rate"), "{e}");
+        }
+    }
+}
+
+#[test]
 fn speaker_id_comes_from_the_manifest_then_the_device_tree() {
     // The installer's speaker ID selects the vendor strip.
     let b = spid_bundle("e2e-spid-manifest", Some(7));

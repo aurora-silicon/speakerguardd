@@ -46,6 +46,11 @@ pub use telemetry::{ChannelState, GlobalState, Telemetry};
 /// MacBook Pro), rounded up for headroom. Fixed so state is preallocated.
 pub const MAX_CHANNELS: usize = 8;
 
+/// The only sample rate qualified for live speaker protection. The compiler
+/// and both hosts check it against the supplied rate. Offline models can
+/// still be evaluated at other rates.
+pub const QUALIFIED_SPEAKER_RATE: u32 = 48_000;
+
 /// Attenuation applied when the unit cannot protect from valid parameters:
 /// missing or invalid essential parameters, a channel-count mismatch, or a
 /// metering failure. This is the spp3 behaviour; lsm2's is TODO(SPEC).

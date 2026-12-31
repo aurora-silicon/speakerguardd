@@ -84,7 +84,7 @@ use crate::names::{SCOPE_GLOBAL, SCOPE_PART};
 use crate::strip::PropValue;
 use crate::tuning::{Tuning, UnitKind};
 use sgv2_core::blob::{build_for, machine_field, Pod, MACHINE_LEN};
-use sgv2_core::{atsp, lsm2, spp3, MAX_CHANNELS};
+use sgv2_core::{atsp, lsm2, spp3, MAX_CHANNELS, QUALIFIED_SPEAKER_RATE};
 
 /// `Thermal State Override` (spp3 property 64007) value of the cold start
 /// state the specification defines (zero rises over ambient).
@@ -243,13 +243,27 @@ fn bad(message: impl Into<String>) -> Error {
 }
 
 fn sample_rate(t: &Tuning) -> Result<u32> {
-    let from_db = t.selection.sample_rate.and_then(|r| u32::try_from(r).ok());
-    let from_fs = t.selection.substitutions.get("fs").and_then(|v| v.parse::<u32>().ok());
-    match (from_db, from_fs) {
-        (Some(a), Some(b)) if a != b => Err(bad(format!("database sample rate {a} disagrees with fs {b}"))),
-        (Some(a), _) | (None, Some(a)) if a > 0 => Ok(a),
-        _ => Err(bad("the sample rate is unknown (no DSP database in the bundle)")),
+    // One source suffices, but a malformed value must not look absent.
+    let from_db = t
+        .selection
+        .sample_rate
+        .map(|r| u32::try_from(r).map_err(|_| bad("invalid database sample rate")))
+        .transpose()?;
+    let from_fs = t
+        .selection
+        .substitutions
+        .get("fs")
+        .map(|v| v.parse::<u32>().map_err(|_| bad("invalid graph sample rate")))
+        .transpose()?;
+    let rate = match (from_db, from_fs) {
+        (Some(a), Some(b)) if a != b => return Err(bad(format!("database sample rate {a} disagrees with fs {b}"))),
+        (Some(a), _) | (None, Some(a)) => a,
+        (None, None) => return Err(bad("the sample rate is unknown (no DSP database in the bundle)")),
+    };
+    if rate != QUALIFIED_SPEAKER_RATE {
+        return Err(bad(format!("sample rate {rate} Hz is not qualified for speaker protection")));
     }
+    Ok(rate)
 }
 
 fn channels(t: &Tuning) -> Result<usize> {

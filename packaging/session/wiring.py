@@ -1257,6 +1257,11 @@ def roles(dump):
     return result
 
 
+# Only this speaker operating rate has been qualified. Never use it as
+# a default for a missing rate or to rewrite a different tuning.
+QUALIFIED_SPEAKER_RATE = 48000
+
+
 def tuning_rate(dump):
     """The speaker graph's sample rate: the tuning's own, as the reader
     selected it (the DSP database's rate and the graph's `fs`), which is
