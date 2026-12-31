@@ -3329,6 +3329,14 @@ class Gate(Base):
                 saved = f.read()
             with open(self.p.report) as f:
                 prov_saved = f.read()
+            for machine, wiring_rate in ((48000, None), (None, 48000), (48000, 44100), (96000, 96000)):
+                report = json.loads(saved)
+                report["machine"]["rate"] = machine
+                report["wiring"]["rate"] = wiring_rate
+                with open(record, "w") as f:
+                    json.dump(report, f)
+                with self.assertRaisesRegex(SystemExit, "speaker rate"):
+                    sc.cmd_generate(args)
             report = json.loads(saved)
             report["machine"]["speaker_dev"] = 8
             with open(record, "w") as f:

@@ -8,7 +8,6 @@ use crate::tuning::Stage;
 use sgv2_core::voicing::cdelay::{Params, MAX_DELAY_FRAMES};
 use sgv2_core::MAX_CHANNELS;
 
-const RATE: f64 = 48_000.0;
 const PARAM_SLOTS: usize = 8;
 const PART_SLOTS: usize = 32;
 
@@ -16,16 +15,15 @@ fn bad(stage: &Stage, message: impl Into<String>) -> Error {
     Error::format(&stage.name, message)
 }
 
-/// Compiles the public millisecond controls to the whole-frame delays the
-/// installed unit renders.  Only the 48 kHz profile used by the speaker
-/// graphs is admitted.
+/// Compiles the public millisecond controls to whole-frame delays for any
+/// proved speaker sample rate (44.1, 48, 88.2, 96 kHz).
 pub fn compile(stage: &Stage, fs: f64, diags: &mut Diagnostics) -> Result<Option<Params>> {
     if stage.bypass {
         diags.info("cdelay-bypassed", &stage.name, "strip bypass is sample-exact identity; box omitted");
         return Ok(None);
     }
-    if fs != RATE {
-        return Err(Error::range(&stage.name, "sample rate", format!("is {fs}, only {RATE} Hz is specified")));
+    if !fs.is_finite() || fs.fract() != 0.0 || !sgv2_core::is_proved_speaker_rate(fs as u32) {
+        return Err(Error::range(&stage.name, "sample rate", format!("is {fs}, not a proved speaker rate")));
     }
     let channels = stage.channels.ok_or_else(|| Error::missing(&stage.name, "channel count"))? as usize;
     if !(1..=MAX_CHANNELS).contains(&channels) {
@@ -47,7 +45,7 @@ pub fn compile(stage: &Stage, fs: f64, diags: &mut Diagnostics) -> Result<Option
         if slot >= channels {
             continue;
         }
-        let frames = (ms * RATE / 1000.0).round() as usize;
+        let frames = (ms * fs / 1000.0).round() as usize;
         if frames > MAX_DELAY_FRAMES {
             return Err(Error::range(&stage.name, &format!("delay parameter {slot}"), "exceeds the frame bound"));
         }
@@ -71,6 +69,8 @@ mod tests {
     use super::*;
     use crate::aupreset::{ParamSection, ParamState, UnitId};
     use crate::fourcc::FourCc;
+
+    const RATE: f64 = 48_000.0;
 
     fn stage(bypass: bool, values: [f32; PARAM_SLOTS]) -> Stage {
         let mut sections = vec![ParamSection {
@@ -118,7 +118,10 @@ mod tests {
     fn bypass_omits_box_and_unknown_rates_refuse() {
         let values = [4.3, 4.3, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
         assert_eq!(compile(&stage(true, values), RATE, &mut Diagnostics::default()).unwrap(), None);
-        assert!(compile(&stage(false, values), 96_000.0, &mut Diagnostics::default()).is_err());
+        // Proved rates scale frame counts proportionally; unproved rates stay refused.
+        let p96 = compile(&stage(false, values), 96_000.0, &mut Diagnostics::default()).unwrap().unwrap();
+        assert_eq!(&p96.delay_frames[..2], &[413, 413]);
+        assert!(compile(&stage(false, values), 192_000.0, &mut Diagnostics::default()).is_err());
         let mut bad = values;
         bad[2] = 1.0;
         let base = compile(&stage(false, values), RATE, &mut Diagnostics::default()).unwrap();

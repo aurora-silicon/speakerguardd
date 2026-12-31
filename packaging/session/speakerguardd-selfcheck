@@ -143,7 +143,8 @@ import wiring  # noqa: E402
 # 2: the record carries the derived machine description (report "machine").
 # 3: the description carries speaker_irq (the speaker sink's period-interrupt
 # scheduling, wiring.TRANSPORTS): records of 2 are checked again.
-VERSION = 3
+# 4: require consistent PCM rates on both sides of the silent switch test.
+VERSION = 4
 STATE = "/var/lib/speakerguardd"
 MARKER = "/run/speakerguardd-selfcheck/active"
 # The switch test is pending: written by `run --defer` (before login),
@@ -544,13 +545,15 @@ def idle_too_loud(st):
 def _rate_is(field, rate):
     """hw_params' "rate: R (NUM/DEN)" names `rate`. Some kernels print R as 0
     while NUM/DEN carries the applied rate (7.3.0-aurora on J413 prints
-    "0 (48000/1)"), so either form counts; anything else does not."""
+    "0 (48000/1)"). A nonzero R must agree with the fraction if present."""
     m = re.fullmatch(r"(\d+)(?: \((\d+)/(\d+)\))?", field.strip())
-    if not m:
+    if not m or rate <= 0:
         return False
-    if int(m.group(1)) == rate:
-        return True
-    return m.group(2) is not None and int(m.group(3)) > 0 and int(m.group(2)) == rate * int(m.group(3))
+    nominal = int(m.group(1))
+    if m.group(2) is None:
+        return nominal == rate
+    den = int(m.group(3))
+    return nominal in (0, rate) and den > 0 and int(m.group(2)) == rate * den
 
 
 class Streams:
@@ -708,6 +711,9 @@ class Streams:
                     break
                 time.sleep(0.01)
             if self._ours():
+                params = pcm_info(idx, self.spk, "p", "hw_params")
+                if not _rate_is(params.get("rate", ""), self.rate):
+                    raise wiring.Refused(f"playback PCM does not confirm {self.rate} Hz: {params}")
                 self.fmt = fmt
                 break
             if self.play.poll() is None and pcm_state(idx, self.spk, "p") == "RUNNING":
@@ -1090,6 +1096,8 @@ def derive_live(args):
     dump = wiring.tuning_dump(args.tuning, args.tuning_cli, strict=True)
     units = wiring.roles(dump)["channels"]
     w = wiring.derive(hw, dump)
+    if w["rate"] != wiring.QUALIFIED_SPEAKER_RATE:
+        raise wiring.Refused(f"unqualified speaker rate {w['rate']} Hz")
     w["method"] = method_of(w)
     desc = wiring.describe(hw, w)
     return hw, w, desc, wiring.role_errors(w, units)

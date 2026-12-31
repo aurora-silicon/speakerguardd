@@ -55,9 +55,23 @@ import wiring  # noqa: E402
 HERE = os.path.dirname(os.path.abspath(__file__))
 PKG = os.path.dirname(HERE)
 QUANTUM = 512
+PROVED_SPEAKER_RATES = (44100, 48000, 88200, 96000)
+BASELINE_SPEAKER_RATE = 48000
 PROTECT_INPUT = "alsa_output.platform-sound.RawSpeakers"
 SPEAKER_LOOP_NAME = "sgv2-speakers"
 SPEAKER_LOOP_CLASS = "sgv2.speakers"
+
+
+def quantum_for_rate(rate):
+    """Speaker graph quantum in frames, preserving the ~10.7-11.6 ms period
+    across 1x (44.1/48 kHz -> 512) and 2x (88.2/96 kHz -> 1024) rates."""
+    return QUANTUM * 2 if rate > BASELINE_SPEAKER_RATE else QUANTUM
+
+
+def headroom_for_rate(headroom, rate):
+    """Scale ALSA follower/driver headroom in frames so wall-clock jitter
+    margin is preserved at 2x rates (88.2/96 kHz) and unchanged at 48 kHz."""
+    return headroom * 2 if rate > BASELINE_SPEAKER_RATE else headroom
 
 
 # Where gate.json is: beside this file in the source tree, else where every
@@ -344,6 +358,7 @@ def voicing_conf(m, c, w, spatial=False):
     if spatial_variant(c):
         condition = f"\n       condition = [ {{ {spatial_property(m)} = {'true' if spatial else '!true'} }} ]"
     links_line = f"\n               links = [{links} ]" if links else ""
+    q = quantum_for_rate(c["rate"])
     return f"""
     {{ name = libpipewire-module-filter-chain
        flags = [ nofail ]{condition}
@@ -382,10 +397,10 @@ def voicing_conf(m, c, w, spatial=False):
                # And at the speaker PCM's quantum: before the grant this
                # chain runs on another driver, whose quantum a client's
                # latency sets (pw-cat asks 100 ms, clamped to 2048 frames).
-               # When the amps' sink takes over at {QUANTUM}, the buffer
-               # already queued at 2048 is cut to its first {QUANTUM} frames
+               # When the amps' sink takes over at {q}, the buffer
+               # already queued at 2048 is cut to its first {q} frames
                # and the rest (32 ms) of the opening is dropped (#417).
-               node.force-quantum = {QUANTUM}
+               node.force-quantum = {q}
                audio.channels = {channels}
                audio.position = {positions}
                # PipeWire's filter-graph omits softMute/softVolumes when a Props
@@ -536,6 +551,9 @@ def pipewire_conf(m, c, w, source=None, voicing_pre=None):
     # or skips frames, shifting it against the program) when its delay is off
     # target by more than max((quantum + headroom) / 2, 256) frames, so the
     # headroom sets how late a graph cycle may run before the sense shifts.
+    q = quantum_for_rate(c["rate"])
+    spk_headroom = headroom_for_rate(c["speaker_headroom"], c["rate"])
+    sense_headroom = headroom_for_rate(c["sense_headroom"], c["rate"])
     if sense:
         sense_obj = f"""
     {{   factory = adapter
@@ -552,8 +570,8 @@ def pipewire_conf(m, c, w, source=None, voicing_pre=None):
             audio.rate             = {c['rate']}
             audio.channels         = {sense_pcm}
             audio.position         = {aux(sense_pcm)}
-            api.alsa.period-size   = {QUANTUM}
-            api.alsa.headroom      = {c['sense_headroom']}{sense_batch}
+            api.alsa.period-size   = {q}
+            api.alsa.headroom      = {sense_headroom}{sense_batch}
             node.group             = "{n['group']}"
             node.loop.name         = "{SPEAKER_LOOP_NAME}"
             node.loop.class        = "{SPEAKER_LOOP_CLASS}"
@@ -615,12 +633,12 @@ context.objects = [
             audio.rate             = {c['rate']}
             audio.channels         = {speaker_pcm}
             audio.position         = {aux(speaker_pcm)}
-            api.alsa.period-size   = {QUANTUM}
-            api.alsa.headroom      = {c['speaker_headroom']}{speaker_irq}
+            api.alsa.period-size   = {q}
+            api.alsa.headroom      = {spk_headroom}{speaker_irq}
             node.group             = "{n['group']}"
             node.loop.name         = "{SPEAKER_LOOP_NAME}"
             node.loop.class        = "{SPEAKER_LOOP_CLASS}"
-            node.force-quantum     = {QUANTUM}
+            node.force-quantum     = {q}
             node.lock-quantum      = true
             # The PCM runs at audio.rate only and resampling is off. A
             # node's allowed rates do not hold the graph rate: a driver that
@@ -654,7 +672,7 @@ context.objects = [
             # No device, outside the amps' group, acting as the priority-0
             # timer driver for {n['pregrant_group']} while the amps are
             # unlinked (pre-grant and post-withdrawal hold). Keeps the speaker
-            # chain's forced {QUANTUM}-frame quantum off unrelated hardware
+            # chain's forced {q}-frame quantum off unrelated hardware
             # drivers such as the built-in microphone array (#431) without
             # waking the amps before the grant, and avoids support.node.driver's
             # upstream withdrawal catch-up burst (stale last_time when yielding
@@ -665,7 +683,7 @@ context.objects = [
             audio.rate             = {c['rate']}
             node.force-rate        = {c['rate']}
             # at the amps' quantum from the first frame (see the voicing sink)
-            node.force-quantum     = {QUANTUM}
+            node.force-quantum     = {q}
             node.lock-quantum      = true
             audio.channels         = {amps}
             audio.position         = {aux(amps)}
@@ -709,7 +727,7 @@ context.modules = [
                 audio.rate         = {c['rate']}
                 node.force-rate    = {c['rate']}
                 # at the amps' quantum from the first frame (see the voicing sink)
-                node.force-quantum = {QUANTUM}
+                node.force-quantum = {q}
                 audio.channels     = {amps + sense}
                 audio.position     = {aux(amps + sense)}
                 priority.session   = 0
@@ -1546,9 +1564,11 @@ def selfcheck_record_matches(report, bind):
                for k in wiring.SPEAKER_ENDPOINT_FIELDS)
 
 
-def generate_graph(state, pipewire_dir, wireplumber_dir, log=None):
+def generate_graph(state, pipewire_dir, wireplumber_dir, log=None, rate=None):
     """Generate the PipeWire and WirePlumber speaker graph files from a
-    passing, bound self-check record."""
+    passing, bound self-check record. If `rate` is given, it must be a proved
+    speaker rate bound in selfcheck.bind (`params_sha256` for 48000 Hz, else
+    `params_sha256_<rate>`)."""
     with open(os.path.join(state, "selfcheck.json")) as f:
         report = json.load(f)
     rec, w, c = report["record"], report["wiring"], report.get("machine")
@@ -1556,10 +1576,19 @@ def generate_graph(state, pipewire_dir, wireplumber_dir, log=None):
         raise SystemExit("the self-check has not passed: nothing to generate")
     if not c:
         raise SystemExit("the self-check record has no machine description: run it again")
+    if c.get("rate") != wiring.QUALIFIED_SPEAKER_RATE or w.get("rate") != c["rate"]:
+        raise SystemExit("missing, conflicting or unqualified speaker rate: no graph")
     units = wiring.qualification(state, rec["board"], os.uname().release)
     qualification_policy(rec["board"], units)
     m = rec["key"]
     c = dict(c, board=rec["board"], aid=w.get("aid"))
+    bind = _read_bind(os.path.join(state, "selfcheck.bind"))
+    if rate is not None:
+        if rate not in PROVED_SPEAKER_RATES:
+            raise SystemExit(f"sample rate {rate} Hz has no simulation proof")
+        if rate != BASELINE_SPEAKER_RATE and not bind.get(f"params_sha256_{rate}"):
+            raise SystemExit(f"the self-check did not bind sample rate {rate} Hz: run it again")
+        c["rate"] = rate
     enabled = runtime_voicing_enabled(rec["board"])
     bind_path = os.path.join(state, "provision.bind")
     bound_mode = False
@@ -1578,7 +1607,7 @@ def generate_graph(state, pipewire_dir, wireplumber_dir, log=None):
     for field in wiring.SPEAKER_ENDPOINT_FIELDS:
         if field not in c or field not in provisioned or c[field] != provisioned[field]:
             raise SystemExit(f"{field} changed between provisioning and self-check: run both again")
-    if not selfcheck_record_matches(report, _read_bind(os.path.join(state, "selfcheck.bind"))):
+    if not selfcheck_record_matches(report, bind):
         raise SystemExit("the self-check report and binding disagree: run it again")
     if type(c["speaker_dev"]) is not int or (c["sense"] and type(c["sense_dev"]) is not int):
         raise SystemExit("the self-check record does not identify the required speaker PCMs: run it again")

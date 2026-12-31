@@ -6,7 +6,7 @@
 //!
 //! ```text
 //! schema=1
-//! version=1
+//! version=4
 //! result=pass
 //! board=j316s
 //! kernel=7.3.0-aurora-sgv2k5
@@ -42,6 +42,9 @@ pub struct Bind {
     pub board: String,
     pub kernel: String,
     pub params_sha256: String,
+    /// Optional per-rate parameter blob SHA-256 bindings (`params_sha256_<rate>`)
+    /// for proved non-48 kHz rates (`44100`, `88200`, `96000`).
+    pub rate_params_sha256: std::collections::BTreeMap<u32, String>,
     /// The wiring hash (16 hex digits) as a number.
     pub wiring: u64,
     pub card: String,
@@ -77,6 +80,11 @@ pub fn parse(text: &str) -> Result<Bind, String> {
         return Err(format!("schema {}", field("schema")?));
     }
     let num = |k: &str| field(k)?.parse::<usize>().map_err(|_| format!("{k} is not a number"));
+    // Earlier passes did not require the PCM rate to agree with its
+    // fraction. A service restart can see a bind before provisioning.
+    if field("result")? == "pass" && num("version")? < 4 {
+        return Err("self-check predates the PCM rate checks: run it again".into());
+    }
     // The operating volume itself is the machine's (the card's ceiling): a
     // record that names one is from a self-check that took it from
     // gate.json, and is checked again.
@@ -92,11 +100,25 @@ pub fn parse(text: &str) -> Result<Bind, String> {
             _ => return Err(format!("volume_cap_cdb {v:?} is not a volume from -4000 to 0 cdB")),
         },
     };
+    let mut rate_params_sha256 = std::collections::BTreeMap::new();
+    for (&k, &v) in &get {
+        if let Some(suffix) = k.strip_prefix("params_sha256_") {
+            let rate = suffix.parse::<u32>().map_err(|_| format!("{k}: invalid sample rate"))?;
+            if !sgv2_core::is_proved_speaker_rate(rate) || rate == sgv2_core::QUALIFIED_SPEAKER_RATE {
+                return Err(format!("{k}: unsupported rate {rate}"));
+            }
+            if v.is_empty() {
+                return Err(format!("{k}: empty hash"));
+            }
+            rate_params_sha256.insert(rate, v.to_string());
+        }
+    }
     Ok(Bind {
         result: field("result")?,
         board: field("board")?,
         kernel: field("kernel")?,
         params_sha256: field("params_sha256")?,
+        rate_params_sha256,
         wiring: parse_wiring(&field("wiring")?).ok_or("the wiring is not 16 hex digits")?,
         card: field("card")?,
         amps: num("amps")?,
@@ -107,6 +129,45 @@ pub fn parse(text: &str) -> Result<Bind, String> {
         volume_cap_cdb,
         reason: get.get("reason").map(|s| s.to_string()),
     })
+}
+
+/// Whether `bind` covers exactly this Mac, kernel, sample rate and blob.
+/// 48 kHz uses `params_sha256`; any other proved rate requires an explicit
+/// `params_sha256_<rate>` entry in `selfcheck.bind`. Unproved rates are
+/// refused fail-closed.
+pub fn covers_rate(bind: &Bind, board: &str, kernel: &str, rate: u32, params_sha256: &str) -> Result<(), String> {
+    if !sgv2_core::is_proved_speaker_rate(rate) {
+        return Err(format!("sample rate {rate} Hz has no simulation proof"));
+    }
+    if rate == sgv2_core::QUALIFIED_SPEAKER_RATE {
+        return covers(bind, board, kernel, params_sha256);
+    }
+    if bind.result != "pass" {
+        return Err(format!(
+            "the self-check failed on {} ({}): {}",
+            bind.board,
+            bind.kernel,
+            bind.reason.as_deref().unwrap_or("no reason recorded")
+        ));
+    }
+    if bind.board != board {
+        return Err(format!("the self-check ran on {}, this Mac is {board}", bind.board));
+    }
+    if bind.kernel != kernel {
+        return Err(format!("the self-check ran on kernel {}, this is {kernel}: run it again", bind.kernel));
+    }
+    let Some(expected) = bind.rate_params_sha256.get(&rate) else {
+        return Err(format!("the self-check did not bind sample rate {rate} Hz: run it again"));
+    };
+    if expected != params_sha256 {
+        let short = |s: &str| s.chars().take(12).collect::<String>();
+        return Err(format!(
+            "the self-check bound {rate} Hz parameters {}, these are {}: run it again",
+            short(expected),
+            short(params_sha256)
+        ));
+    }
+    Ok(())
 }
 
 /// Whether `bind` covers exactly this Mac, kernel and blob. `Err` says why
@@ -185,9 +246,16 @@ pub fn machine_for(board: &str, bind: &Bind) -> Result<&'static Machine, String>
 mod tests {
     use super::*;
 
-    const GOOD: &str = "schema=1\nversion=1\nresult=pass\nboard=j316s\nkernel=7.3.0-aurora-sgv2k5\n\
+    const GOOD: &str = "schema=1\nversion=4\nresult=pass\nboard=j316s\nkernel=7.3.0-aurora-sgv2k5\n\
         params_sha256=aa11\nwiring=0979c55ed5ddf377\ncard=AppleJ316\namps=6\nsense=12\nfamily=sn012776\n\
         key=j316\nmethod=derived\n";
+
+    #[test]
+    fn an_old_pass_does_not_prove_the_rate() {
+        for v in ["", "version=3", "version=unknown"] {
+            assert!(parse(&GOOD.replace("version=4", v).replace("\n\n", "\n")).is_err());
+        }
+    }
 
     #[test]
     fn a_passing_record_covers_exactly_its_board_kernel_and_blob() {
@@ -232,6 +300,31 @@ mod tests {
         for v in ["-1600", "0"] {
             assert!(parse(&format!("{GOOD}volume_cdb={v}\n")).is_err(), "{v:?}");
         }
+    }
+
+    #[test]
+    fn per_rate_bindings_are_checked_and_fail_closed() {
+        let t = format!("{GOOD}params_sha256_44100=cc33\nparams_sha256_96000=dd44\n");
+        let b = parse(&t).unwrap();
+        assert_eq!(covers_rate(&b, "j316s", "7.3.0-aurora-sgv2k5", 48_000, "aa11"), Ok(()));
+        assert_eq!(covers_rate(&b, "j316s", "7.3.0-aurora-sgv2k5", 44_100, "cc33"), Ok(()));
+        assert_eq!(covers_rate(&b, "j316s", "7.3.0-aurora-sgv2k5", 96_000, "dd44"), Ok(()));
+        // unbound proved rate refuses fail-closed
+        assert!(covers_rate(&b, "j316s", "7.3.0-aurora-sgv2k5", 88_200, "ee55")
+            .unwrap_err()
+            .contains("did not bind sample rate 88200"));
+        // hash mismatch refuses
+        assert!(covers_rate(&b, "j316s", "7.3.0-aurora-sgv2k5", 44_100, "aa11")
+            .unwrap_err()
+            .contains("bound 44100 Hz parameters"));
+        // unproved rate refuses
+        assert!(covers_rate(&b, "j316s", "7.3.0-aurora-sgv2k5", 192_000, "ff66")
+            .unwrap_err()
+            .contains("no simulation proof"));
+        // invalid rate key in bind file refuses parse
+        assert!(parse(&format!("{GOOD}params_sha256_192000=ff66\n")).is_err());
+        assert!(parse(&format!("{GOOD}params_sha256_48000=aa11\n")).is_err());
+        assert!(parse(&format!("{GOOD}params_sha256_44100=\n")).is_err());
     }
 
     #[test]

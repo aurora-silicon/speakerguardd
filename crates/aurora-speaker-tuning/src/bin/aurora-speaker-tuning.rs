@@ -611,11 +611,12 @@ fn main() {
                     (None, _) => Machine::from_device_tree(dt),
                 };
                 let provenance = if a.development { Provenance::AllowUnverified } else { Provenance::Verified };
+                let target_rate = Some(a.rate);
                 match m.and_then(|m| {
                     if a.voicing_pre {
-                        compile::compile_voicing_with(&t, &m, provenance, &mut diags)
+                        compile::compile_voicing_at_rate(&t, &m, provenance, target_rate, &mut diags)
                     } else {
-                        compile::compile_opts(&t, &m, provenance, a.prestage, &mut diags)
+                        compile::compile_opts_at_rate(&t, &m, provenance, a.prestage, target_rate, &mut diags)
                     }
                 }) {
                     Ok(c) => {

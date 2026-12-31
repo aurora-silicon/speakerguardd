@@ -338,23 +338,24 @@ struct VelocityBiquad {
 
 #[cfg(not(feature = "lowflow-conservative"))]
 impl VelocityBiquad {
-    fn from_analog(mut c: [f32; 5]) -> Self {
-        // Unprewarped bilinear transform at the fixed 48 kHz model rate.
+    fn from_analog(mut c: [f32; 5], fs: f64) -> Self {
+        // Unprewarped bilinear transform at the stream sample rate `fs`
+        // (bit-exact with 2 * 48_000 at 48 kHz).
         // Intermediates are double precision and coefficient words are
         // rounded back to float before use.
-        const K: f64 = 2.0 * 48_000.0;
+        let k = 2.0 * fs;
         let b0 = f64::from(c[0]);
         let b1 = f64::from(c[1]);
         let b2 = f64::from(c[2]);
         let a1 = f64::from(c[3]);
         let a2 = f64::from(c[4]);
-        let k2 = K * K;
-        let d = k2 + a1 * K + a2;
-        c[0] = ((b0 * k2 + b1 * K + b2) / d) as f32;
+        let k2 = k * k;
+        let d = k2 + a1 * k + a2;
+        c[0] = ((b0 * k2 + b1 * k + b2) / d) as f32;
         c[1] = ((-2.0 * b0 * k2 + 2.0 * b2) / d) as f32;
-        c[2] = ((b0 * k2 - b1 * K + b2) / d) as f32;
+        c[2] = ((b0 * k2 - b1 * k + b2) / d) as f32;
         c[3] = ((-2.0 * k2 + 2.0 * a2) / d) as f32;
-        c[4] = ((k2 - a1 * K + a2) / d) as f32;
+        c[4] = ((k2 - a1 * k + a2) / d) as f32;
         Self { b0: c[0], b1: c[1], b2: c[2], a1: c[3], a2: c[4], z1: 0.0, z2: 0.0 }
     }
 
@@ -377,7 +378,7 @@ impl VelocityBiquad {
 
 #[cfg(not(feature = "lowflow-conservative"))]
 impl VelocityCascade {
-    fn new(model: &Model) -> Self {
+    fn new(model: &Model, fs: f64) -> Self {
         // Preserve the binary's float32 construction order.  Let Zc and Zp
         // be the cone and port mechanical impedances and e = Bl^2/Reb.  The
         // shared-current transfer is
@@ -406,8 +407,8 @@ impl VelocityCascade {
         // first; section ordering matters once each section rounds its state.
         poles.sort_by(|a, b| b.1.total_cmp(&a.1));
         let gain = numerator[0] / denominator[0];
-        let first = VelocityBiquad::from_analog([1.0, zero_b, zero_c, poles[0].0 as f32, poles[0].1 as f32]);
-        let second = VelocityBiquad::from_analog([0.0, gain, 0.0, poles[1].0 as f32, poles[1].1 as f32]);
+        let first = VelocityBiquad::from_analog([1.0, zero_b, zero_c, poles[0].0 as f32, poles[0].1 as f32], fs);
+        let second = VelocityBiquad::from_analog([0.0, gain, 0.0, poles[1].0 as f32, poles[1].1 as f32], fs);
         Self { input_gain: model.analog_gain as f32, sections: [first, second] }
     }
 
@@ -1310,17 +1311,17 @@ impl MaskDetector {
             *value /= norm;
         }
         let fft = FftPlan::new(n);
-        let pressure_magnitude = response_magnitude(&model.pressure_response, n, 1.0, &fft);
-        let tweeter_magnitude = response_magnitude(&model.tweeter_response, n, model.tweeter_gain, &fft);
-        let boundaries = mask_boundaries(n);
+        let pressure_magnitude = response_magnitude_at(&model.pressure_response, n, 1.0, fs, &fft);
+        let tweeter_magnitude = response_magnitude_at(&model.tweeter_response, n, model.tweeter_gain, fs, &fft);
+        let boundaries = mask_boundaries(n, fs);
         let lower_hz = |band: usize| {
             if band == 0 {
                 0.0
             } else {
-                boundaries[band - 1] as f64 * MASK_REFERENCE_FS / n as f64
+                boundaries[band - 1] as f64 * fs / n as f64
             }
         };
-        let upper_hz = |band: usize| boundaries[band] as f64 * MASK_REFERENCE_FS / n as f64;
+        let upper_hz = |band: usize| boundaries[band] as f64 * fs / n as f64;
         let closest = |hz: f64, edge: &dyn Fn(usize) -> f64| {
             (0..MASK_BANDS).min_by(|a, b| (edge(*a) - hz).abs().total_cmp(&(edge(*b) - hz).abs())).unwrap_or(0)
         };
@@ -1619,10 +1620,35 @@ fn response_magnitude(taps: &[f64], n: usize, gain: f64, fft: &FftPlan) -> Box<[
 }
 
 #[cfg(not(feature = "lowflow-conservative"))]
-fn mask_boundaries(n: usize) -> [usize; MASK_BANDS] {
+fn response_magnitude_at(ir: &[f64], n: usize, gain: f64, fs: f64, fft: &FftPlan) -> Box<[f64]> {
+    if fs == MASK_REFERENCE_FS {
+        return response_magnitude(ir, n, gain, fft);
+    }
+    let ref_n = RESPONSE_TAPS.max(n).next_power_of_two();
+    let ref_fft = FftPlan::new(ref_n);
+    let ref_mag = response_magnitude(ir, ref_n, gain, &ref_fft);
+    let ref_bins = ref_n / 2;
+    let mut out = vec![0.0; n / 2 + 1];
+    for (k, slot) in out.iter_mut().enumerate() {
+        let hz = k as f64 * fs / n as f64;
+        if hz >= MASK_REFERENCE_FS * 0.5 {
+            *slot = 0.0;
+            continue;
+        }
+        let pos = hz * ref_n as f64 / MASK_REFERENCE_FS;
+        let lo = (libm::floor(pos) as usize).min(ref_bins);
+        let hi = (lo + 1).min(ref_bins);
+        let frac = (pos - lo as f64).clamp(0.0, 1.0);
+        *slot = ref_mag[lo] + frac * (ref_mag[hi] - ref_mag[lo]);
+    }
+    out.into_boxed_slice()
+}
+
+#[cfg(not(feature = "lowflow-conservative"))]
+fn mask_boundaries(n: usize, fs: f64) -> [usize; MASK_BANDS] {
     let mut centres = [0.0; MASK_BANDS];
     for (index, centre) in centres.iter_mut().enumerate() {
-        *centre = bark_hz(index as f64 * 0.25) * n as f64 / MASK_REFERENCE_FS;
+        *centre = bark_hz(index as f64 * 0.25) * n as f64 / fs;
     }
     let mut cumulative = [0; MASK_BANDS];
     cumulative[0] = (libm::round(centres[0]) as usize).max(1);
@@ -1931,7 +1957,7 @@ impl Run {
                     force,
                 ),
                 #[cfg(not(feature = "lowflow-conservative"))]
-                velocity: VelocityCascade::new(m),
+                velocity: VelocityCascade::new(m, fs),
                 #[cfg(feature = "lowflow-conservative")]
                 pressure_taps: m.pressure_response.to_vec().into_boxed_slice(),
                 #[cfg(feature = "lowflow-conservative")]
@@ -2700,7 +2726,7 @@ mod tests {
             assert!((actual - expected).abs() < 1.0e-9);
         }
         let model = synthetic().models[0];
-        let mut velocity = VelocityCascade::new(&model);
+        let mut velocity = VelocityCascade::new(&model, MASK_REFERENCE_FS);
         assert!(velocity.sections.iter().all(|section| {
             [section.b0, section.b1, section.b2, section.a1, section.a2].iter().all(|value| value.is_finite())
                 && section.a2.abs() < 1.0
@@ -2714,7 +2740,7 @@ mod tests {
     #[cfg(not(feature = "lowflow-conservative"))]
     #[test]
     fn mask_grid_has_the_recovered_384_point_boundaries() {
-        let boundaries = mask_boundaries(384);
+        let boundaries = mask_boundaries(384, MASK_REFERENCE_FS);
         for (index, boundary) in boundaries[..MASK_DIRECT_BANDS].iter().enumerate() {
             assert_eq!(*boundary, index + 1);
         }
@@ -2745,7 +2771,7 @@ mod tests {
     #[test]
     fn mask_low_lane_is_the_velocity_filter_output() {
         let p = synthetic();
-        let mut expected_filter = VelocityCascade::new(&p.models[0]);
+        let mut expected_filter = VelocityCascade::new(&p.models[0], MASK_REFERENCE_FS);
         let expected = expected_filter.run(0.7);
         let mut run = Run::new(&p, 48_000.0, 4);
         let mut b = [vec![0.7], vec![0.0], vec![0.0], vec![0.0]];

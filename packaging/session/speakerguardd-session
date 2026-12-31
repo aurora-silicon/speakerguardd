@@ -150,6 +150,12 @@ SELFCHECK_ACTIVE = "/run/speakerguardd-selfcheck/active"
 # and the sense are unlinked and suspended (their PCMs close) before the
 # supervisor stops, and stay so until the resume clears it.
 SLEEP_HOLD = "/run/speakerguardd-sleep/hold"
+# During a speaker sample-rate switch, the rate-switch coordinator sets this
+# hold: amps and sense unlink and suspend, PCMs close, and the protect stage
+# pauses cleanly while the parameter blob and PipeWire graph swap to the new
+# rate, staying held until the new rate's supervisor is bound (or rolled back
+# to 48 kHz).
+SWITCH_HOLD = "/run/speakerguardd-switch/hold"
 # The supervisor's latched amp fault (/run/speakerguardd/<uid>/fault): the
 # speakers stay off until a restart, and the user is told so once per fault.
 FAULT_TITLE = "Speakers turned off"
@@ -571,7 +577,7 @@ class Card:
             if e.errno in (errno.ENODEV, errno.EBADF, errno.ENXIO, errno.EIO):
                 self.lost(e)
             return False
-        if os.path.exists(SELFCHECK_ACTIVE) or os.path.exists(SLEEP_HOLD):
+        if os.path.exists(SELFCHECK_ACTIVE) or os.path.exists(SLEEP_HOLD) or os.path.exists(SWITCH_HOLD):
             return False
         return struct.unpack_from("q", buf, 72)[0] == 1
 
@@ -1343,7 +1349,7 @@ class Session:
                 if spk in (owners.get(i), owners.get(o)) or (sense is not None and owners.get(o) == sense):
                     linked = True
                     self._unlink(lid)
-            if (os.path.exists(SLEEP_HOLD) or not play) and not linked:
+            if (os.path.exists(SLEEP_HOLD) or os.path.exists(SWITCH_HOLD) or not play) and not linked:
                 self.suspend_for_sleep(g, (spk, sense))
 
     def hold_links(self, g):
@@ -2046,7 +2052,7 @@ def main():
     s = Session(args.machine, c)
     report = f"/run/speakerguardd/{os.getuid()}/helper/session"
     fault = FaultMessage(f"/run/speakerguardd/{os.getuid()}/fault")
-    watch = HoldWatch((SLEEP_HOLD, SELFCHECK_ACTIVE, fault.path), report)
+    watch = HoldWatch((SLEEP_HOLD, SELFCHECK_ACTIVE, SWITCH_HOLD, fault.path), report)
 
     def stop(*_):
         # a stopped helper leaves no report behind (the supervisor releases
@@ -2094,11 +2100,12 @@ def main():
                 continue
         last_gen = g.gen
         watch.sync()
-        hold_active = os.path.exists(SLEEP_HOLD) or os.path.exists(SELFCHECK_ACTIVE)
+        switch_hold = os.path.exists(SWITCH_HOLD)
+        hold_active = os.path.exists(SLEEP_HOLD) or os.path.exists(SELFCHECK_ACTIVE) or switch_hold
         card.ensure()
         granted = card.granted()
         now = time.monotonic()
-        play = s.want(g, now)
+        play = False if switch_hold else s.want(g, now)
         links, carrier = s.check(g)
         amps = s.amps_linked(g)
         reported = s.play_report(g, play, now)
@@ -2123,7 +2130,7 @@ def main():
         # the hold stays linked while this or the last report said play=1,
         # so the supervisor reads play=0 (and gives the grant back as idle)
         # while the stage still beats
-        s.keep_hold(g, reported or s.reported_play or priming)
+        s.keep_hold(g, (reported or s.reported_play or priming) and not switch_hold)
         s.reported_play = reported
         s.pin_carrier_unity(g, now)
         s.keep_voicing_volume(g, now)

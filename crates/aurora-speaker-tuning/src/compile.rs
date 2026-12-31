@@ -84,7 +84,7 @@ use crate::names::{SCOPE_GLOBAL, SCOPE_PART};
 use crate::strip::PropValue;
 use crate::tuning::{Tuning, UnitKind};
 use sgv2_core::blob::{build_for, machine_field, Pod, MACHINE_LEN};
-use sgv2_core::{atsp, lsm2, spp3, MAX_CHANNELS};
+use sgv2_core::{atsp, lsm2, spp3, MAX_CHANNELS, QUALIFIED_SPEAKER_RATE};
 
 /// `Thermal State Override` (spp3 property 64007) value of the cold start
 /// state the specification defines (zero rises over ambient).
@@ -243,13 +243,71 @@ fn bad(message: impl Into<String>) -> Error {
 }
 
 fn sample_rate(t: &Tuning) -> Result<u32> {
-    let from_db = t.selection.sample_rate.and_then(|r| u32::try_from(r).ok());
-    let from_fs = t.selection.substitutions.get("fs").and_then(|v| v.parse::<u32>().ok());
-    match (from_db, from_fs) {
-        (Some(a), Some(b)) if a != b => Err(bad(format!("database sample rate {a} disagrees with fs {b}"))),
-        (Some(a), _) | (None, Some(a)) if a > 0 => Ok(a),
-        _ => Err(bad("the sample rate is unknown (no DSP database in the bundle)")),
+    // One source suffices, but a malformed value must not look absent.
+    let from_db = t
+        .selection
+        .sample_rate
+        .map(|r| u32::try_from(r).map_err(|_| bad("invalid database sample rate")))
+        .transpose()?;
+    let from_fs = t
+        .selection
+        .substitutions
+        .get("fs")
+        .map(|v| v.parse::<u32>().map_err(|_| bad("invalid graph sample rate")))
+        .transpose()?;
+    let rate = match (from_db, from_fs) {
+        (Some(a), Some(b)) if a != b => return Err(bad(format!("database sample rate {a} disagrees with fs {b}"))),
+        (Some(a), _) | (None, Some(a)) => a,
+        (None, None) => return Err(bad("the sample rate is unknown (no DSP database in the bundle)")),
+    };
+    if !sgv2_core::is_proved_speaker_rate(rate) {
+        return Err(bad(format!("sample rate {rate} Hz is not qualified for speaker protection")));
     }
+    Ok(rate)
+}
+
+fn resolve_rate(t: &Tuning, target_rate: Option<u32>) -> Result<(u32, u32)> {
+    let source = sample_rate(t)?;
+    let target = target_rate.unwrap_or(source);
+    if !sgv2_core::is_proved_speaker_rate(target) {
+        return Err(bad(format!("target sample rate {target} Hz has no simulation proof and stays locked out")));
+    }
+    Ok((source, target))
+}
+
+/// Resample a finite impulse response captured at `src_rate` to `dst_rate`
+/// via Hann-windowed sinc interpolation, scaling by `src_rate / dst_rate` so
+/// the continuous-time transfer magnitude `|H(f)|` is preserved.
+fn resample_fir(src: &[f32; lsm2::PRESSURE_TAPS], src_rate: u32, dst_rate: u32) -> [f32; lsm2::PRESSURE_TAPS] {
+    if src_rate == dst_rate {
+        return *src;
+    }
+    let ratio = f64::from(src_rate) / f64::from(dst_rate);
+    let cutoff = ratio.min(1.0);
+    let half_win = 16usize;
+    let mut out = [0.0f32; lsm2::PRESSURE_TAPS];
+    for (n, slot) in out.iter_mut().enumerate() {
+        let center = n as f64 * ratio;
+        let lo = (center.floor() as isize - half_win as isize).max(0) as usize;
+        let hi = (center.floor() as isize + half_win as isize).min((lsm2::PRESSURE_TAPS - 1) as isize) as usize;
+        let mut acc = 0.0;
+        for (k, &s) in src.iter().enumerate().take(hi + 1).skip(lo) {
+            let x = center - k as f64;
+            if x.abs() >= half_win as f64 {
+                continue;
+            }
+            let sinc = if x.abs() < 1e-12 {
+                cutoff
+            } else {
+                let px = std::f64::consts::PI * x;
+                (cutoff * px).sin() / px
+            };
+            let win = 0.5 * (1.0 + (std::f64::consts::PI * x / half_win as f64).cos());
+            acc += f64::from(s) * sinc * win;
+        }
+        *slot = (acc * ratio) as f32;
+    }
+    out
 }
 
 fn channels(t: &Tuning) -> Result<usize> {
@@ -314,11 +372,22 @@ pub fn compile_opts(
     prestage: PreStageMode,
     diags: &mut Diagnostics,
 ) -> Result<Compiled> {
+    compile_opts_at_rate(t, m, provenance, prestage, None, diags)
+}
+
+pub fn compile_opts_at_rate(
+    t: &Tuning,
+    m: &Machine,
+    provenance: Provenance,
+    prestage: PreStageMode,
+    target_rate: Option<u32>,
+    diags: &mut Diagnostics,
+) -> Result<Compiled> {
     let b = preflight(t, m, provenance, diags)?;
     let mut c = match t.protection.kind {
-        UnitKind::Spp3 => compile_spp3(t, &b, diags),
-        UnitKind::Lsm2 => compile_lsm2(t, &b, diags),
-        UnitKind::Atsp => compile_atsp(t, &b),
+        UnitKind::Spp3 => compile_spp3(t, &b, target_rate, diags),
+        UnitKind::Lsm2 => compile_lsm2(t, &b, target_rate, diags),
+        UnitKind::Atsp => compile_atsp(t, &b, target_rate),
     }?;
     // Derive the interim crossover/compressor only on explicit request.
     // The default protects the actual feed from the external voicing graph;
@@ -365,11 +434,21 @@ pub fn compile_voicing_with(
     provenance: Provenance,
     diags: &mut Diagnostics,
 ) -> Result<Compiled> {
+    compile_voicing_at_rate(t, m, provenance, None, diags)
+}
+
+pub fn compile_voicing_at_rate(
+    t: &Tuning,
+    m: &Machine,
+    provenance: Provenance,
+    target_rate: Option<u32>,
+    diags: &mut Diagnostics,
+) -> Result<Compiled> {
     let b = preflight(t, m, provenance, diags)?;
     let mut c = match t.protection.kind {
-        UnitKind::Spp3 => compile_spp3(t, &b, diags),
-        UnitKind::Lsm2 => compile_lsm2(t, &b, diags),
-        UnitKind::Atsp => compile_atsp(t, &b),
+        UnitKind::Spp3 => compile_spp3(t, &b, target_rate, diags),
+        UnitKind::Lsm2 => compile_lsm2(t, &b, target_rate, diags),
+        UnitKind::Atsp => compile_atsp(t, &b, target_rate),
     }?;
     let chain = match crate::voicing::chain::compile(t, c.sample_rate as f64, diags) {
         Ok(chain) => chain,
@@ -542,13 +621,13 @@ pub fn thermal_state_override(t: &Tuning) -> Result<u32> {
     }
 }
 
-fn compile_spp3(t: &Tuning, b: &Bound, diags: &mut Diagnostics) -> Result<Compiled> {
+fn compile_spp3(t: &Tuning, b: &Bound, target_rate: Option<u32>, diags: &mut Diagnostics) -> Result<Compiled> {
     let sidecar = t.protection.spp3.as_ref().ok_or_else(|| bad("spp3 without its sidecar"))?;
     let n = channels(t)?;
     if sidecar.num_channels != n {
         return Err(bad(format!("sidecar has {} channels, the graph feeds {n}", sidecar.num_channels)));
     }
-    let rate = sample_rate(t)?;
+    let (_source_rate, rate) = resolve_rate(t, target_rate)?;
     let tso = thermal_state_override(t)?;
     check_telemetry_order(t)?;
     // Records bind by position, so a valid file must have exactly one per
@@ -604,10 +683,10 @@ fn compile_spp3(t: &Tuning, b: &Bound, diags: &mut Diagnostics) -> Result<Compil
 /// Saved-state IDs (specification section 9.7): the unit's own map.
 pub use sgv2_core::lsm2::ids as lsm2_ids;
 
-fn compile_lsm2(t: &Tuning, b: &Bound, diags: &mut Diagnostics) -> Result<Compiled> {
+fn compile_lsm2(t: &Tuning, b: &Bound, target_rate: Option<u32>, diags: &mut Diagnostics) -> Result<Compiled> {
     use lsm2_ids as id;
     let n = channels(t)?;
-    let rate = sample_rate(t)?;
+    let (source_rate, rate) = resolve_rate(t, target_rate)?;
     let guarded = t.lsid.is_some();
     let g = t.protection.state.section(SCOPE_GLOBAL, 0).ok_or_else(|| bad("lsm2 saved state has no global section"))?;
     if !crate::param_fill::missing_base(g).is_empty() {
@@ -629,7 +708,7 @@ fn compile_lsm2(t: &Tuning, b: &Bound, diags: &mut Diagnostics) -> Result<Compil
             let mut completed = t.clone();
             completed.protection.state.sections = vec![merged];
             completed.lsm2_param_fill = None;
-            return compile_lsm2(&completed, b, diags);
+            return compile_lsm2(&completed, b, target_rate, diags);
         }
     }
     if guarded || g.params.len() >= 1021 {
@@ -1098,7 +1177,7 @@ fn compile_lsm2(t: &Tuning, b: &Bound, diags: &mut Diagnostics) -> Result<Compil
         arr(id::CH_BAND_CENTER0, &mut x.band_center_hz)?;
         if let Some(fir) = pressure[c as usize].and_then(|r| pressure_response(t, r, diags)) {
             x.pressure_taps = lsm2::PRESSURE_TAPS as u32;
-            x.pressure_fir = fir;
+            x.pressure_fir = resample_fir(&fir, source_rate, rate);
         }
         p.ch[c as usize] = x;
     }
@@ -1382,9 +1461,14 @@ fn pressure_response(t: &Tuning, c: usize, diags: &mut Diagnostics) -> Option<[f
 
 // ------------------------------------------------------------------ atsp
 
-fn compile_atsp(t: &Tuning, b: &Bound) -> Result<Compiled> {
+fn compile_atsp(t: &Tuning, b: &Bound, target_rate: Option<u32>) -> Result<Compiled> {
     let n = channels(t)?;
-    let rate = sample_rate(t)?;
+    let (_source_rate, rate) = resolve_rate(t, target_rate)?;
+    if rate != QUALIFIED_SPEAKER_RATE {
+        return Err(bad(format!(
+            "atsp stays locked to {QUALIFIED_SPEAKER_RATE} Hz (hardware is 48 kHz only and SPEC-ATSP Float32 dezipper is qualified at 48 kHz)"
+        )));
+    }
     // A graph without a reblocker runs the unit on the host's block: 0.
     let block = match t.protection.block_size {
         None => 0,

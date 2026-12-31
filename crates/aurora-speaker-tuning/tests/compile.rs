@@ -59,6 +59,43 @@ fn propstrip_path() -> String {
 }
 
 #[test]
+fn compiler_refuses_rates_the_plugin_cannot_use() {
+    let mut t = tuning(&spp3_files(4), "c-rates");
+    // Proved speaker rates compile cleanly.
+    for rate in [44_100, 48_000, 88_200, 96_000] {
+        t.selection.sample_rate = Some(rate);
+        t.selection.substitutions.insert("fs".into(), rate.to_string());
+        let c = compile(&t, &mut Diagnostics::default()).unwrap_or_else(|e| panic!("rejected {rate} Hz: {e}"));
+        assert_eq!(c.sample_rate, rate as u32);
+    }
+    // Unproved rates remain refused fail-closed.
+    for rate in [0, 32_000, 176_400, 192_000] {
+        t.selection.sample_rate = Some(rate);
+        t.selection.substitutions.insert("fs".into(), rate.to_string());
+        let Err(err) = compile(&t, &mut Diagnostics::default()) else { panic!("accepted {rate} Hz") };
+        assert!(err.to_string().contains("sample rate"), "{rate}: {err}");
+    }
+}
+
+#[test]
+fn one_rate_is_enough_but_neither_can_hide_a_bad_one() {
+    let mut t = tuning(&spp3_files(4), "c-rate-sources");
+    let expected = compile(&t, &mut Diagnostics::default()).unwrap().blob;
+    t.selection.sample_rate = None;
+    assert_eq!(compile(&t, &mut Diagnostics::default()).unwrap().blob, expected);
+    t.selection.substitutions.remove("fs");
+    assert!(compile(&t, &mut Diagnostics::default()).is_err());
+    t.selection.sample_rate = Some(48_000);
+    assert_eq!(compile(&t, &mut Diagnostics::default()).unwrap().blob, expected);
+    for (db, fs) in [(-1, "48000"), (i128::MAX, "48000"), (48_000, "48000.5"), (48_000, "44100"), (48_000, "")] {
+        t.selection.sample_rate = Some(db);
+        t.selection.substitutions.insert("fs".into(), fs.into());
+        let Err(err) = compile(&t, &mut Diagnostics::default()) else { panic!("accepted {db}/{fs}") };
+        assert!(err.to_string().contains("sample rate"), "{db}/{fs}: {err}");
+    }
+}
+
+#[test]
 fn spp3_fields_come_from_the_sidecar_and_state() {
     let t = tuning(&spp3_files(4), "c-spp3");
     let mut d = Diagnostics::default();

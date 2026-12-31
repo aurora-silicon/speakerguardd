@@ -30,8 +30,9 @@
 //!   is replaced or appears later ([`attach`]), so a restarted supervisor
 //!   sees the heartbeat without a PipeWire restart.
 //!
+//! An unqualified host rate or a conflicting blob rate refuses instantiation.
 //! A blob that is missing, corrupt, for another unit kind, or for another
-//! channel/sense geometry or rate gives the fail-safe unit (20 dB), as macOS
+//! channel/sense geometry gives the fail-safe unit (20 dB), as macOS
 //! does without its essential parameters. So does a blob whose pre-stage
 //! ([`sgv2_core::prestage`]: the Mac's own filtering ahead of the unit,
 //! which `run` applies to the program before the unit sees it) is unstable
@@ -74,6 +75,7 @@ use core::ffi::{c_char, c_void};
 use sgv2_core::prestage::PreStage;
 use sgv2_core::{
     atsp, lsm2, placeholder, spp3, FailSafe, HandOff, Health, Io, ProtectionUnit, Telemetry, UnitKind, MAX_CHANNELS,
+    QUALIFIED_SPEAKER_RATE,
 };
 
 #[repr(C)]
@@ -225,13 +227,16 @@ pub fn load_unit(
         return (AnyUnit::Placeholder(placeholder::Unit::new(p)), None, 0);
     }
     let fail = |e| (AnyUnit::FailSafe(FailSafe::new(UnitKind::Spp3, Health::NO_PARAMS)), Some(e), 0);
+    if !rate.is_finite() || rate.fract() != 0.0 || !sgv2_core::is_proved_speaker_rate(rate as u32) {
+        return fail(LoadError::Rate);
+    }
     let Some(bytes) = blob else { return fail(LoadError::Read) };
     let Ok((h, _)) = sgv2_core::blob::Header::parse(bytes) else { return fail(LoadError::Blob) };
     let Ok(engine_crc) = sgv2_core::blob::engine_crc(bytes) else { return fail(LoadError::Blob) };
     if h.channels as usize != channels || h.sense_channels as usize != sense {
         return fail(LoadError::Geometry);
     }
-    if (h.sample_rate as f64 - rate).abs() > 0.5 {
+    if h.sample_rate != rate as u32 {
         // A rate change re-initialises from parameters made for that rate
         // (no in-place migration); a blob for another rate is unusable.
         return fail(LoadError::Rate);
@@ -253,6 +258,9 @@ pub fn load_unit(
             Err(_) => fail(LoadError::Blob),
         }
     } else if h.unit == UnitKind::Atsp as u32 {
+        if h.sample_rate != QUALIFIED_SPEAKER_RATE {
+            return fail(LoadError::Rate);
+        }
         match atsp::Params::from_blob(bytes) {
             Ok(p) if atsp::Unit::init_error(&p).is_none() => {
                 (AnyUnit::Atsp(Box::new(atsp::Unit::new(p))), None, engine_crc)
@@ -342,7 +350,10 @@ unsafe extern "C" fn instantiate(
     // keep khugepaged from stalling the data thread (see thp)
     thp::disable_for_host();
     let blob = std::fs::read(&blob_path).ok();
-    let (mut unit, _err, mut params_crc) = load_unit(blob.as_deref(), rate, channels, sense, role);
+    let (mut unit, err, mut params_crc) = load_unit(blob.as_deref(), rate, channels, sense, role);
+    if err == Some(LoadError::Rate) {
+        return core::ptr::null_mut();
+    }
     let pre = match load_prestage(blob.as_deref(), rate, channels, &unit) {
         Some(p) => p,
         None => {
@@ -941,12 +952,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The plugin builds spp3 for the board its blob names, so only a board
-    /// proven for the relaxed closed loop may relax; a blob for any other
-    /// board, or naming none, runs capped.
-    #[test]
-    fn the_blob_board_decides_the_closed_loop_relaxation() {
-        use sgv2_core::blob::Pod;
+    fn stereo_spp3_params() -> spp3::Params {
         let mut p = spp3::Params {
             channels: 2,
             sample_rate: 48_000,
@@ -974,6 +980,67 @@ mod tests {
                 ..Default::default()
             };
         }
+        p
+    }
+
+    #[test]
+    fn protection_requires_the_exact_parameter_rate() {
+        use sgv2_core::blob::Pod;
+        let p = stereo_spp3_params();
+        let b = sgv2_core::blob::build(UnitKind::Spp3, 2, 0, 48_000, p.as_bytes());
+        assert!(matches!(load_unit(Some(&b), 48_000.0, 2, 0, Role::Protect), (AnyUnit::Spp3(_), None, _)));
+        for rate in [f64::NAN, f64::INFINITY, 0.0, 44_100.0, 48_000.25, 88_200.0, 96_000.0] {
+            let (unit, err, crc) = load_unit(Some(&b), rate, 2, 0, Role::Protect);
+            assert_eq!(err, Some(LoadError::Rate), "{rate}");
+            assert!(matches!(unit, AnyUnit::FailSafe(_)));
+            assert_eq!(crc, 0);
+        }
+    }
+
+    #[test]
+    fn refuse_an_unknown_or_unqualified_host_rate() {
+        let descriptor = &DESCRIPTORS[0];
+        for rate in [f64::NAN, f64::INFINITY, 0.0, 32_000.0, 48_000.25, 176_400.0, 192_000.0] {
+            // SAFETY: static protection descriptor, no bundle or features required.
+            let h = unsafe { (descriptor.instantiate)(descriptor, rate, core::ptr::null(), core::ptr::null()) };
+            assert!(h.is_null(), "{rate}");
+        }
+    }
+
+    #[test]
+    fn a_matching_rate_still_needs_qualification() {
+        use sgv2_core::blob::Pod;
+        // Proved rates load only when host and blob rates match.
+        for rate in [44_100, 48_000, 88_200, 96_000] {
+            let mut p = stereo_spp3_params();
+            p.sample_rate = rate;
+            let b = sgv2_core::blob::build(UnitKind::Spp3, 2, 0, rate, p.as_bytes());
+            assert!(matches!(load_unit(Some(&b), f64::from(rate), 2, 0, Role::Protect), (AnyUnit::Spp3(_), None, _)));
+            let other = if rate == 48_000 { 44_100.0 } else { 48_000.0 };
+            let (_, err, _) = load_unit(Some(&b), other, 2, 0, Role::Protect);
+            assert_eq!(err, Some(LoadError::Rate), "{rate} vs {other}");
+        }
+        // Unproved rates remain refused even when host and blob rates match.
+        for rate in [0, 32_000, 176_400, 192_000] {
+            let mut p = stereo_spp3_params();
+            p.sample_rate = rate;
+            let b = sgv2_core::blob::build(UnitKind::Spp3, 2, 0, rate, p.as_bytes());
+            let (_, err, _) = load_unit(Some(&b), 48_000.0, 2, 0, Role::Protect);
+            assert_eq!(err, Some(LoadError::Rate), "{rate}");
+            let (unit, err, crc) = load_unit(Some(&b), f64::from(rate), 2, 0, Role::Protect);
+            assert_eq!(err, Some(LoadError::Rate), "{rate}");
+            assert!(matches!(unit, AnyUnit::FailSafe(_)));
+            assert_eq!(crc, 0);
+        }
+    }
+
+    /// The plugin builds spp3 for the board its blob names, so only a board
+    /// proven for the relaxed closed loop may relax; a blob for any other
+    /// board, or naming none, runs capped.
+    #[test]
+    fn the_blob_board_decides_the_closed_loop_relaxation() {
+        use sgv2_core::blob::Pod;
+        let p = stereo_spp3_params();
         let relaxes = |blob: &[u8]| match load_unit(Some(blob), 48_000.0, 2, 0, Role::Protect) {
             (AnyUnit::Spp3(u), None, _) => u.closed_loop_may_relax(),
             _ => panic!("the spp3 blob did not load"),

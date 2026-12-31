@@ -348,10 +348,11 @@ pub fn compile(stage: &Stage, fs: f64, diags: &mut Diagnostics) -> Result<Option
     let custom = dict(&stage.preset_extra, "DspLibXTC_customFilterDictionary")?;
     let setup = dict(custom, "Setup_0")?;
     let state_rate = number(setup, "SampleRate")?;
-    if state_rate != fs || fs != 48_000.0 {
-        return Err(bad(format!(
-            "filter state is {state_rate} Hz but compile rate is {fs} Hz (only exact 48 kHz is carried)"
-        )));
+    if !fs.is_finite() || fs.fract() != 0.0 || !sgv2_core::is_proved_speaker_rate(fs as u32) {
+        return Err(bad(format!("compile rate {fs} Hz is not a proved speaker rate")));
+    }
+    if !state_rate.is_finite() || state_rate <= 0.0 {
+        return Err(bad(format!("filter state sample rate {state_rate} Hz is invalid")));
     }
     let w = dict(setup, "W")?;
     let compressed = match w.get("WDataIsCompressed") {
@@ -370,11 +371,12 @@ pub fn compile(stage: &Stage, fs: f64, diags: &mut Diagnostics) -> Result<Option
         }
     }
     let raw = [spectrum(w, "11")?, spectrum(w, "12")?, spectrum(w, "21")?, spectrum(w, "22")?];
-    let cached_count = (CONSTRUCTION_RATE * CACHED_LENGTH_MS / 1000.0).floor() as usize - 1;
+    let cached_rate = if fs == 48_000.0 { CONSTRUCTION_RATE } else { fs };
+    let cached_count = (cached_rate * CACHED_LENGTH_MS / 1000.0).floor() as usize - 1;
     let mut p = optimize(
         raw,
         state_rate,
-        CONSTRUCTION_RATE,
+        cached_rate,
         CACHED_HP_HZ,
         CACHED_HP_ORDER,
         CACHED_LP_HZ,

@@ -46,6 +46,18 @@ pub use telemetry::{ChannelState, GlobalState, Telemetry};
 /// MacBook Pro), rounded up for headroom. Fixed so state is preallocated.
 pub const MAX_CHANNELS: usize = 8;
 
+/// Default and fallback speaker protection sample rate (Hz).
+pub const QUALIFIED_SPEAKER_RATE: u32 = 48_000;
+
+/// Speaker protection sample rates backed by per-rate filter re-derivation
+/// and simulation proof (48 kHz vs each rate across thermal, excursion,
+/// peak/RMS, and voicing chains). Any rate outside this list stays locked out.
+pub const PROVED_SPEAKER_RATES: &[u32] = &[44_100, 48_000, 88_200, 96_000];
+
+/// Whether `rate` (Hz) has a passing multi-rate speaker protection proof.
+pub const fn is_proved_speaker_rate(rate: u32) -> bool {
+    matches!(rate, 44_100 | 48_000 | 88_200 | 96_000)
+}
 /// Attenuation applied when the unit cannot protect from valid parameters:
 /// missing or invalid essential parameters, a channel-count mismatch, or a
 /// metering failure. This is the spp3 behaviour; lsm2's is TODO(SPEC).

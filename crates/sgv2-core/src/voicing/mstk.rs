@@ -308,7 +308,7 @@ impl Params {
                 point.value = w[o + 2 + 2 * i];
             }
         }
-        p.valid(48_000.0).then_some(p)
+        p.valid(192_000.0).then_some(p)
     }
 
     /// Every control in range for sample rate `fs`.

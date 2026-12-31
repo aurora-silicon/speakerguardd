@@ -378,6 +378,9 @@ pub mod law {
     /// rest at the selected rate, then zero insertion and an elliptic
     /// reconstruction low pass at the stream rate.
     pub const SUB_RATE_HZ: f64 = 8_000.0;
+    /// Selected rate for the 44.1 kHz family (44.1 / 6 = 88.2 / 12 = 7350 Hz;
+    /// Nyquist 3675 Hz stays well above RECON_EDGE_HZ = 2000 Hz).
+    pub const SUB_RATE_44K_HZ: f64 = 7_350.0;
     pub const RECON_ORDER: usize = 7;
     pub const RECON_RIPPLE_DB: f64 = 1.0;
     pub const RECON_STOP_DB: f64 = 100.0;
@@ -387,11 +390,16 @@ pub mod law {
 /// Largest stream-to-selected rate ratio carried.
 const STRIDE_MAX: usize = 24;
 
-/// Frames per selected-rate frame at `fs`, if `fs` is a whole multiple of
-/// the selected rate.
+/// Frames per selected-rate frame at `fs`: exact integer ratio against
+/// 8 kHz (48 kHz -> 6, 96 kHz -> 12) or 7.35 kHz (44.1 kHz -> 6, 88.2 kHz -> 12).
 pub fn sub_stride(fs: f64) -> Option<usize> {
-    let r = fs / law::SUB_RATE_HZ;
-    (r >= 1.0 && libm::trunc(r) == r && r as usize <= STRIDE_MAX).then_some(r as usize)
+    for base in [law::SUB_RATE_HZ, law::SUB_RATE_44K_HZ] {
+        let r = fs / base;
+        if r >= 1.0 && libm::trunc(r) == r && r as usize <= STRIDE_MAX {
+            return Some(r as usize);
+        }
+    }
+    None
 }
 
 #[derive(Clone, Debug, PartialEq)]

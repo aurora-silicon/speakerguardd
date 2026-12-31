@@ -130,21 +130,50 @@ fn lowpass(f0: f64, fs: f64) -> [f64; 5] {
 }
 
 /// The loudness weighting of weighting mode 0: the two-section K weighting
-/// of ITU-R BS.1770 (its published 48 kHz coefficients, as single-precision
-/// values like the unit's).
+/// of ITU-R BS.1770. At 48 kHz returns the published ITU-R BS.1770-4 table
+/// (bit-exact); at other proved speaker rates derives both biquads via
+/// bilinear transform from the ITU-R BS.1770 analog prototype.
 fn weighting(fs: f64) -> Vec<[f64; 5]> {
-    debug_assert_eq!(fs, SUPPORTED_FS);
     let f = |v: f64| f64::from(v as f32);
-    vec![
-        [
-            f(1.535_124_859_586_97),
-            f(-2.691_696_189_406_38),
-            f(1.198_392_810_852_85),
-            f(-1.690_659_293_182_41),
-            f(0.732_480_774_215_85),
-        ],
-        [1.0, -2.0, 1.0, f(-1.990_047_454_833_98), f(0.990_072_250_366_21)],
-    ]
+    if fs == SUPPORTED_FS {
+        return vec![
+            [
+                f(1.535_124_859_586_97),
+                f(-2.691_696_189_406_38),
+                f(1.198_392_810_852_85),
+                f(-1.690_659_293_182_41),
+                f(0.732_480_774_215_85),
+            ],
+            [1.0, -2.0, 1.0, f(-1.990_047_454_833_98), f(0.990_072_250_366_21)],
+        ];
+    }
+    // Stage 1: acoustic head-model high-shelf (ITU-R BS.1770-4 / De Man).
+    const F0_SHELF: f64 = 1_681.974_450_955_533;
+    const G_SHELF_DB: f64 = 3.999_843_853_973_347;
+    const Q_SHELF: f64 = 0.707_175_236_955_419_6;
+    let vh = 10.0_f64.powf(G_SHELF_DB / 20.0);
+    let vb = vh.powf(0.499_666_774_154_541_6);
+    let k1 = (PI * F0_SHELF / fs).tan();
+    let a0_1 = 1.0 + k1 / Q_SHELF + k1 * k1;
+    let s1 = [
+        f((vh + vb * k1 / Q_SHELF + k1 * k1) / a0_1),
+        f(2.0 * (k1 * k1 - vh) / a0_1),
+        f((vh - vb * k1 / Q_SHELF + k1 * k1) / a0_1),
+        f(2.0 * (k1 * k1 - 1.0) / a0_1),
+        f((1.0 - k1 / Q_SHELF + k1 * k1) / a0_1),
+    ];
+
+    // Stage 2: RLB high-pass (matched to 48 kHz passband normalization).
+    const F0_HP: f64 = 38.135_470_876_024_44;
+    const Q_HP: f64 = 0.500_327_037_323_877_3;
+    let k2 = (PI * F0_HP / fs).tan();
+    let a0_2 = 1.0 + k2 / Q_HP + k2 * k2;
+    let k2_ref = (PI * F0_HP / SUPPORTED_FS).tan();
+    let a0_ref = 1.0 + k2_ref / Q_HP + k2_ref * k2_ref;
+    let scale = a0_ref / a0_2;
+    let s2 =
+        [f(scale), f(-2.0 * scale), f(scale), f(2.0 * (k2 * k2 - 1.0) / a0_2), f((1.0 - k2 / Q_HP + k2 * k2) / a0_2)];
+    vec![s1, s2]
 }
 
 pub fn compile(stage: &Stage, fs: f64, diags: &mut Diagnostics) -> Result<Option<Params>> {
@@ -177,8 +206,8 @@ pub fn compile(stage: &Stage, fs: f64, diags: &mut Diagnostics) -> Result<Option
     if req(ENABLE)? == 0.0 {
         return Ok(None);
     }
-    if fs != SUPPORTED_FS {
-        return Err(bad(format!("sample rate {fs} Hz: only {SUPPORTED_FS} Hz is carried")));
+    if !fs.is_finite() || fs.fract() != 0.0 || !sgv2_core::is_proved_speaker_rate(fs as u32) {
+        return Err(bad(format!("sample rate {fs} Hz is not a proved speaker rate")));
     }
     for (id, what) in [
         (AUTOMATION, "volume automation"),

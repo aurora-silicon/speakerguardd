@@ -105,6 +105,14 @@ fn selector<'a>(list: Option<&'a Value>, sel: &str) -> Option<&'a Value> {
         .get("Value")
 }
 
+// Numeric selectors can be written as integers or reals. Never round a
+// fractional rate to a supported one.
+fn rate_hz(v: &Value) -> Option<i128> {
+    let hz = v.as_number()?;
+    let whole = hz as u32;
+    (f64::from(whole) == hz).then_some(i128::from(whole))
+}
+
 fn configuration(name: &str, d: &Dict, aid: &str, ctx: &str) -> Result<Configuration> {
     let mut c = Configuration {
         name: name.to_string(),
@@ -112,7 +120,7 @@ fn configuration(name: &str, d: &Dict, aid: &str, ctx: &str) -> Result<Configura
             .and_then(Value::as_dict)
             .and_then(|k| k.get("kind"))
             .and_then(Value::as_integer),
-        sample_rate: selector(d.get("UnderlyingDeviceProperties"), "nsrt").and_then(Value::as_integer),
+        sample_rate: selector(d.get("UnderlyingDeviceProperties"), "nsrt").and_then(rate_hz),
         speaker_id: selector(d.get("UnderlyingDeviceProperties"), "spid").and_then(Value::as_integer),
         graph: None,
         substitutions: BTreeMap::new(),
@@ -293,6 +301,21 @@ pub fn speaker_chain(
             ))
         }
     };
+    // Only the chosen configuration feeds the compiler. Its graph rate
+    // must not hide an unreadable or contradictory database selector.
+    let props = dev.get(&c.name).and_then(Value::as_dict).and_then(|d| d.get("UnderlyingDeviceProperties"));
+    if let Some(props) = props {
+        let list = props.as_array().ok_or_else(|| Error::format(ctx, "expected an array of device properties"))?;
+        for item in list.iter().filter_map(Value::as_dict) {
+            if item.get("Selector").and_then(Value::as_str) != Some("nsrt") {
+                continue;
+            }
+            let rate = item.get("Value").and_then(rate_hz);
+            if rate.is_none() || rate != c.sample_rate {
+                return Err(Error::format(ctx, format!("{}: invalid or conflicting sample rate", c.name)));
+            }
+        }
+    }
     Ok(Selection {
         configuration: Some(c.name.clone()),
         graph: c.graph.clone().unwrap(),
