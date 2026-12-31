@@ -607,6 +607,10 @@ const TREND_SPAN_K: f64 = 10.0;
 /// coil's honest rise per kelvin (alpha * R_cal), so a flat reading and its
 /// Float32 noise never trip it.
 const TREND_SLOPE_FRAC: f64 = 0.25;
+/// Missed windows in a row after which the trend restarts: from two on, a
+/// coil that cooled meanwhile can read as a fall. A single one is common at
+/// low volume.
+const TREND_GAP_N: usize = 2;
 const COLD_MARGIN_K: f64 = 10.0;
 const COLD_N: u32 = 3;
 /// Release hold of the ordinary candidate, s (rig law 5: fixed).
@@ -1028,17 +1032,18 @@ impl Cl {
         let r = libm::sqrtf(pv / pi);
         self.r_window = r;
         self.r_s += self.k_r * (r - self.r_s);
-        // after a ring's worth of windows without an accepted one (frames
-        // the unit processed: another speaker's sweep, a pilot that
-        // stopped) the coil has moved unseen and the ring holds another
-        // episode: the trend restarts at this window, as after a rebuild.
+        // after `TREND_GAP_N` missed windows in a row (frames the unit
+        // processed: another speaker's sweep, a pilot that stopped, a
+        // supervisor that restarted) the coil has moved unseen and the ring
+        // holds another episode: the trend restarts at this window, as after
+        // a rebuild.
         // A smoother left at the stale value would fall toward a coil that
         // cooled meanwhile while the model climbs again (J615 ladder at
         // volume 1.0, S100 -> F100: both right woofers tripped 3.6 s into
         // the sweep, their windows rising throughout). Windows that keep
         // coming are judged as before. Until the restarted trend has judged
         // a full ring, the correction does not relax (`requalify`).
-        if self.age >= TREND_N * self.window {
+        if self.age > self.window.saturating_mul(TREND_GAP_N).saturating_add(self.upd) {
             self.trend_n = 0;
             self.r_trend = f32::NAN;
             self.requalify = true;
