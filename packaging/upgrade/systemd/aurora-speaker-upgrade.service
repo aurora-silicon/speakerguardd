@@ -15,6 +15,10 @@ ConditionPathExists=/proc/device-tree/compatible
 [Service]
 Type=oneshot
 ExecStart=/usr/bin/aurora-speaker-upgrade run --at-boot
+# If this unit is killed mid-trial before committing, ensure any stale /run
+# trial is removed and an uncommitted speakerguardd-v2 trial is stopped or
+# restored onto the untouched verified tuning (no-op when no trial file exists).
+ExecStopPost=-/usr/bin/aurora-speaker-upgrade cleanup-trial
 # 1 = refused (nothing switched, the reason is in the
 # journal and in refused.json) and 2 = cannot run yet (no card, the speakers
 # busy, or scheduled on the progressive retry timer) are outcomes, not

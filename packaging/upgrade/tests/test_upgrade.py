@@ -4293,3 +4293,171 @@ class TrialCrashAndBindingSafety(unittest.TestCase):
                 with contextlib.redirect_stdout(buf):
                     up.cmd_status(a)
                 self.assertEqual(json.loads(buf.getvalue())["setting"], "v2")
+
+    def test_ensure_bundle_verifies_every_file_and_recovers_broken_uncommitted_never_committed(self):
+        """ensure_bundle checks every file byte-for-byte before reusing an
+        existing folder: an uncommitted broken/incomplete/extra-file folder is
+        set aside and rewritten cleanly, while a verified committed folder is
+        NEVER overwritten."""
+        import json
+        import tempfile
+        from unittest import mock
+        from aurora_speaker_upgrade import upgrade as up
+
+        board, unit_id = "j416s", "a" * 64
+        bundle = {
+            up.audio_tuning.MANIFEST: json.dumps({"board": board, "unit_id": unit_id, "aid": "AID15"}).encode(),
+            "tuning.bin": b"good-tuning-payload-1234",
+            "sub/strip.bin": b"good-sub-strip",
+        }
+        with tempfile.TemporaryDirectory() as root:
+            st = up.Store(os.path.join(root, "store"))
+            with mock.patch.object(up, "say", lambda m: None):
+                bdir = st.ensure_bundle(bundle)
+                # 1. Intact folder is reused untouched (inode preserved).
+                ino_before = os.lstat(os.path.join(bdir, "tuning.bin")).st_ino
+                self.assertEqual(st.ensure_bundle(bundle), bdir)
+                self.assertEqual(os.lstat(os.path.join(bdir, "tuning.bin")).st_ino, ino_before)
+
+                # 2. Broken uncommitted folder (corrupted non-manifest file) -> set aside & rewritten!
+                with open(os.path.join(bdir, "tuning.bin"), "wb") as f:
+                    f.write(b"CORRUPT")
+                self.assertEqual(st.ensure_bundle(bundle), bdir)
+                with open(os.path.join(bdir, "tuning.bin"), "rb") as f:
+                    self.assertEqual(f.read(), b"good-tuning-payload-1234")
+                self.assertEqual(os.listdir(st.bundles_dir), [os.path.basename(bdir)])
+
+                # 3. Missing non-manifest file in uncommitted folder -> set aside & rewritten!
+                os.unlink(os.path.join(bdir, "sub/strip.bin"))
+                self.assertEqual(st.ensure_bundle(bundle), bdir)
+                with open(os.path.join(bdir, "sub/strip.bin"), "rb") as f:
+                    self.assertEqual(f.read(), b"good-sub-strip")
+
+                # 4. Extra unexpected file in uncommitted folder -> set aside & rewritten!
+                with open(os.path.join(bdir, "stray.bin"), "wb") as f:
+                    f.write(b"stray")
+                self.assertEqual(st.ensure_bundle(bundle), bdir)
+                self.assertFalse(os.path.exists(os.path.join(bdir, "stray.bin")))
+
+                # 5. Verified committed folder -> NEVER touched/overwritten; raises Refused!
+                up.write_interface(st.interface, board, unit_id, bundle_path=bdir)
+                with open(os.path.join(bdir, "tuning.bin"), "wb") as f:
+                    f.write(b"KEEP-UNTOUCHED")
+                with self.assertRaises(up.Refused):
+                    st.ensure_bundle(bundle)
+                with open(os.path.join(bdir, "tuning.bin"), "rb") as f:
+                    self.assertEqual(f.read(), b"KEEP-UNTOUCHED")
+
+    def test_fsync_tree_and_dir_abort_on_eio_enospc_and_log_on_einval_enotsup(self):
+        """_fsync_tree, _fsync_dir, and write_interface must stop BEFORE commit
+        on real I/O errors (EIO, ENOSPC); only EINVAL/ENOTSUP are passed over
+        with a log line."""
+        import contextlib
+        import errno
+        import json
+        import tempfile
+        import types
+        from unittest import mock
+        from aurora_speaker_upgrade import upgrade as up
+
+        board, unit_id = "j773g", "b" * 64
+        bundle = {
+            up.audio_tuning.MANIFEST: json.dumps({"board": board, "unit_id": unit_id, "aid": "AID36"}).encode(),
+            "tuning.bin": b"fsync-test-payload",
+        }
+        with tempfile.TemporaryDirectory() as root:
+            # 1. EINVAL and ENOTSUP are passed over with a log line.
+            for err_no in (errno.EINVAL, getattr(errno, "ENOTSUP", errno.EINVAL)):
+                st = up.Store(os.path.join(root, f"store-unsup-{err_no}"))
+                logged = []
+                with mock.patch.object(os, "fsync", side_effect=OSError(err_no, "not supported")), \
+                        mock.patch.object(up, "say", side_effect=logged.append):
+                    bdir = st.ensure_bundle(bundle)
+                self.assertTrue(os.path.isdir(bdir))
+                self.assertTrue(any("fsync not supported" in m for m in logged), logged)
+
+            # 2. EIO and ENOSPC in ensure_bundle (_fsync_tree) abort and clean up temp dir.
+            for err_no in (errno.EIO, errno.ENOSPC):
+                st2 = up.Store(os.path.join(root, f"store-{err_no}"))
+                with mock.patch.object(os, "fsync", side_effect=OSError(err_no, "disk error")):
+                    with self.assertRaises(OSError) as cm:
+                        st2.ensure_bundle(bundle)
+                self.assertEqual(cm.exception.errno, err_no)
+                # Bundle dir not published on disk.
+                self.assertEqual(os.listdir(st2.bundles_dir), [])
+
+            # 3. EIO during write_interface aborts BEFORE os.replace, leaving store.interface untouched!
+            st3 = up.Store(os.path.join(root, "store-commit-eio"))
+            bdir3 = st3.ensure_bundle(bundle)
+            with mock.patch.object(os, "fsync", side_effect=OSError(errno.EIO, "io error")):
+                with self.assertRaises(OSError) as cm:
+                    up.write_interface(st3.interface, board, unit_id, bundle_path=bdir3)
+            self.assertEqual(cm.exception.errno, errno.EIO)
+            self.assertFalse(os.path.exists(st3.interface))
+            # Temp file cleaned up too.
+            self.assertFalse(any(n.startswith("interface.") for n in os.listdir(st3.root)))
+
+            # 4. EIO inside _cmd_run at write_interface rolls back running trial via back_to_floor!
+            st4 = up.Store(os.path.join(root, "store-run-eio"))
+            rollback_calls = []
+
+            class FakeId:
+                def __init__(self, adt=None): pass
+                def matches_dt(self): return True
+            FakeId.board, FakeId.unit, FakeId.acoustic = board, unit_id, 36
+            a = types.SimpleNamespace(
+                store=st4.root, adt=None, at_boot=False, force=True, no_switch=False,
+                ipsw=None, scratch=os.path.join(root, "scratch"), chosen="", installer_dirs=[],
+                seat_pending=os.path.join(root, "seat-pending"),
+                trial_setting=os.path.join(root, "trial"),
+                prepare_lock=os.path.join(root, "prepare.lock"),
+                notice=os.path.join(root, "motd"), desktop_notice=os.path.join(root, "dn"),
+            )
+            ok = types.SimpleNamespace(returncode=0, stdout="", stderr="")
+            orig_back = up.back_to_floor
+
+            def spy_back(*ba, **bk):
+                rollback_calls.append(bk)
+                return orig_back(*ba, **bk)
+
+            patches = {
+                "LOCK": os.path.join(root, "run.lock"),
+                "STATE_V2": os.path.join(root, "sgv2"),
+                "PROVISION_CONF": os.path.join(root, "provision.conf"),
+                "V2_CONF": os.path.join(root, "v2.conf"),
+                "wait_interface_mode": lambda x: ("v2-only", "0"),
+                "interface_mode": lambda: ("v2-only", "0"),
+                "card_identity": lambda c: "AppleTest",
+                "collect_key": lambda i, a: "ck",
+                "stored_tuning": lambda *x: None,
+                "acquire_waiting": lambda i, a, x: (bundle, {"source": "ipsw", "macos_build": "26B200", "aid": "AID36"}),
+                "same_speaker_card": lambda *x: None,
+                "provision": lambda s, a: None,
+                "selfcheck": lambda a, m, **k: True,
+                "selfcheck_live": lambda a: True,
+                "systemctl": lambda *x: ok,
+                "starts_at_boot": lambda u: True,
+                "v2_unit": lambda: "speakerguardd-v2.service",
+                "v2_log": lambda u: "",
+                "wait_v2": lambda p: True,
+                "graph_deactivate": lambda: None,
+                "say": lambda m: None,
+                "boot_allowed": lambda x: True,
+                "seat0_session": lambda: ("1", "alice", "user"),
+                "seat0_host": lambda: "alice",
+                "graph_dir_of": lambda a: os.path.join(root, "graph"),
+                "run_dir_of": lambda a: os.path.join(root, "r"),
+                "back_to_floor": spy_back,
+                "write_interface": mock.Mock(side_effect=OSError(errno.EIO, "io error")),
+            }
+            with contextlib.ExitStack() as es:
+                for k, v in patches.items():
+                    es.enter_context(mock.patch.object(up, k, v))
+                es.enter_context(mock.patch.object(up.collect, "Identity", FakeId))
+                with up.locked():
+                    with self.assertRaises(OSError) as cm:
+                        up._cmd_run(a)
+                self.assertEqual(cm.exception.errno, errno.EIO)
+                self.assertFalse(os.path.exists(st4.interface))
+                self.assertFalse(os.path.exists(a.trial_setting))
+                self.assertEqual(len(rollback_calls), 1)

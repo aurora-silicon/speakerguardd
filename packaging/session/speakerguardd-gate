@@ -44,9 +44,12 @@ Exit 0: start the unit. Exit 1: skip it (systemd logs the condition).
 The reason goes to stderr, so the journal says why.
 """
 import argparse
+import errno
+import fcntl
 import json
 import os
 import re
+import select
 import stat
 import subprocess
 import sys
@@ -67,6 +70,12 @@ UPGRADE_SETTING = wiring.UPGRADE_SETTING
 TRIAL_SETTING = wiring.TRIAL_SETTING
 UPGRADE_LOCK = wiring.UPGRADE_LOCK
 SEAT_PENDING = "/run/aurora-speaker-upgrade/seat-pending"
+SPEAKERGUARDD_CONF = "/etc/speakerguardd/speakerguardd.conf"
+PROVISION_BINS = (
+    "/usr/libexec/speakerguardd/speakerguardd-provision",
+    "/usr/libexec/speakerguardd-v2/speakerguardd-provision",
+)
+V2_UNITS = ("speakerguardd-v2.service", "speakerguardd.service")
 
 
 def log(*a):
@@ -276,39 +285,351 @@ def kernel_interface(wait, sysfs=SYSFS, dt=DT):
         time.sleep(0.25)
 
 
+def _current_v2_unit(explicit=None):
+    if explicit:
+        return explicit
+    try:
+        cg = open("/proc/self/cgroup").read()
+        m = re.search(r"/(speakerguardd(?:-v2)?\.service)(?:$|/|\s)", cg)
+        if m:
+            return m.group(1)
+    except OSError:
+        pass
+    for u in V2_UNITS:
+        if any(os.path.exists(os.path.join(d, u)) for d in ("/etc/systemd/system", "/usr/lib/systemd/system", "/lib/systemd/system")):
+            return u
+    return V2_UNITS[0]
+
+
+def _provision_bin():
+    local = os.path.join(HERE, "speakerguardd-provision")
+    if os.path.isfile(local) and os.access(local, os.X_OK):
+        return local
+    for p in PROVISION_BINS:
+        if os.path.isfile(p) and os.access(p, os.X_OK):
+            return p
+    return local
+
+
+def _read_sgv2_tuning(conf_path=SPEAKERGUARDD_CONF):
+    try:
+        with open(conf_path) as f:
+            for line in f:
+                s = line.strip()
+                if s.startswith("SGV2_TUNING="):
+                    v = s.split("=", 1)[1].strip()
+                    if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+                        v = v[1:-1]
+                    return v
+    except OSError:
+        return None
+    return None
+
+
+def _read_raw_trial(trial_path):
+    status, text = wiring._read_root_text(trial_path)
+    if status != "ok":
+        return None
+    kv = {}
+    for line in text.splitlines():
+        s = line.strip()
+        if not s or "=" not in s:
+            continue
+        k, v = s.split("=", 1)
+        kv[k.strip()] = v.strip()
+    return kv or None
+
+
+def _unlink_dead_trial(trial_path, dead_pid, dead_start_time, dead_boot_id, proc_root="/proc"):
+    """Remove `trial_path` only if it matches the dead trial owner (or names a
+    process that is no longer alive). Never unlinks a newer live upgrade's trial."""
+    kv = _read_raw_trial(trial_path)
+    if kv is None:
+        return False
+    cur_pid = kv.get("pid")
+    cur_st = kv.get("start_time")
+    cur_bid = kv.get("boot_id")
+    matches_dead = (
+        cur_pid == str(dead_pid)
+        and cur_st == str(dead_start_time)
+        and (not dead_boot_id or cur_bid == str(dead_boot_id))
+    )
+    if not matches_dead:
+        if cur_pid and cur_st and wiring.proc_start_time(cur_pid, proc_root=proc_root) == cur_st:
+            return False
+    try:
+        os.unlink(trial_path)
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError as e:
+        log(f"could not remove stale trial {trial_path}: {e}")
+        return False
+
+
+def _wait_pid_exit(pid, expected_start_time, proc_root="/proc"):
+    """Open a pidfd for `pid`, verify its `/proc/<pid>/stat` start time AFTER
+    opening (so a reused PID never matches), and block until that exact process
+    exits."""
+    pfd = None
+    try:
+        pfd = os.pidfd_open(int(pid), 0)
+    except OSError as e:
+        if e.errno == errno.ESRCH:
+            return
+        pfd = None
+    try:
+        if wiring.proc_start_time(pid, proc_root=proc_root) != str(expected_start_time):
+            return
+        if pfd is not None:
+            poller = select.poll()
+            poller.register(pfd, select.POLLIN)
+            while True:
+                try:
+                    if poller.poll():
+                        return
+                except InterruptedError:
+                    continue
+        else:
+            while wiring.proc_start_time(pid, proc_root=proc_root) == str(expected_start_time):
+                time.sleep(0.05)
+    finally:
+        if pfd is not None:
+            os.close(pfd)
+
+
+def _acquire_upgrade_lock(lock_path, *, board, unit, trial_path, dead_pid, dead_start_time, timeout_s=5.0, proc_root="/proc"):
+    """Acquire exclusive flock on `lock_path` unless a brand-new live upgrade
+    has already taken over with a different active trial. Returns fd or None."""
+    d = os.path.dirname(lock_path)
+    if d:
+        os.makedirs(d, mode=0o755, exist_ok=True)
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+    deadline = time.monotonic() + timeout_s
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except BlockingIOError:
+            cur = wiring.active_trial_info(
+                board, unit, trial_path=trial_path, lock_path=lock_path, proc_root=proc_root,
+            )
+            if cur and (cur.get("pid") != str(dead_pid) or cur.get("start_time") != str(dead_start_time)):
+                os.close(fd)
+                return None
+            if time.monotonic() >= deadline:
+                os.close(fd)
+                return None
+            time.sleep(0.025)
+        except OSError:
+            os.close(fd)
+            return None
+
+
+def _enforce_trial_teardown(board, unit, trial_bundle, dead_pid, dead_start_time, dead_boot_id, *,
+                            setting, trial_path, lock_path, state, v2_unit,
+                            conf_path=SPEAKERGUARDD_CONF, proc_root="/proc"):
+    """Called once the upgrade process that owned an uncommitted trial has
+    exited. Reads the permanent setting once:
+    - Committed for exactly `trial_bundle` -> keep the running service untouched.
+    - Not committed -> stop `v2_unit` + deactivate graph on an unverified Mac,
+      or restart `v2_unit` onto the untouched verified tuning on an already-
+      verified Mac."""
+    if dead_boot_id and wiring.boot_id() and wiring.boot_id() != dead_boot_id:
+        return 0
+    pstatus, pkv = wiring.persistent_interface_info(setting, board, unit, state_dir=state)
+    if pstatus == "v2" and trial_bundle and pkv.get("bundle") == trial_bundle:
+        _unlink_dead_trial(trial_path, dead_pid, dead_start_time, dead_boot_id, proc_root=proc_root)
+        log(f"trial owner pid={dead_pid} committed {trial_bundle}; keeping {v2_unit} running")
+        return 0
+
+    lock_fd = _acquire_upgrade_lock(
+        lock_path, board=board, unit=unit, trial_path=trial_path,
+        dead_pid=dead_pid, dead_start_time=dead_start_time, proc_root=proc_root,
+    )
+    if lock_fd is None:
+        log(f"another live upgrade took ownership after pid={dead_pid}; leaving {v2_unit} to it")
+        return 0
+    try:
+        pstatus, pkv = wiring.persistent_interface_info(setting, board, unit, state_dir=state)
+        if pstatus == "v2" and trial_bundle and pkv.get("bundle") == trial_bundle:
+            _unlink_dead_trial(trial_path, dead_pid, dead_start_time, dead_boot_id, proc_root=proc_root)
+            log(f"trial owner pid={dead_pid} committed {trial_bundle}; keeping {v2_unit} running")
+            return 0
+        raw_t = _read_raw_trial(trial_path)
+        if raw_t:
+            t_pid = raw_t.get("pid")
+            t_st = raw_t.get("start_time")
+            if (t_pid != str(dead_pid) or t_st != str(dead_start_time)) and t_pid and t_st:
+                if wiring.proc_start_time(t_pid, proc_root=proc_root) == t_st:
+                    return 0
+        had_trial = _unlink_dead_trial(trial_path, dead_pid, dead_start_time, dead_boot_id, proc_root=proc_root)
+        store_dir = os.path.dirname(setting)
+        was_verified = (pstatus == "v2") or wiring.prior_v2_running(
+            state, board, unit, record=False, store_dir=store_dir,
+        )
+        cur_tuning = _read_sgv2_tuning(conf_path)
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
+
+    v2_active = subprocess.run(["systemctl", "is-active", "-q", v2_unit], timeout=10).returncode == 0
+    if not was_verified:
+        if had_trial or v2_active or (trial_bundle and cur_tuning == trial_bundle):
+            log(f"trial owner pid={dead_pid} exited without committing {trial_bundle}: stopping {v2_unit} (fail-closed)")
+            subprocess.run(["systemctl", "stop", v2_unit], capture_output=True, text=True, timeout=30)
+            pbin = _provision_bin()
+            if os.path.isfile(pbin) and os.access(pbin, os.X_OK):
+                subprocess.run([pbin, "deactivate"], capture_output=True, text=True, timeout=15)
+        return 0
+
+    if had_trial or (trial_bundle and cur_tuning == trial_bundle) or not v2_active:
+        log(f"trial owner pid={dead_pid} exited without committing {trial_bundle}: restarting {v2_unit} onto verified tuning")
+        subprocess.run(["systemctl", "reset-failed", v2_unit], capture_output=True, text=True, timeout=15)
+        subprocess.run(["systemctl", "restart", v2_unit], capture_output=True, text=True, timeout=60)
+    return 0
+
+
+def _spawn_trial_watch(args, board, unit, trial, v2_unit):
+    """Launch an independent transient systemd service watching the trial
+    owner's pidfd so an uncommitted running trial never outlives its upgrade
+    process (whether run via systemd or by hand)."""
+    pid = trial.get("pid", "")
+    start_time = trial.get("start_time", "")
+    bid = trial.get("boot_id", "")
+    bundle = trial.get("bundle", "")
+    if not pid or not start_time or not bundle:
+        log("active trial is missing pid/start_time/bundle; refusing unwatched trial")
+        return False
+    gate_exec = os.path.realpath(__file__)
+    unit_name = f"speakerguardd-trial-watch-{pid}-{start_time}-{os.getpid()}-{time.monotonic_ns() % 1_000_000}"
+    cmd = [
+        "systemd-run",
+        f"--unit={unit_name}",
+        "--description=Watch speakerguardd trial owner process",
+        "--collect",
+        "--no-block",
+        "--",
+        sys.executable, "-I", gate_exec,
+        "trial-watch",
+        "--pid", str(pid),
+        "--start-time", str(start_time),
+        "--boot-id", str(bid),
+        "--board", str(board),
+        "--unit", str(unit),
+        "--bundle", str(bundle),
+        "--setting", getattr(args, "setting", None) or UPGRADE_SETTING,
+        "--trial-setting", getattr(args, "trial_setting", None) or TRIAL_SETTING,
+        "--upgrade-lock", getattr(args, "upgrade_lock", None) or UPGRADE_LOCK,
+        "--state", getattr(args, "state", "/var/lib/speakerguardd"),
+        "--v2-unit", str(v2_unit),
+        "--conf", getattr(args, "conf", None) or SPEAKERGUARDD_CONF,
+    ]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        log(f"could not start trial watcher via systemd-run: {e}; refusing unwatched trial")
+        return False
+    if r.returncode != 0:
+        log(f"systemd-run failed for trial watcher (exit {r.returncode}): {(r.stderr or r.stdout).strip()}; refusing unwatched trial")
+        return False
+    log(f"armed {unit_name} watching trial owner pid={pid} (bundle={bundle}) for {v2_unit}")
+    return True
+
+
+def _arm_trial_watcher(args, board, unit, state):
+    """If this supervisor start is running an uncommitted trial, arm a pidfd
+    watcher for the upgrade process. Committed starts never spawn a watcher."""
+    setting = getattr(args, "setting", None) or UPGRADE_SETTING
+    trial_path = getattr(args, "trial_setting", None) or TRIAL_SETTING
+    lock_path = getattr(args, "upgrade_lock", None) or UPGRADE_LOCK
+    trial = wiring.active_trial_info(board, unit, trial_path=trial_path, lock_path=lock_path)
+    if not trial or not trial.get("bundle"):
+        return True
+    pstatus, pkv = wiring.persistent_interface_info(setting, board, unit, state_dir=state)
+    if pstatus == "v2" and pkv.get("bundle") == trial["bundle"]:
+        return True
+    v2_unit = _current_v2_unit(getattr(args, "v2_unit", None))
+    return _spawn_trial_watch(args, board, unit, trial, v2_unit)
+
+
+def cmd_trial_watch(args):
+    _wait_pid_exit(args.pid, args.start_time, proc_root=getattr(args, "proc_root", "/proc"))
+    return _enforce_trial_teardown(
+        args.board, args.unit, args.bundle, args.pid, args.start_time, args.boot_id,
+        setting=args.setting, trial_path=args.trial_setting, lock_path=args.upgrade_lock,
+        state=args.state, v2_unit=_current_v2_unit(args.v2_unit),
+        conf_path=args.conf, proc_root=getattr(args, "proc_root", "/proc"),
+    )
+
+
+def cmd_cleanup_trial(args):
+    trial_path = args.trial_setting
+    if not os.path.lexists(trial_path):
+        return 0
+    kv = _read_raw_trial(trial_path)
+    if not kv:
+        try:
+            os.unlink(trial_path)
+        except OSError:
+            pass
+        return 0
+    pid = kv.get("pid", "")
+    st = kv.get("start_time", "")
+    bid = kv.get("boot_id", "")
+    board = kv.get("board") or board_of(args.dt)
+    unit = kv.get("unit") or wiring.unit_id(args.dt)
+    bundle = kv.get("bundle", "")
+    proc_root = getattr(args, "proc_root", "/proc")
+    if pid and st and wiring.proc_start_time(pid, proc_root=proc_root) == st:
+        if wiring.active_trial(board, unit, trial_path=trial_path, lock_path=args.upgrade_lock, proc_root=proc_root):
+            return 0
+    return _enforce_trial_teardown(
+        board, unit, bundle, pid, st, bid,
+        setting=args.setting, trial_path=trial_path, lock_path=args.upgrade_lock,
+        state=args.state, v2_unit=_current_v2_unit(args.v2_unit),
+        conf_path=args.conf, proc_root=proc_root,
+    )
+
+
 def interface(args):
     """speakerguardd.service ExecStartPre, after its ExecCondition (`v2`)
     placed this Mac on v2: on a dual kernel, put the speakers on the v2
     lease for the supervisor that starts next (every start, so a restart
-    after the kernel went back to the volume lock takes it again). A no-op
-    on a kernel with one interface and on a Mac the upgrade did not switch.
-    Fails (the start fails; Restart= tries again) only when the kernel
-    refuses the switch."""
+    after the kernel went back to the volume lock takes it again). Also, on
+    both dual and v2-only kernels, if this start is an uncommitted trial under
+    /run/aurora-speaker-upgrade/trial, arm a pidfd watcher for the upgrade
+    process so a killed upgrade never leaves an unchecked trial running."""
     dt = getattr(args, "dt", DT)
     iface, card = kernel_interface(args.wait, dt=dt)
-    if iface != "dual":
+    if iface not in ("dual", "v2"):
         return 0
     board = board_of(dt)
     unit = wiring.unit_id(dt)
     state = getattr(args, "state", "/var/lib/speakerguardd")
-    setting = upgrade_setting(
-        args.setting,
-        board=board,
-        unit=unit,
-        state=state,
-        trial=getattr(args, "trial_setting", None),
-        lock=getattr(args, "upgrade_lock", None),
-    )
-    if setting not in ("v2", "trial"):
-        log("not switching the speaker interface: the upgrade did not switch this Mac to v2")
-        return 0
-    try:
-        if wiring.interface_lease(card):
-            log(f"{INTERFACE_CONTROL!r} = {wiring.IF_LEASE!r} on {card}: speakerguardd v2 takes the lease next")
-        else:
-            log(f"{INTERFACE_CONTROL!r} is already {wiring.IF_LEASE!r} on {card}")
-    except (wiring.Refused, OSError, subprocess.TimeoutExpired) as e:
-        log(f"the speaker interface switch failed: {e}")
+    if iface == "dual":
+        setting = upgrade_setting(
+            args.setting,
+            board=board,
+            unit=unit,
+            state=state,
+            trial=getattr(args, "trial_setting", None),
+            lock=getattr(args, "upgrade_lock", None),
+        )
+        if setting not in ("v2", "trial"):
+            log("not switching the speaker interface: the upgrade did not switch this Mac to v2")
+            return 0
+        try:
+            if wiring.interface_lease(card):
+                log(f"{INTERFACE_CONTROL!r} = {wiring.IF_LEASE!r} on {card}: speakerguardd v2 takes the lease next")
+            else:
+                log(f"{INTERFACE_CONTROL!r} is already {wiring.IF_LEASE!r} on {card}")
+        except (wiring.Refused, OSError, subprocess.TimeoutExpired) as e:
+            log(f"the speaker interface switch failed: {e}")
+            return 1
+    if not _arm_trial_watcher(args, board, unit, state):
         return 1
     return 0
 
@@ -447,7 +768,7 @@ def _decide(args):
 
 def main():
     ap = argparse.ArgumentParser(prog="speakerguardd-gate")
-    ap.add_argument("cmd", choices=["prepare", "v2", "legacy", "explain", "interface"])
+    ap.add_argument("cmd", choices=["prepare", "v2", "legacy", "explain", "interface", "trial-watch", "cleanup-trial"])
     ap.add_argument("--gate", default="/usr/share/speakerguardd/gate.json")
     ap.add_argument("--dt", default=DT)
     ap.add_argument("--state", default="/var/lib/speakerguardd")
@@ -464,9 +785,21 @@ def main():
                     help="lock file held by aurora-speaker-upgrade during an active trial")
     ap.add_argument("--seat-pending", default=SEAT_PENDING,
                     help="marker written by aurora-speaker-upgrade while waiting for the first seat0 user")
+    ap.add_argument("--pid", help="trial-watch: PID of the upgrade process owning the trial")
+    ap.add_argument("--start-time", help="trial-watch: /proc/<pid>/stat field 22 start time of the trial owner")
+    ap.add_argument("--boot-id", default="", help="trial-watch: kernel boot_id of the trial")
+    ap.add_argument("--board", help="trial-watch: board id of this Mac")
+    ap.add_argument("--unit", help="trial-watch: 64-hex unit id of this Mac")
+    ap.add_argument("--bundle", help="trial-watch: trial bundle directory path")
+    ap.add_argument("--v2-unit", default=None, help="trial-watch/cleanup-trial: supervisor systemd unit name")
+    ap.add_argument("--conf", default=SPEAKERGUARDD_CONF, help="trial-watch/cleanup-trial: speakerguardd.conf path")
     args = ap.parse_args()
     if args.cmd == "interface":
         return interface(args)
+    if args.cmd == "trial-watch":
+        return cmd_trial_watch(args)
+    if args.cmd == "cleanup-trial":
+        return cmd_cleanup_trial(args)
     if args.cmd == "legacy":
         log("not starting: speakerguardd v2 is the only speaker protection; the older daemons never start "
             "(this is a leftover drop-in from an older package)")

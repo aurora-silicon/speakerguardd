@@ -3758,6 +3758,204 @@ class Gate(Base):
             f.write(f"v2\nboard=j773g\nunit={unit}\nbundle={outside}\n")
         self.assertIsNone(prov.wiring.persistent_interface_setting(setting, "j773g", unit))
 
+    def test_interface_arms_trial_watcher_only_for_uncommitted_trial(self):
+        """`speakerguardd-gate interface` arms a pidfd trial-watch transient
+        unit ONLY when starting under an uncommitted /run/trial (on both dual
+        and v2-only kernels), fails closed if systemd-run fails, and NEVER
+        arms a watcher for a committed service."""
+        import fcntl
+        self.board("j773g")
+        unit = prov.wiring.unit_id(self.dt)
+        store_dir = os.path.join(self.t, "store")
+        b_old = os.path.join(store_dir, "bundles", "1" * 64)
+        b_new = os.path.join(store_dir, "bundles", "2" * 64)
+        for b in (b_old, b_new):
+            os.makedirs(b, exist_ok=True)
+            with open(os.path.join(b, "manifest.json"), "w") as f:
+                f.write("{}\n")
+        setting = os.path.join(store_dir, "interface")
+        trial = os.path.join(self.t, "trial")
+        lock = os.path.join(self.t, "upgrade.lock")
+        conf = os.path.join(self.t, "speakerguardd.conf")
+
+        spawned = []
+        state = {"iface": "v2", "spawn_rc": 0}
+        self.patch(gate, "kernel_interface", lambda wait, **kw: (state["iface"], "AppleJ773g"))
+        self.patch(gate.wiring, "interface_lease", lambda card: True)
+        orig_run = gate.subprocess.run
+
+        def fake_run(cmd, *a, **kw):
+            if cmd and cmd[0] == "systemd-run":
+                spawned.append(cmd)
+                return types.SimpleNamespace(returncode=state["spawn_rc"], stdout="", stderr="fail" if state["spawn_rc"] else "")
+            return orig_run(cmd, *a, **kw)
+
+        self.patch(gate.subprocess, "run", fake_run)
+        a = types.SimpleNamespace(
+            wait=0, setting=setting, dt=self.dt, state=self.p.state,
+            trial_setting=trial, upgrade_lock=lock, conf=conf, v2_unit="speakerguardd-v2.service",
+        )
+
+        # 1. Committed setting with NO active trial -> never spawns a watcher.
+        with open(setting, "w") as f:
+            f.write(f"v2\nboard=j773g\nunit={unit}\nbundle={b_old}\n")
+        self.assertEqual(gate.interface(a), 0)
+        self.assertEqual(spawned, [])
+
+        # 2. Active trial for NEW bundle while lock is held -> spawns watcher on both v2 and dual.
+        pid = os.getpid()
+        st_time = prov.wiring.proc_start_time(pid)
+        bid = prov.wiring.boot_id()
+        fd = os.open(lock, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            os.ftruncate(fd, 0)
+            os.pwrite(fd, f"pid={pid}\nstart_time={st_time}\nboot_id={bid}\n".encode(), 0)
+            with open(trial, "w") as f:
+                f.write(f"interface=v2\nboard=j773g\nunit={unit}\nboot_id={bid}\npid={pid}\nstart_time={st_time}\nbundle={b_new}\n")
+            for kiface in ("v2", "dual"):
+                spawned.clear()
+                state["iface"] = kiface
+                state["spawn_rc"] = 0
+                self.assertEqual(gate.interface(a), 0)
+                self.assertEqual(len(spawned), 1, kiface)
+                self.assertIn("trial-watch", spawned[0])
+                self.assertIn(b_new, spawned[0])
+
+            # 3. If systemd-run fails -> fails closed (exit 1, never runs unwatched trial).
+            spawned.clear()
+            state["spawn_rc"] = 1
+            self.assertEqual(gate.interface(a), 1)
+            self.assertEqual(len(spawned), 1)
+
+            # 4. Once committed to b_new -> no watcher spawned even if trial file momentarily exists.
+            with open(setting, "w") as f:
+                f.write(f"v2\nboard=j773g\nunit={unit}\nbundle={b_new}\n")
+            spawned.clear()
+            state["spawn_rc"] = 0
+            self.assertEqual(gate.interface(a), 0)
+            self.assertEqual(spawned, [])
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+
+    def test_trial_watch_pidfd_stops_uncommitted_restores_verified_and_keeps_committed(self):
+        """Real pidfd_open + SIGKILL on a forked child process:
+        - New held Mac killed before commit -> stops v2 + deactivates graph, removes trial.
+        - Already-verified Mac killed before commit -> restarts v2 onto untouched OLD tuning.
+        - Committed normally -> keeps v2 running untouched (0 systemctl stop/restart).
+        - Reused PID / mismatched start_time -> returns immediately without waiting.
+        - cleanup-trial fast no-op when absent; cleans dead trial; spares live trial."""
+        import fcntl
+        import signal
+        self.board("j773g")
+        unit = prov.wiring.unit_id(self.dt)
+        store_dir = os.path.join(self.t, "store")
+        b_old = os.path.join(store_dir, "bundles", "3" * 64)
+        b_new = os.path.join(store_dir, "bundles", "4" * 64)
+        for b in (b_old, b_new):
+            os.makedirs(b, exist_ok=True)
+            with open(os.path.join(b, "manifest.json"), "w") as f:
+                f.write("{}\n")
+        setting = os.path.join(store_dir, "interface")
+        trial = os.path.join(self.t, "trial")
+        lock = os.path.join(self.t, "upgrade.lock")
+        conf = os.path.join(self.t, "speakerguardd.conf")
+        bid = prov.wiring.boot_id()
+
+        def fork_sleeper():
+            r_fd, w_fd = os.pipe()
+            cpid = os.fork()
+            if cpid == 0:
+                os.close(r_fd)
+                lfd = os.open(lock, os.O_CREAT | os.O_RDWR, 0o600)
+                fcntl.flock(lfd, fcntl.LOCK_EX)
+                os.write(w_fd, b"1")
+                os.close(w_fd)
+                while True:
+                    time.sleep(10)
+            os.close(w_fd)
+            os.read(r_fd, 1)
+            os.close(r_fd)
+            return cpid, prov.wiring.proc_start_time(cpid)
+
+        calls = []
+
+        def fake_run(cmd, *a, **kw):
+            calls.append(list(cmd))
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        self.patch(gate.subprocess, "run", fake_run)
+
+        # Case 1: New held Mac killed with SIGKILL before commit -> stop v2 + deactivate.
+        if os.path.exists(setting):
+            os.unlink(setting)
+        with open(conf, "w") as f:
+            f.write(f"SGV2_TUNING={b_new}\n")
+        cpid, cst = fork_sleeper()
+        with open(trial, "w") as f:
+            f.write(f"interface=v2\nboard=j773g\nunit={unit}\nboot_id={bid}\npid={cpid}\nstart_time={cst}\nbundle={b_new}\n")
+        os.kill(cpid, signal.SIGKILL)
+        os.waitpid(cpid, 0)
+        calls.clear()
+        a = types.SimpleNamespace(
+            pid=str(cpid), start_time=cst, boot_id=bid, board="j773g", unit=unit,
+            bundle=b_new, setting=setting, trial_setting=trial, upgrade_lock=lock,
+            state=self.p.state, v2_unit="speakerguardd-v2.service", conf=conf, dt=self.dt,
+        )
+        self.assertEqual(gate.cmd_trial_watch(a), 0)
+        self.assertFalse(os.path.exists(trial))
+        self.assertIn(["systemctl", "stop", "speakerguardd-v2.service"], calls)
+        self.assertTrue(any(c[-1] == "deactivate" for c in calls), calls)
+        self.assertFalse(any(c[:2] == ["systemctl", "restart"] for c in calls), calls)
+
+        # Case 2: Already-verified Mac (OLD committed) killed before commit -> restart v2 onto OLD.
+        with open(setting, "w") as f:
+            f.write(f"v2\nboard=j773g\nunit={unit}\nbundle={b_old}\n")
+        cpid, cst = fork_sleeper()
+        with open(trial, "w") as f:
+            f.write(f"interface=v2\nboard=j773g\nunit={unit}\nboot_id={bid}\npid={cpid}\nstart_time={cst}\nbundle={b_new}\n")
+        os.kill(cpid, signal.SIGKILL)
+        os.waitpid(cpid, 0)
+        calls.clear()
+        a.pid, a.start_time = str(cpid), cst
+        self.assertEqual(gate.cmd_trial_watch(a), 0)
+        self.assertFalse(os.path.exists(trial))
+        self.assertIn(["systemctl", "restart", "speakerguardd-v2.service"], calls)
+        self.assertFalse(any(c[:2] == ["systemctl", "stop"] for c in calls), calls)
+
+        # Case 3: Upgrade commits exact trial bundle b_new and exits -> v2 NOT stopped or restarted!
+        with open(setting, "w") as f:
+            f.write(f"v2\nboard=j773g\nunit={unit}\nbundle={b_new}\n")
+        cpid, cst = fork_sleeper()
+        with open(trial, "w") as f:
+            f.write(f"interface=v2\nboard=j773g\nunit={unit}\nboot_id={bid}\npid={cpid}\nstart_time={cst}\nbundle={b_new}\n")
+        os.kill(cpid, signal.SIGKILL)
+        os.waitpid(cpid, 0)
+        calls.clear()
+        a.pid, a.start_time = str(cpid), cst
+        self.assertEqual(gate.cmd_trial_watch(a), 0)
+        self.assertEqual(calls, [])
+
+        # Case 4: PID reuse / mismatched start_time returns immediately without blocking on live self PID.
+        t0 = time.monotonic()
+        gate._wait_pid_exit(os.getpid(), "999999999999")
+        self.assertLess(time.monotonic() - t0, 1.0)
+
+        # Case 5: cleanup-trial fast no-op when no trial file exists; cleans dead trial.
+        calls.clear()
+        if os.path.exists(trial):
+            os.unlink(trial)
+        self.assertEqual(gate.cmd_cleanup_trial(a), 0)
+        self.assertEqual(calls, [])
+        if os.path.exists(setting):
+            os.unlink(setting)
+        with open(trial, "w") as f:
+            f.write(f"interface=v2\nboard=j773g\nunit={unit}\nboot_id={bid}\npid={cpid}\nstart_time={cst}\nbundle={b_new}\n")
+        self.assertEqual(gate.cmd_cleanup_trial(a), 0)
+        self.assertFalse(os.path.exists(trial))
+        self.assertIn(["systemctl", "stop", "speakerguardd-v2.service"], calls)
+
     def test_copied_interface_file_rejected_and_legacy_corroborated_accepted(self):
         """Requirement (4): interface=v2 copied from another Mac is never
         consent for this one (neither bound with another board/unit nor bare

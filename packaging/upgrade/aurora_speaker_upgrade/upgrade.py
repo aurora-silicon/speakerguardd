@@ -187,38 +187,122 @@ def say(msg):
 
 # --- the store -------------------------------------------------------------
 
+_FSYNC_UNSUPPORTED = frozenset({
+    errno.EINVAL,
+    getattr(errno, "ENOTSUP", errno.EINVAL),
+    getattr(errno, "EOPNOTSUPP", errno.EINVAL),
+})
+
+
+def _fsync_fd(fd, path):
+    """Fsync `fd`. Only EINVAL/ENOTSUP/EOPNOTSUPP (filesystem does not support
+    fsync on this object) are passed over with a log line; real errors such as
+    EIO or ENOSPC propagate and abort before commit."""
+    try:
+        os.fsync(fd)
+    except OSError as e:
+        if e.errno in _FSYNC_UNSUPPORTED:
+            say(f"note: fsync not supported on {path} ({e.strerror}); continuing")
+            return
+        raise
+
+
 def _fsync_dir(path):
-    """Best-effort fsync of a directory for rename/unlink crash durability."""
+    """Fsync a directory for rename/unlink crash durability. Only
+    EINVAL/ENOTSUP/EOPNOTSUPP are passed over with a log line; real I/O errors
+    (EIO, ENOSPC, etc.) raise."""
     if not path:
         return
     try:
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_CLOEXEC)
-    except OSError:
-        return
+    except OSError as e:
+        if e.errno in _FSYNC_UNSUPPORTED:
+            say(f"note: directory fsync not supported on {path} ({e.strerror}); continuing")
+            return
+        raise
     try:
-        os.fsync(fd)
-    except OSError:
-        pass
+        _fsync_fd(fd, path)
     finally:
         os.close(fd)
 
 
 def _fsync_tree(root):
-    """Fsync every file and directory under `root` before publishing it."""
-    for dirpath, _dirnames, filenames in os.walk(root, topdown=False):
+    """Fsync every file and directory under `root` before publishing it. Real
+    I/O errors (EIO, ENOSPC, etc.) propagate and stop the run before commit."""
+    def _on_walk_error(err):
+        raise err
+
+    for dirpath, _dirnames, filenames in os.walk(root, topdown=False, onerror=_on_walk_error):
         for fname in filenames:
             fpath = os.path.join(dirpath, fname)
+            fd = os.open(fpath, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
             try:
-                fd = os.open(fpath, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
-            except OSError:
-                continue
-            try:
-                os.fsync(fd)
-            except OSError:
-                pass
+                _fsync_fd(fd, fpath)
             finally:
                 os.close(fd)
         _fsync_dir(dirpath)
+
+
+def _bundle_dir_matches(target, bundle):
+    """Return True iff `target` is a root/self-owned real directory whose
+    entire file tree matches every relative path and byte of `bundle`, with no
+    symlinks, missing files, corrupted files, or extra files."""
+    if not target or not os.path.lexists(target):
+        return False
+    allowed_uids = (0, os.geteuid())
+    try:
+        st = os.lstat(target)
+    except OSError:
+        return False
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid not in allowed_uids:
+        return False
+    expected = {os.path.normpath(k): v for k, v in bundle.items()}
+    seen = set()
+    walk_err = []
+
+    def _on_err(err):
+        walk_err.append(err)
+
+    for dirpath, dirnames, filenames in os.walk(target, topdown=True, followlinks=False, onerror=_on_err):
+        if walk_err:
+            return False
+        for dname in dirnames:
+            dpath = os.path.join(dirpath, dname)
+            try:
+                dst = os.lstat(dpath)
+            except OSError:
+                return False
+            if not stat.S_ISDIR(dst.st_mode) or dst.st_uid not in allowed_uids:
+                return False
+        for fname in filenames:
+            fpath = os.path.join(dirpath, fname)
+            rel = os.path.normpath(os.path.relpath(fpath, target))
+            if rel not in expected:
+                return False
+            try:
+                fst = os.lstat(fpath)
+            except OSError:
+                return False
+            if not stat.S_ISREG(fst.st_mode) or fst.st_uid not in allowed_uids:
+                return False
+            want = expected[rel]
+            if fst.st_size != len(want):
+                return False
+            try:
+                fd = os.open(fpath, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+                try:
+                    with os.fdopen(fd, "rb") as f:
+                        actual = f.read()
+                except BaseException:
+                    raise
+            except OSError:
+                return False
+            if actual != want:
+                return False
+            seen.add(rel)
+    if walk_err:
+        return False
+    return seen == set(expected)
 
 
 def _file_sha256(path):
@@ -259,7 +343,7 @@ class Store:
             json.dump(state, f, indent=2, sort_keys=True)
             f.write("\n")
             f.flush()
-            os.fsync(f.fileno())
+            _fsync_fd(f.fileno(), tmp)
         os.rename(tmp, self.state_path)
         _fsync_dir(self.root)
 
@@ -279,10 +363,13 @@ class Store:
         with contextlib.suppress(FileNotFoundError):
             os.unlink(self.staged_path)
 
-    def ensure_bundle(self, bundle):
+    def ensure_bundle(self, bundle, *, protected_paths=None):
         """Write `bundle` into its own content-addressed directory
         `<store>/bundles/<digest>` without touching any existing committed
-        bundle or legacy `<store>/bundle`. Returns the target directory path."""
+        bundle or legacy `<store>/bundle`. Verifies every file in an existing
+        folder before reusing it; if an uncommitted folder is corrupt or
+        incomplete, sets it aside and writes a fresh verified copy (never
+        touching a committed/verified folder). Returns the target path."""
         self.ensure()
         d = digest(bundle)
         if not d or "/" in d or d in (".", ".."):
@@ -291,25 +378,40 @@ class Store:
         os.chmod(self.bundles_dir, 0o700)
         target = os.path.join(self.bundles_dir, d)
         if os.path.lexists(target):
+            if _bundle_dir_matches(target, bundle):
+                return target
+            # Existing folder is broken/incomplete: NEVER touch a committed or
+            # protected verified tuning folder!
+            protected = set()
+            cb = committed_bundle_path(self.interface)
+            for p in (cb, *(protected_paths or ())):
+                if p and os.path.lexists(p):
+                    with contextlib.suppress(OSError):
+                        protected.add(os.path.realpath(p))
             try:
-                st = os.lstat(target)
-                if stat.S_ISDIR(st.st_mode) and st.st_uid in (0, os.geteuid()):
-                    if audio_tuning.MANIFEST not in bundle:
-                        return target
-                    mf = os.path.join(target, audio_tuning.MANIFEST)
-                    if os.path.isfile(mf) and _file_sha256(mf) == d:
-                        return target
+                target_real = os.path.realpath(target)
             except OSError:
-                pass
+                target_real = None
+            if target_real and target_real in protected:
+                raise Refused(
+                    f"verified committed tuning folder {target} failed full-file check; "
+                    "refusing to overwrite verified tuning"
+                )
         tmp = os.path.join(self.bundles_dir, f".{d}.{os.getpid()}.new")
+        broken = os.path.join(self.bundles_dir, f".{d}.{os.getpid()}.broken")
         collect.rmtree(tmp)
+        collect.rmtree(broken)
         try:
             collect.write_bundle(bundle, tmp)
             _fsync_tree(tmp)
+            if os.path.lexists(target):
+                say(f"setting aside broken uncommitted bundle folder {target} and rewriting it")
+                os.rename(target, broken)
+                _fsync_dir(self.bundles_dir)
             try:
                 os.rename(tmp, target)
             except OSError:
-                if os.path.isdir(target) and not os.path.islink(target):
+                if _bundle_dir_matches(target, bundle):
                     collect.rmtree(tmp)
                     return target
                 raise
@@ -317,6 +419,8 @@ class Store:
         except BaseException:
             collect.rmtree(tmp)
             raise
+        finally:
+            collect.rmtree(broken)
         return target
 
     def put_bundle(self, bundle):
@@ -887,7 +991,7 @@ def write_atomic_root(path, text, mode=0o600, dir_mode=0o700):
             if n <= 0:
                 raise OSError("short write")
             view = view[n:]
-        os.fsync(fd)
+        _fsync_fd(fd, tmp)
     except BaseException:
         os.close(fd)
         with contextlib.suppress(OSError):
@@ -2974,7 +3078,18 @@ def _cmd_run(a):
         # board+unit-bound v2 interface setting AND the verified tuning bundle
         # path together. Old bundle folders are kept intact until the next
         # clean start.
-        write_interface(store.interface, board, unit_id, bundle_path=trial_bundle)
+        try:
+            write_interface(store.interface, board, unit_id, bundle_path=trial_bundle)
+        except BaseException:
+            with prepare_locked(a):
+                need_v2_restart = back_to_floor(
+                    store, state, mode, card, restart_v2=False,
+                    trial_path=trial_path, keep_verified=was_verified,
+                )
+            if need_v2_restart:
+                with contextlib.suppress(Exception):
+                    systemctl("restart", "--no-block", v2_unit())
+            raise
         clear_trial(path=trial_path)
         store.clear_staged()
         if "provision_conf_before" not in state:
@@ -3267,10 +3382,33 @@ def cmd_interface_apply(a):
 ACK_FLAG = "--i-understand-preview"
 
 
+def cmd_cleanup_trial(a):
+    """Fast ExecStopPost hook for aurora-speaker-upgrade.service: if no /run
+    trial file exists, exits 0 immediately. Otherwise delegates to
+    speakerguardd-gate cleanup-trial to stop or restore an uncommitted dead
+    trial fail-closed."""
+    tpath = trial_setting_path(a)
+    if not os.path.lexists(tpath):
+        return EXIT_OK
+    gate = tool("speakerguardd-gate")
+    if not gate:
+        return EXIT_OK
+    store = Store(a.store)
+    r = run([
+        gate, "cleanup-trial",
+        "--setting", store.interface,
+        "--trial-setting", tpath,
+        "--upgrade-lock", LOCK,
+        "--state", STATE_V2,
+        "--v2-unit", v2_unit(),
+    ], timeout=60)
+    return EXIT_OK if r.returncode == 0 else EXIT_ERROR
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="aurora-speaker-upgrade", description=__doc__.split("\n\n")[0])
     ap.add_argument("cmd", nargs="?", default="run",
-                    choices=["run", "check", "collect", "status", "interface-apply", "revert"])
+                    choices=["run", "check", "collect", "status", "interface-apply", "cleanup-trial", "revert"])
     # Gone (no older protection to go back to); refused with the reason.
     ap.add_argument("--revert", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--check", action="store_true",
@@ -3311,10 +3449,10 @@ def main(argv=None):
         ap.error("collect needs --out")
     os.umask(0o077)
     cmds = {"run": cmd_run, "check": cmd_check, "collect": cmd_collect, "status": cmd_status,
-            "interface-apply": cmd_interface_apply}
+            "interface-apply": cmd_interface_apply, "cleanup-trial": cmd_cleanup_trial}
     held_lock = False
     try:
-        if a.cmd in ("status", "interface-apply"):
+        if a.cmd in ("status", "interface-apply", "cleanup-trial"):
             # Never behind the lock: status only reads, and interface-apply
             # only repeats the gate's switch; neither waits for a run.
             return cmds[a.cmd](a)
