@@ -1105,15 +1105,46 @@ def read_binding(path):
         return dict(line.strip().split("=", 1) for line in f if "=" in line)
 
 
-def prior_v2_running(state, board, unit):
-    """True when this Mac (same board and unit) already passed both
-    provisioning and the silent wiring self-check on disk before (e.g. an
-    existing v2-only install running from the installer's bundle before
-    boot_allow_aids was enforced in gate/provision). Never matches a fresh
-    install, a different Mac's disk, a failed self-check, or an in-progress
-    manual aurora-speaker-upgrade run whose consent was not committed."""
+EXISTING_V2_BIND = "existing-v2.bind"
+
+
+def _write_existing_v2_bind(path, board, unit):
+    tmp = f"{path}.{os.getpid()}.tmp"
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        try:
+            os.write(fd, f"board={board}\nunit={unit}\n".encode())
+        finally:
+            os.close(fd)
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def prior_v2_running(state, board, unit, *, record=False):
+    """True when this Mac (same board and unit) already ran v2 from the
+    installer's bundle before boot_allow_aids was enforced in gate/provision.
+
+    Once recognized from a root-owned passing provision.bind (without
+    consent=upgrade) and passing selfcheck.bind (with a non-empty wiring hash,
+    and without demanding equal kernel or params_sha256 so kernel updates stay
+    working), `record=True` persists a root-only existing-v2.bind marker bound
+    to (board, unit) so one transient provision or self-check failure never
+    silences an existing working Mac permanently. Never matches a fresh
+    install, a different Mac's disk, an empty/'-' wiring record, or an
+    in-progress or rolled-back manual aurora-speaker-upgrade run."""
     if not board or not re.fullmatch(r"[0-9a-f]{64}", unit or ""):
         return False
+    marker = os.path.join(state, EXISTING_V2_BIND)
+    try:
+        mb = read_binding(marker)
+    except OSError:
+        mb = None
+    if mb is not None and mb.get("board") == board and mb.get("unit") == unit:
+        return True
     try:
         pb = read_binding(os.path.join(state, "provision.bind"))
         sb = read_binding(os.path.join(state, "selfcheck.bind"))
@@ -1127,6 +1158,11 @@ def prior_v2_running(state, board, unit):
         return False
     if sb.get("result") != "pass" or sb.get("board") != board:
         return False
+    wiring_id = (sb.get("wiring") or "").strip()
+    if not wiring_id or wiring_id == "-":
+        return False
+    if record:
+        _write_existing_v2_bind(marker, board, unit)
     return True
 
 

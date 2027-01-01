@@ -3142,3 +3142,122 @@ class SameSessionRetryAndPrepareLock(unittest.TestCase):
                 with self.assertRaises(up.AmpFault):
                     up._cmd_run(a)
             self.assertEqual(attempts[0], 1)
+
+    def test_v2_only_rollback_restarts_v2_after_releasing_prepare_lock(self):
+        """On a v2-only kernel, rolling back from NoSeatUser, selfcheck
+        failure, or live-check failure must release prepare.lock BEFORE calling
+        `systemctl restart speakerguardd-v2.service` so systemd's own
+        speakerguardd-v2-provision.service cannot deadlock on prepare.lock."""
+        import contextlib
+        import fcntl
+        import json
+        import tempfile
+        import types
+        from unittest import mock
+        from aurora_speaker_upgrade import upgrade as up
+
+        for stage in ("no-seat", "selfcheck-fail", "live-fail"):
+            with self.subTest(stage=stage), tempfile.TemporaryDirectory() as d:
+                store_dir = os.path.join(d, "store")
+                scratch = os.path.join(d, "scratch")
+                prov_conf = os.path.join(d, "provision.conf")
+                seat_pending = os.path.join(d, "run", "seat-pending")
+                prep_lock = os.path.join(d, "run", "prepare.lock")
+                bundle = {"manifest.json": json.dumps({"unit_id": "u1", "aid": "AID36", "macos_build": "26B123"}).encode()}
+                prov = {"source": "UniversalMac.ipsw", "macos_build": "26B123", "aid": "AID36"}
+                restart_lock_free = []
+
+                def fake_systemctl(*args):
+                    if args[:1] == ("restart",):
+                        # Verify prepare.lock is NOT held when systemctl restart runs!
+                        fd = os.open(prep_lock, os.O_RDWR | os.O_CREAT, 0o600)
+                        try:
+                            try:
+                                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                                free = True
+                                fcntl.flock(fd, fcntl.LOCK_UN)
+                            except BlockingIOError:
+                                free = False
+                        finally:
+                            os.close(fd)
+                        restart_lock_free.append((args, free, up._prepare_lock_depth))
+                    return mock.Mock(returncode=0, stdout="", stderr="")
+
+                def fake_provision(_s, _a):
+                    if stage == "no-seat":
+                        raise up.NoSeatUser("no seat user yet")
+
+                def fake_selfcheck(_a, _m, **_kw):
+                    if stage == "selfcheck-fail":
+                        raise up.Refused("selfcheck refused")
+                    return True
+
+                def fake_live(_a, **_kw):
+                    if stage == "live-fail":
+                        raise up.Refused("live pilots failed")
+                    return True
+
+                class FakeId:
+                    board, acoustic, unit = "j773g", 36, "u1"
+                    def __init__(self, adt=None): pass
+                    def matches_dt(self): return True
+
+                a = types.SimpleNamespace(
+                    store=store_dir, adt=None, at_boot=False, force=False, no_switch=False,
+                    ipsw=None, scratch=scratch, chosen="", installer_dirs=[],
+                    seat_pending=seat_pending, prepare_lock=prep_lock,
+                    notice=os.path.join(d, "motd"),
+                )
+                patches = [
+                    mock.patch.object(up, "PROVISION_CONF", prov_conf),
+                    mock.patch.object(up.collect, "Identity", FakeId),
+                    mock.patch.object(up, "wait_interface_mode", lambda w: ("v2-only", "0")),
+                    mock.patch.object(up, "card_identity", lambda c: "AppleJ773G"),
+                    mock.patch.object(up, "collect_key", lambda i, a: "k1"),
+                    mock.patch.object(up, "acquire_waiting", lambda i, a, w: (bundle, prov)),
+                    mock.patch.object(up, "same_speaker_card", lambda m, c, id_: None),
+                    mock.patch.object(up, "seat0_session", lambda: ("1", "alice", "user")),
+                    mock.patch.object(up, "seat0_host", lambda: "alice"),
+                    mock.patch.object(up, "provision", fake_provision),
+                    mock.patch.object(up, "selfcheck", fake_selfcheck),
+                    mock.patch.object(up, "systemctl", fake_systemctl),
+                    mock.patch.object(up, "starts_at_boot", lambda u: True),
+                    mock.patch.object(up, "v2_unit", lambda: "speakerguardd-v2.service"),
+                    mock.patch.object(up, "v2_log", lambda u: ""),
+                    mock.patch.object(up, "wait_v2", lambda played: True),
+                    mock.patch.object(up, "selfcheck_live", fake_live),
+                    mock.patch.object(up, "say"),
+                ]
+                want_exc = up.NoSeatUser if stage == "no-seat" else up.Refused
+                with contextlib.ExitStack() as stack:
+                    for p in patches:
+                        stack.enter_context(p)
+                    with self.assertRaises(want_exc):
+                        up._cmd_run(a)
+                expected_restarts = 2 if stage == "live-fail" else 1
+                self.assertEqual(len(restart_lock_free), expected_restarts, restart_lock_free)
+                for args, free, depth in restart_lock_free:
+                    self.assertEqual(args, ("restart", "speakerguardd-v2.service"))
+                    self.assertTrue(free, f"prepare.lock still held during {args}")
+                    self.assertEqual(depth, 0)
+                self.assertFalse(os.path.exists(up.Store(store_dir).interface))
+
+    def test_back_to_floor_direct_call_inside_prepare_locked_uses_no_block(self):
+        """Defense in depth: even a direct back_to_floor() call while holding
+        prepare_locked() on v2-only uses --no-block so it cannot deadlock."""
+        import tempfile
+        import types
+        from unittest import mock
+        from aurora_speaker_upgrade import upgrade as up
+
+        with tempfile.TemporaryDirectory() as d:
+            a = types.SimpleNamespace(prepare_lock=os.path.join(d, "prepare.lock"))
+            store = types.SimpleNamespace(interface=os.path.join(d, "interface"), save=lambda st: None)
+            calls = []
+            with mock.patch.object(up, "systemctl", lambda *args: calls.append(args) or types.SimpleNamespace(returncode=0)), \
+                    mock.patch.object(up, "starts_at_boot", lambda u: True), \
+                    mock.patch.object(up, "v2_unit", lambda: "speakerguardd-v2.service"), \
+                    mock.patch.object(up, "PROVISION_CONF", os.path.join(d, "provision.conf")):
+                with up.prepare_locked(a):
+                    up.back_to_floor(store, {}, "v2-only", "AppleJ773G")
+            self.assertEqual(calls, [("restart", "--no-block", "speakerguardd-v2.service")])

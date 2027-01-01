@@ -366,7 +366,9 @@ def _decide(args):
         setting = upgrade_setting(getattr(args, "setting", None))
         state = getattr(args, "state", "/var/lib/speakerguardd")
         unit = wiring.unit_id(args.dt)
-        if not gen.boot_allowed(aid, gate) and setting != "v2" and not wiring.prior_v2_running(state, board, unit):
+        record_existing = getattr(args, "cmd", "v2") != "explain"
+        if (not gen.boot_allowed(aid, gate) and setting != "v2"
+                and not wiring.prior_v2_running(state, board, unit, record=record_existing)):
             raise wiring.Refused(
                 f"{aid} is not in playback_rows or boot_allow_aids and has no user consent yet "
                 "(run sudo aurora-speaker-upgrade to run the silent safety check and turn speakers on)"

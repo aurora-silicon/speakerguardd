@@ -895,6 +895,7 @@ def run_speakers(args, p):
            "speaker_id": speaker_id_raw(args.dt), "compiler": "-", "source": "-", "params_sha256": "-",
            "voicing_pre": "false", "protection_units": "-", "compile_refusals": -1, "provenance": "-", "compiled": False, "seat_user": "-", "seat_how": "-"}
     no_seat = False
+    consent_upgrade = False
     try:
         ensure_pipewire_graph_requirement(p, getattr(args, "graph_unit", None), read_kv(p.conf).get("SGV2_USER"))
         ensure_dir(p.state, 0o755, live)
@@ -915,10 +916,10 @@ def run_speakers(args, p):
         units = wiring.protection_units(wiring.tuning_dump(sargs, cli, strict=True))
         gen.qualification_policy(rec["board"], units)
         gen.playback_policy(ident.get("aid"), units)
-        consent_upgrade = False
         if not gen.boot_allowed(ident.get("aid")):
-            if _read_upgrade_interface(p) != "v2" and not wiring.prior_v2_running(p.state, rec["board"], rec["unit"]):
-                if not getattr(args, "allow_unlisted", False):
+            existing = wiring.prior_v2_running(p.state, rec["board"], rec["unit"], record=True)
+            if not existing:
+                if _read_upgrade_interface(p) != "v2" and not getattr(args, "allow_unlisted", False):
                     raise Failed(
                         f"{ident.get('aid')}: not in playback_rows or boot_allow_aids and has no user consent yet "
                         "(run sudo aurora-speaker-upgrade to run the silent safety check and turn speakers on)"
@@ -985,7 +986,7 @@ def run_speakers(args, p):
         # a session reads speakerguardd.conf, graph_state and selfcheck.json instead.
         write_atomic(p.report, json.dumps(rec, indent=1) + "\n", mode=0o600)
         bind_lines = [f"{k}={rec[k]}\n" for k in ["result", *BIND_KEYS]]
-        if rec["result"] == "pass" and consent_upgrade:
+        if consent_upgrade and rec["result"] in ("pass", "deferred"):
             bind_lines.append("consent=upgrade\n")
         write_atomic(p.bind, "".join(bind_lines), mode=0o600)
     except OSError as e:

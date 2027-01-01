@@ -2140,6 +2140,9 @@ def _cmd_run(a):
             note_switching(a)  # the login may have come during the download
             mark_preparing(a, "compile")
             retrying_loop = False
+            pending_exc = None
+            pending_fail = None
+            need_v2_restart = False
             with prepare_locked(a):
                 try:
                     write_file(PROVISION_CONF, provision_conf_with(read_text(PROVISION_CONF), store.bundle))
@@ -2165,8 +2168,8 @@ def _cmd_run(a):
                     # is done again. Written under prepare_locked before releasing
                     # it for `systemctl restart v2_unit()`.
                     write_file(store.interface, "v2\n", 0o600)
-                except NoSeatUser:
-                    back_to_floor(store, state, mode, card)
+                except NoSeatUser as e:
+                    need_v2_restart = back_to_floor(store, state, mode, card, restart_v2=False)
                     if getattr(a, "at_boot", False):
                         mark_seat_pending(getattr(a, "seat_pending", None))
                         # Reconcile after publishing seat-pending: a first login or
@@ -2179,7 +2182,7 @@ def _cmd_run(a):
                         else:
                             clear_retry_pending(a)
                     if not retrying_loop:
-                        raise
+                        pending_exc = e
                 except (Refused, Retry) as e:
                     retrying_seat = (
                         attempt == 0 and getattr(a, "at_boot", False)
@@ -2189,15 +2192,23 @@ def _cmd_run(a):
                     )
                     if not retrying_seat:
                         clear_preparing(a)
-                    back_to_floor(store, state, mode, card)
+                    need_v2_restart = back_to_floor(store, state, mode, card, restart_v2=False)
                     if retrying_seat:
                         say("seat0 changed during the switch; repeating immediately in the new session")
                         retrying_loop = True
                     else:
-                        switch_failed(a, seat, e)
-                        if isinstance(e, GraphUnsteady):
-                            unsteady_notice(a, mode, e)
-                        raise
+                        pending_fail = e
+            if pending_exc is not None:
+                if need_v2_restart:
+                    systemctl("restart", v2_unit())
+                raise pending_exc
+            if pending_fail is not None:
+                if need_v2_restart:
+                    systemctl("restart", v2_unit())
+                switch_failed(a, seat, pending_fail)
+                if isinstance(pending_fail, GraphUnsteady):
+                    unsteady_notice(a, mode, pending_fail)
+                raise pending_fail
             if retrying_loop:
                 continue
             systemctl("daemon-reload")
@@ -2230,15 +2241,17 @@ def _cmd_run(a):
                 if not retrying_seat:
                     clear_preparing(a)
                 with prepare_locked(a):
-                    back_to_floor(store, state, mode, card)
-                    if retrying_seat:
-                        say("seat0 changed during the live check; repeating immediately in the new session")
-                        retrying_loop = True
-                    else:
-                        switch_failed(a, seat, e)
-                        if isinstance(e, GraphUnsteady):
-                            unsteady_notice(a, mode, e)
-                        raise e
+                    need_v2_restart = back_to_floor(store, state, mode, card, restart_v2=False)
+                if retrying_seat:
+                    say("seat0 changed during the live check; repeating immediately in the new session")
+                    retrying_loop = True
+                else:
+                    if need_v2_restart:
+                        systemctl("restart", v2_unit())
+                    switch_failed(a, seat, e)
+                    if isinstance(e, GraphUnsteady):
+                        unsteady_notice(a, mode, e)
+                    raise e
             if retrying_loop:
                 continue
         state["switched"] = True
@@ -2409,12 +2422,17 @@ def v2_owns_speakers(mode, card, *, include_activating=False):
     return mode != "dual" or interface_get(card) == IF_V2
 
 
-def back_to_floor(store, state, mode, card):
+def back_to_floor(store, state, mode, card, *, restart_v2=True):
     """A switch that did not go through: the setting and provisioning's
     pointer to the bundle go, and on a dual kernel v2 lets the speakers go.
     No speaker daemon takes over and the interface is not written: the
     kernel returns to its volume lock by itself 30 s after the last lease
-    closes, at its own limit."""
+    closes, at its own limit.
+
+    On a v2-only kernel, restarting v2 synchronously while holding prepare.lock
+    deadlocks against speakerguardd-v2-provision.service. Callers inside
+    prepare_locked() pass restart_v2=False and restart v2 after releasing the
+    lock (returning True when a restart is needed)."""
     with contextlib.suppress(FileNotFoundError):
         os.unlink(store.interface)
     before = state.get("provision_conf_before")
@@ -2435,12 +2453,19 @@ def back_to_floor(store, state, mode, card):
         systemctl("stop", v2_unit())
         graph_deactivate()
         session_start()
+        return False
+    # A fleet kernel (v2 interface only): speakerguardd v2 as it ran
+    # before (with the installer's bundle, where that qualifies), or
+    # nothing.
+    if not starts_at_boot(v2_unit()):
+        return False
+    if not restart_v2:
+        return True
+    if _prepare_lock_depth > 0:
+        systemctl("restart", "--no-block", v2_unit())
     else:
-        # A fleet kernel (v2 interface only): speakerguardd v2 as it ran
-        # before (with the installer's bundle, where that qualifies), or
-        # nothing.
-        if starts_at_boot(v2_unit()):
-            systemctl("restart", v2_unit())
+        systemctl("restart", v2_unit())
+    return False
 
 
 def cmd_status(a):

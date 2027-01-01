@@ -3466,13 +3466,23 @@ class Gate(Base):
         self.checked()
         self.assertTrue(self.decide(iface="v2", gate_data=shipped, cmd="v2"))
 
-        # 5. Cloned disk (wrong unit) or failed selfcheck.bind never grants prior_v2_running.
-        b_wrong = dict(prov.read_kv(self.p.bind), unit="0" * 64)
-        prov.write_atomic(self.p.bind, "".join(f"{k}={v}\n" for k, v in b_wrong.items()))
+        # 5. Cloned disk (different Mac serial/unit, even with existing-v2.bind
+        #    on disk) never grants prior_v2_running.
+        with open(os.path.join(self.dt, "serial-number"), "wb") as f:
+            f.write(b"CLONEDMAC02\0")
         self.assertFalse(self.decide(iface="v2", gate_data=shipped, cmd="prepare"))
+        self.assertFalse(self.decide(iface="v2", gate_data=shipped, cmd="v2"))
+        # Restore original serial and verify a fresh Mac with failed selfcheck.bind
+        # (no existing-v2.bind yet) is refused.
+        with open(os.path.join(self.dt, "serial-number"), "wb") as f:
+            f.write(b"C02TEST0001\0")
+        existing_marker = os.path.join(self.p.state, prov.wiring.EXISTING_V2_BIND)
+        if os.path.exists(existing_marker):
+            os.unlink(existing_marker)
         prov.write_atomic(self.p.bind, "".join(f"{k}={v}\n" for k, v in b.items()))
         self.checked(result="fail")
         self.assertFalse(self.decide(iface="v2", gate_data=shipped, cmd="prepare"))
+        self.assertFalse(os.path.exists(existing_marker))
 
         # 6. LSID held type (AID50) stays refused even with --allow-unlisted and interface=v2.
         self.board("k116s")
@@ -3488,6 +3498,168 @@ class Gate(Base):
         self.ctl({"board": "k114s", "unit": "lsm2", "lsid": True, "aid": "AID49"})
         bad_gate = dict(shipped, boot_allow_aids="AID49")
         self.assertFalse(self.decide(iface="v2", gate_data=bad_gate, cmd="prepare"))
+
+    def _setup_aid36(self):
+        import gen
+        self.board("j773g")
+        self.ctl({"board": "j773g", "unit": "atsp", "aid": "AID36"})
+        self.setting = os.path.join(self.t, "upgrade-interface")
+        return gen.load_gate()
+
+    def _set_upgrade_interface(self, on):
+        os.makedirs(os.path.dirname(self.p.upgrade_interface), exist_ok=True)
+        for path in (self.setting, self.p.upgrade_interface):
+            if on:
+                with open(path, "w") as f:
+                    f.write("v2\n")
+            elif os.path.exists(path):
+                os.unlink(path)
+
+    def _seed_existing_aid36(self, shipped, *, kernel=None):
+        self._set_upgrade_interface(False)
+        self.assertEqual(self.run_(allow_unlisted=True), 0)
+        b = prov.read_kv(self.p.bind)
+        b.pop("consent", None)
+        if kernel is not None:
+            b["kernel"] = kernel
+        prov.write_atomic(self.p.bind, "".join(f"{k}={v}\n" for k, v in b.items()))
+        self.checked(**({"kernel": kernel} if kernel is not None else {}))
+
+    def test_failed_live_check_leaves_no_way_in(self):
+        """Manual aurora-speaker-upgrade on a held type (AID36): provision
+        (consent=upgrade), self-check passes, interface=v2, restart v2 (its
+        Requires= runs provisioning again), live check FAILS, back_to_floor
+        removes interface. Provisioning must keep consent=upgrade and never
+        write existing-v2.bind, so v2 stays OFF now and after every reboot."""
+        shipped = self._setup_aid36()
+        self.assertEqual(self.run_(allow_unlisted=True), 0)
+        self.assertEqual(prov.read_kv(self.p.bind).get("consent"), "upgrade")
+        self.checked()
+        self._set_upgrade_interface(True)
+        # Simulates speakerguardd-v2-provision.service during `systemctl restart v2`.
+        self.assertEqual(self.run_(), 0)
+        self.assertEqual(prov.read_kv(self.p.bind).get("consent"), "upgrade")
+        self.assertFalse(os.path.exists(os.path.join(self.p.state, prov.wiring.EXISTING_V2_BIND)))
+        # Live check fails -> back_to_floor removes interface=v2.
+        self._set_upgrade_interface(False)
+        self.assertFalse(self.decide(iface="v2", gate_data=shipped, cmd="v2"))
+        self.assertFalse(self.decide(iface="v2", gate_data=shipped, cmd="prepare"))
+
+    def test_existing_v2_survives_one_bad_selfcheck(self):
+        """An existing running AID36 persists existing-v2.bind on first
+        recognition so a single failed self-check still blocks v2 on that boot
+        but allows prepare + retry on the next start."""
+        shipped = self._setup_aid36()
+        self._seed_existing_aid36(shipped)
+        self.assertTrue(self.decide(iface="v2", gate_data=shipped, cmd="v2"))
+        marker = os.path.join(self.p.state, prov.wiring.EXISTING_V2_BIND)
+        self.assertTrue(os.path.exists(marker))
+        self.assertEqual(os.stat(marker).st_mode & 0o777, 0o600)
+        self.checked(result="fail")
+        # Bad boot stays safely muted; next boot can still prepare & re-check.
+        self.assertFalse(self.decide(iface="v2", gate_data=shipped, cmd="v2"))
+        self.assertTrue(self.decide(iface="v2", gate_data=shipped, cmd="prepare"))
+        self.assertEqual(self.run_(), 0)
+        self.checked()
+        self.assertTrue(self.decide(iface="v2", gate_data=shipped, cmd="v2"))
+
+    def test_existing_v2_survives_one_bad_provision(self):
+        """An existing running AID36 survives one transient provisioning
+        failure (e.g. speaker card late): v2 stays off on the failed boot, and
+        the next boot still prepares and starts v2."""
+        shipped = self._setup_aid36()
+        self._seed_existing_aid36(shipped)
+        self.assertTrue(self.decide(iface="v2", gate_data=shipped, cmd="v2"))
+        with mock.patch.object(prov, "find_card", side_effect=prov.Failed("no speaker card in time")):
+            self.assertEqual(self.run_(), 1)
+        self.assertFalse(self.decide(iface="v2", gate_data=shipped, cmd="v2"))
+        self.assertTrue(self.decide(iface="v2", gate_data=shipped, cmd="prepare"))
+        self.assertEqual(self.run_(), 0)
+        self.checked()
+        self.assertTrue(self.decide(iface="v2", gate_data=shipped, cmd="v2"))
+
+    def test_aborted_upgrade_then_deferred_before_login_stays_refused(self):
+        """Fresh AID36: manual upgrade reaches selfcheck=pass then aborts
+        without interface=v2; a later --allow-unlisted run before login gets
+        result=deferred and MUST still record consent=upgrade so the next boot
+        does not misclassify it as an existing running Mac."""
+        shipped = self._setup_aid36()
+        self.assertEqual(self.run_(allow_unlisted=True), 0)
+        self.checked()
+        with mock.patch.object(prov, "resolve_seat_user", side_effect=prov.NoSeatUser("no seat user yet")):
+            self.assertEqual(self.run_(allow_unlisted=True), prov.EXIT_NO_SEAT)
+        pb = prov.read_kv(self.p.bind)
+        self.assertEqual(pb.get("result"), "deferred")
+        self.assertEqual(pb.get("consent"), "upgrade")
+        self.assertFalse(self.decide(iface="v2", gate_data=shipped, cmd="prepare"))
+        self.assertFalse(self.decide(iface="v2", gate_data=shipped, cmd="v2"))
+        self.assertFalse(os.path.exists(os.path.join(self.p.state, prov.wiring.EXISTING_V2_BIND)))
+
+    def test_prior_v2_running_rejects_bad_wiring_copied_disk_and_mismatches(self):
+        """prior_v2_running rejects empty/'-' wiring in selfcheck.bind,
+        mismatched board/unit, and copied disks (even with existing-v2.bind),
+        while `gate explain` never mutates state on disk."""
+        shipped = self._setup_aid36()
+        self._seed_existing_aid36(shipped)
+        marker = os.path.join(self.p.state, prov.wiring.EXISTING_V2_BIND)
+        self.assertFalse(os.path.exists(marker))
+
+        # Empty, whitespace, or '-' wiring in selfcheck.bind is refused.
+        for bad_wiring in ("", " ", "-"):
+            with self.subTest(wiring=bad_wiring):
+                self.checked(wiring=bad_wiring)
+                self.assertFalse(self.decide(iface="v2", gate_data=shipped, cmd="prepare"))
+                self.assertFalse(os.path.exists(marker))
+
+        # Mismatched board in selfcheck.bind is refused.
+        self.checked(board="j414s")
+        self.assertFalse(self.decide(iface="v2", gate_data=shipped, cmd="prepare"))
+        self.assertFalse(os.path.exists(marker))
+
+        # Mismatched unit in provision.bind is refused.
+        self.checked()
+        orig_pb = prov.read_kv(self.p.bind)
+        bad_pb = dict(orig_pb, unit="a" * 64)
+        prov.write_atomic(self.p.bind, "".join(f"{k}={v}\n" for k, v in bad_pb.items()))
+        self.assertFalse(self.decide(iface="v2", gate_data=shipped, cmd="prepare"))
+        self.assertFalse(os.path.exists(marker))
+        prov.write_atomic(self.p.bind, "".join(f"{k}={v}\n" for k, v in orig_pb.items()))
+
+        # `explain` is read-only: returns True without persisting existing-v2.bind.
+        self.assertTrue(self.decide(iface="v2", gate_data=shipped, cmd="explain"))
+        self.assertFalse(os.path.exists(marker))
+
+        # Normal `prepare` persists existing-v2.bind; copying that disk to another
+        # Mac (different unit) or different board still refuses closed.
+        self.assertTrue(self.decide(iface="v2", gate_data=shipped, cmd="prepare"))
+        self.assertTrue(os.path.exists(marker))
+        with open(os.path.join(self.dt, "serial-number"), "wb") as f:
+            f.write(b"OTHERMAC999\0")
+        self.assertFalse(self.decide(iface="v2", gate_data=shipped, cmd="prepare"))
+        self.assertFalse(self.decide(iface="v2", gate_data=shipped, cmd="v2"))
+        # Different board on same serial also refuses.
+        with open(os.path.join(self.dt, "serial-number"), "wb") as f:
+            f.write(b"C02TEST0001\0")
+        self.assertFalse(prov.wiring.prior_v2_running(self.p.state, "j416s", prov.wiring.unit_id(self.dt)))
+
+    def test_existing_v2_k1_to_k2_kernel_update_stays_on(self):
+        """Kernel update K1 -> K2 on an existing AID36: provision.bind moves to
+        K2/H2 before selfcheck.bind is updated from K1/H1. prior_v2_running
+        must not demand equal kernel or params_sha256 between the two files."""
+        shipped = self._setup_aid36()
+        self._seed_existing_aid36(shipped, kernel="7.4.0-aurora29")
+        # Simulate provision.bind already updated to K2 + new params_sha256 while
+        # selfcheck.bind still holds K1 + old params_sha256 and no marker exists yet.
+        pb = prov.read_kv(self.p.bind)
+        pb["kernel"] = os.uname().release
+        pb["params_sha256"] = "1" * 64
+        prov.write_atomic(self.p.bind, "".join(f"{k}={v}\n" for k, v in pb.items()))
+        self.assertTrue(prov.wiring.prior_v2_running(self.p.state, "j773g", prov.wiring.unit_id(self.dt)))
+        self.assertTrue(self.decide(iface="v2", gate_data=shipped, cmd="prepare"))
+        self.assertEqual(self.run_(), 0)
+        self.assertNotIn("consent", prov.read_kv(self.p.bind))
+        self.checked()
+        self.assertTrue(self.decide(iface="v2", gate_data=shipped, cmd="v2"))
 
     def test_shipped_data(self):
         with open(os.path.join(HERE, "gate.json")) as f:
