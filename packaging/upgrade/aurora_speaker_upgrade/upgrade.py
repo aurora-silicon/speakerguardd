@@ -87,6 +87,10 @@ _AMIXER_VALUES_RE = re.compile(r":\s*values=(-?\d+),(-?\d+),(-?\d+)")
 PREPARE_LOCK_WAIT_S = 30.0
 ADMIT_LOCK_WAIT_S = 2.0
 FINAL_START_BACKOFFS = (0.5, 2.0, 5.0)
+# Bound for `speakerguardd-gate cleanup-trial` (covers PREPARE_LOCK wait 30 s,
+# rollback provision 120 s, and up to three verified starts within the 480 s
+# Step 5 budget).
+CLEANUP_TRIAL_TIMEOUT_S = 540
 RETRY_TIMER_UNIT = "aurora-speaker-upgrade-retry"
 # Progressive same-session retry delays (seconds): 30 s, 1, 2, 5, 10 minutes.
 RETRY_DELAYS_S = (30, 60, 120, 300, 600)
@@ -1389,7 +1393,8 @@ def _arm_prep_watcher(a, board, unit_id, trial_path, bundle_path, mode):
     tid = kv.get("trial_id") or ""
     jcur = kv.get("journal_cursor") or ""
     kiface = "dual" if mode == "dual" else ("v2" if mode == "v2-only" else "")
-    unit_name = f"speakerguardd-trial-watch-{pid}-{st}-{tid[-8:] or 'prep'}-prep"
+    nonce = secrets.token_hex(4)
+    unit_name = f"speakerguardd-trial-watch-{pid}-{st}-{tid[-8:] or 'prep'}-{nonce}-prep"
     cmd = [
         "systemd-run",
         f"--unit={unit_name}",
@@ -1940,6 +1945,11 @@ def desktop_reason(reason):
         return "Built-in speakers stay muted because this Mac's speaker protection type is not supported by this speakerguardd version yet."
     if "denied by board policy" in low:
         return "Built-in speakers stay muted because this Mac is held off by speakerguardd safety policy."
+    if "--retry-rejected" in low or "previously rejected" in low:
+        return (
+            "Built-in speakers stay muted after an interrupted check or hardware fault; "
+            "run 'sudo aurora-speaker-upgrade run --retry-rejected' to verify and enable speakers."
+        )
     if "amplifier fault" in low or "hardware fault" in low or "amp fault" in low:
         return "Built-in speakers stay muted because a speaker amplifier reported a hardware fault."
     if "no v2 speaker interface" in low:
@@ -1961,6 +1971,13 @@ def desktop_reason(reason):
         if short:
             return f"Built-in speakers stay muted because speaker protection refused this Mac: {short}."
     return "Built-in speakers stay muted because speaker protection could not verify this Mac."
+
+
+def _refusal_next_step(reason):
+    low = (reason or "").lower()
+    if "--retry-rejected" in low or "previously rejected" in low:
+        return "To verify and enable speakers: sudo aurora-speaker-upgrade run --retry-rejected."
+    return "Nothing is retried until an update; to try again: sudo aurora-speaker-upgrade."
 
 
 NOTICE_V2_WAIT_S = 120.0
@@ -3279,7 +3296,7 @@ def _teardown_dead_trial_already_locked(trial_path, store_dir=None):
             "--v2-unit", v2_unit(),
             "--conf", V2_CONF,
             "--kernel-iface", kiface,
-        ], timeout=120)
+        ], timeout=CLEANUP_TRIAL_TIMEOUT_S)
         if r.returncode != 0:
             raise Retry(
                 f"could not finish cleaning up previous speaker trial (cleanup-trial exited {r.returncode}): "
@@ -3727,7 +3744,7 @@ def _owner_ensure_v2_active_once():
 
 
 def _owner_step5_verified_start(store, a, board, unit_id, mode, card, *,
-                                trial_path, pkv, c0, ci, live_owed=False, skip_session_stop=False, _depth=0):
+                                trial_path, pkv, c0, ci, skip_session_stop=False, _depth=0):
     """Unified owner Step 5 + Step 5.6 for BOTH `mode=upgrade(B_new)` and
     `mode=rollback(B_old)` while holding UPGRADE_LOCK.
     Returns True if `checked=yes` was promoted and `/run/trial` unlinked,
@@ -3808,7 +3825,7 @@ def _owner_step5_verified_start(store, a, board, unit_id, mode, card, *,
                 _owner_step5_verified_start(
                     store, a, board, unit_id, mode, card,
                     trial_path=trial_path, pkv=rb_kv, c0=c0, ci=ci,
-                    live_owed=False, _depth=_depth + 1,
+                    _depth=_depth + 1,
                 )
                 raise Refused(fw or f"final verified start failed for {target_bundle}; restored verified tuning")
 
@@ -4031,7 +4048,8 @@ def _cmd_run(a):
     if iface_status == "blocked":
         raise Refused(f"hardware amplifier fault blocked for this boot in {store.interface}: {NO_SWITCH}")
     had_valid_interface = (iface_status == "v2")
-    if switched_here and not getattr(a, "force", False):
+    if (switched_here and iface_status != "rejected"
+            and not getattr(a, "force", False) and not getattr(a, "retry_rejected", False)):
         if (mode != "dual" or had_valid_interface) \
                 and (getattr(a, "at_boot", False) or v2_owns_speakers(mode, card)):
             say(f"nothing to do: speakerguardd v2 owns the speakers with {m.get('aid')} from macOS "
@@ -4040,7 +4058,8 @@ def _cmd_run(a):
             return EXIT_OK
         if not getattr(a, "at_boot", False):
             say("switched on record, but speakerguardd v2 does not hold the speakers in this boot: switching again")
-    if getattr(a, "at_boot", False) and not switched_here and iface_status == "rejected":
+    if getattr(a, "at_boot", False) and iface_status == "rejected":
+        rej_short = os.path.basename(iface_kv.get("rejected", ""))[:12] or "unknown"
         dmsg = (
             "Built-in speakers stay muted after an interrupted check or hardware fault; "
             "run 'sudo aurora-speaker-upgrade run --retry-rejected' to verify and enable speakers."
@@ -4053,7 +4072,7 @@ def _cmd_run(a):
             always=True,
         )
         raise Refused(
-            f"speaker tuning {iface_kv.get('rejected', '')} was previously rejected; "
+            f"speaker tuning {rej_short} was previously rejected after a fault or interrupted check; "
             "run 'sudo aurora-speaker-upgrade run --retry-rejected' to verify and enable speakers"
         )
     if getattr(a, "at_boot", False) and not switched_here and not boot_allowed(identity.acoustic):
@@ -4139,10 +4158,6 @@ def _cmd_run(a):
                     desktop=dmsg,
                     always=True,
                 )
-                dn = desktop_notice_path(a)
-                if dn:
-                    with contextlib.suppress(OSError):
-                        write_file(dn, dmsg + "\n", mode=0o644)
                 raise Refused(msg)
         if a.no_switch:
             if not was_verified:
@@ -4183,21 +4198,28 @@ def _cmd_run(a):
 
         # Explicit --retry-rejected (or a brand-new tuning digest replacing an old
         # interface=none, rejected=<old> record): clear the old rejection record so
-        # admission admits the new trial (if the trial fails, disk remains NONE/OFF).
+        # admission admits the new trial. On a verified Mac with working B_old
+        # (`checked=yes` + `rejected=B_new`), preserve `checked=yes` / `bundle=B_old`
+        # and atomically rewrite without `rejected=` / `reason=`.
         if iface_status == "rejected":
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(store.interface)
             iface_status = None
             iface_kv = {}
+        elif getattr(a, "retry_rejected", False) and iface_status == "v2" and iface_kv.get("rejected"):
+            cleaned_kv = {k: v for k, v in iface_kv.items() if k not in ("rejected", "reason")}
+            write_interface_kv(store.interface, cleaned_kv)
+            iface_kv = cleaned_kv
 
         trial_path = trial_setting_path(a)
         first_c0 = ""
         first_ci = capture_card_instance(card)
-        trial_id = f"{os.getpid()}-{proc_start_time(os.getpid()) or '0'}-{secrets.token_hex(4)}"
+        trial_id = ""
         live_owed = False
         live_played = False
         skip_sess_stop = False
         for attempt in range(2):
+            trial_id = f"{os.getpid()}-{proc_start_time(os.getpid()) or '0'}-{secrets.token_hex(4)}"
             seat = seat0_session()
             note_switching(a)
             mark_preparing(a, "compile")
@@ -4441,7 +4463,6 @@ def _cmd_run(a):
                     _owner_step5_verified_start(
                         store, a, board, unit_id, mode, card,
                         trial_path=trial_path, pkv=rb_kv, c0=first_c0, ci=first_ci,
-                        live_owed=False,
                     )
                 elif need_v2_restart:
                     systemctl("restart", v2_unit())
@@ -4509,7 +4530,7 @@ def _cmd_run(a):
         _owner_step5_verified_start(
             store, a, board, unit_id, mode, card,
             trial_path=trial_path, pkv=pending_kv, c0=first_c0, ci=first_ci,
-            live_owed=live_owed, skip_session_stop=skip_sess_stop,
+            skip_session_stop=skip_sess_stop,
         )
 
         store.clear_staged()
@@ -4616,11 +4637,16 @@ def cmd_run(a):
         except (OSError, ValueError):
             old = {}
         if old.get("key") == key:
-            say(f"refused before for this kernel and this speakerguardd ({old.get('when')}): {old.get('reason')}; "
-                "nothing switched (run 'aurora-speaker-upgrade run' to try again)")
-            floor_notice(a, boot_mode(), f"speaker protection refused this Mac: {old.get('reason')}",
-                         "Nothing is retried until an update; to try again: sudo aurora-speaker-upgrade.",
-                         desktop=desktop_reason(old.get("reason")), always=True)
+            old_reason = old.get("reason")
+            retry_cmd = ("sudo aurora-speaker-upgrade run --retry-rejected"
+                         if ("--retry-rejected" in (old_reason or "").lower()
+                             or "previously rejected" in (old_reason or "").lower())
+                         else "aurora-speaker-upgrade run")
+            say(f"refused before for this kernel and this speakerguardd ({old.get('when')}): {old_reason}; "
+                f"nothing switched (run '{retry_cmd}' to try again)")
+            floor_notice(a, boot_mode(), f"speaker protection refused this Mac: {old_reason}",
+                         _refusal_next_step(old_reason),
+                         desktop=desktop_reason(old_reason), always=True)
             return EXIT_OK
     try:
         code = _cmd_run(a)
@@ -4639,7 +4665,7 @@ def cmd_run(a):
                 f.write("\n")
         if getattr(a, "at_boot", False):
             floor_notice(a, boot_mode(), f"speaker protection refused this Mac: {reason}",
-                         "Nothing is retried until an update; to try again: sudo aurora-speaker-upgrade.",
+                         _refusal_next_step(reason),
                          desktop=desktop_reason(reason), always=True)
         raise
     if code == EXIT_OK:
@@ -4864,7 +4890,7 @@ def cmd_cleanup_trial(a):
         "--v2-unit", v2_unit(),
         "--conf", V2_CONF,
         "--kernel-iface", kiface,
-    ], timeout=120)
+    ], timeout=CLEANUP_TRIAL_TIMEOUT_S)
     return EXIT_OK if r.returncode == 0 else EXIT_ERROR
 
 

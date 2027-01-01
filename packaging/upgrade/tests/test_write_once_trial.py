@@ -1547,5 +1547,390 @@ class TestRealProcessKillsFreezesAndDeadlines(unittest.TestCase):
                     self.assertTrue(fj.active, name)
 
 
+class TestReviewRegressionSuite(unittest.TestCase):
+    """Targeted regression tests for review findings on cand/jan3-speakers."""
+
+    def test_stop_and_deactivate_with_real_provision_under_prepare_lock(self):
+        """_stop_and_deactivate passes SGV2_PREPARE_LOCK_PID + pass_fds when the
+        gate holds PREPARE_LOCK so the real speakerguardd-provision deactivate
+        removes v2 graph files immediately instead of deadlocking until 15 s."""
+        prov_src = os.path.join(_SESSION_DIR, "speakerguardd-provision")
+        with tempfile.TemporaryDirectory() as d:
+            root_dir = os.path.join(d, "root")
+            gd = os.path.join(root_dir, "run/speakerguardd-graph")
+            os.makedirs(os.path.join(gd, "raw"), exist_ok=True)
+            os.makedirs(os.path.join(root_dir, "etc/speakerguardd"), exist_ok=True)
+            marker = os.path.join(gd, "raw", "50-v2.conf")
+            bin_dir = os.path.join(d, "bin")
+            os.makedirs(bin_dir, exist_ok=True)
+            prov_wrap = os.path.join(bin_dir, "prov")
+            _write_text(prov_wrap, f'#!/bin/sh\nexec "{sys.executable}" -I "{prov_src}" --root "{root_dir}" "$@"\n')
+            os.chmod(prov_wrap, 0o755)
+            sc_wrap = os.path.join(bin_dir, "systemctl")
+            _write_text(
+                sc_wrap,
+                '#!/bin/sh\ncase "$*" in *show*) echo ActiveState=inactive; echo SubState=dead; '
+                'echo Job=; echo MainPID=0; echo ControlPID=0;; esac\nexit 0\n',
+            )
+            os.chmod(sc_wrap, 0o755)
+            old_path = os.environ.get("PATH", "")
+            os.environ["PATH"] = bin_dir + ":" + old_path
+            try:
+                with mock.patch.object(gate, "_provision_bin", lambda: prov_wrap):
+                    for held in (False, True):
+                        _write_text(marker, "x\n")
+                        fd = gate._acquire_prepare_lock(os.path.join(gd, "prepare.lock")) if held else None
+                        try:
+                            t0 = time.monotonic()
+                            ok = gate._stop_and_deactivate(V2_UNIT)
+                            elapsed = time.monotonic() - t0
+                        finally:
+                            if fd is not None:
+                                gate._release_prepare_lock(fd)
+                        self.assertTrue(ok, f"held={held}")
+                        self.assertLess(elapsed, 5.0, f"held={held} deadlocked for {elapsed:.1f}s")
+                        self.assertFalse(os.path.exists(marker), f"held={held}: v2 graph file stayed behind")
+            finally:
+                os.environ["PATH"] = old_path
+
+    def test_seat_moved_retry_arms_distinct_prep_watcher_and_switches(self):
+        """A SeatMoved retry in _cmd_run gets a fresh watcher unit name even
+        while attempt 1's watcher still waits on the living owner, so the second
+        attempt succeeds without writing refused.json."""
+        import test_upgrade as TU
+
+        # Part A: direct _arm_prep_watcher called twice with same trial_id.
+        names = []
+        loaded = set()
+        with tempfile.TemporaryDirectory() as d:
+            a = types.SimpleNamespace(store=os.path.join(d, "store"), trial_setting=os.path.join(d, "run", "trial"))
+
+            def fake_run(cmd, **kw):
+                u = [c for c in cmd if str(c).startswith("--unit=")][0]
+                names.append(u)
+                if u in loaded:
+                    return subprocess.CompletedProcess(cmd, 1, "", "Unit was already loaded or has a fragment file.")
+                loaded.add(u)
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            real_isdir = os.path.isdir
+            with mock.patch.object(up, "_REAL_SYSTEMCTL", up.systemctl), \
+                 mock.patch.object(up, "run", fake_run), \
+                 mock.patch.object(up, "tool", lambda n: "/x/" + n), \
+                 mock.patch.object(up, "v2_unit", lambda: V2_UNIT), \
+                 mock.patch.object(up.shutil, "which", lambda n: "/usr/bin/" + n), \
+                 mock.patch.object(up.os.path, "isdir", lambda p: True if p == "/run/systemd/system" else real_isdir(p)), \
+                 mock.patch.object(up, "boot_id", lambda *x: "boot-1"):
+                for _ in range(2):
+                    up.write_trial(a, BOARD, UNIT, bundle_path="/b", journal_cursor="s=1", trial_id="1-1-abcdef01")
+                    up._arm_prep_watcher(a, BOARD, UNIT, a.trial_setting, "/b", "v2-only")
+                    up.clear_trial(path=a.trial_setting)
+        self.assertEqual(len(names), 2)
+        self.assertEqual(len(set(names)), 2, f"duplicate prep watcher names: {names}")
+
+        # Part B: end-to-end cmd_run with SeatMoved on attempt 1 and live watcher 1.
+        H = TU.FirstBootNoSeatRetry()
+        real_arm = up._arm_prep_watcher
+        loaded2, units2 = set(), []
+
+        def arm_live(a, board, unit_id, trial_path, bundle_path, mode):
+            def run_sr(cmd, **kw):
+                u = [c for c in cmd if str(c).startswith("--unit=")]
+                if not u:
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                units2.append(u[0])
+                if u[0] in loaded2:
+                    return subprocess.CompletedProcess(cmd, 1, "", "Unit was already loaded or has a fragment file.")
+                loaded2.add(u[0])
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            with mock.patch.object(up, "_REAL_SYSTEMCTL", up.systemctl), \
+                 mock.patch.object(up, "run", run_sr), \
+                 mock.patch.object(up.shutil, "which", lambda n: "/usr/bin/" + n):
+                return real_arm(a, board, unit_id, trial_path, bundle_path, mode)
+
+        calls = [0]
+
+        def prov_seat_move(store, a):
+            calls[0] += 1
+            if calls[0] == 1:
+                raise up.SeatMoved("seat0's session changed during the check")
+
+        with mock.patch.object(up, "_arm_prep_watcher", arm_live), \
+             mock.patch.object(up, "seat0_host", lambda *a: "alice"), \
+             mock.patch.object(up, "provision", prov_seat_move):
+            r = H.run_upgrade(at_boot=True, prov_rc=0, mode="v2-only", sessions=("a", "b"))
+        self.assertEqual(r["rc"], 0, r)
+        self.assertIsNone(r["exc"])
+        self.assertEqual(calls[0], 2)
+        self.assertFalse(r["refused_exists"])
+        self.assertEqual(len(units2), 2)
+        self.assertEqual(len(set(units2)), 2, f"duplicate unit names: {units2}")
+
+    def test_retry_rejected_on_verified_mac_with_old_tuning(self):
+        """--retry-rejected on a verified Mac with working B_old (checked=yes +
+        rejected=B_new) strips rejected=/reason= while preserving B_old so both
+        child provision and trial v2 start pass admission_decision."""
+        b_old_files = {"manifest.json": json.dumps({"unit_id": UNIT, "aid": "AID34", "macos_build": "27.1"}).encode()}
+        b_new_files = {"manifest.json": json.dumps({"unit_id": UNIT, "aid": "AID34", "macos_build": "27.2"}).encode()}
+        prov_meta = {"source": "ipsw", "aid": "AID34", "macos_build": "27.2"}
+
+        def run_case(*, retry_rejected, force):
+            admit_checks = []
+            with tempfile.TemporaryDirectory() as d:
+                store_dir = os.path.join(d, "store")
+                store = up.Store(store_dir)
+                store.ensure()
+                p_old = store.ensure_bundle(b_old_files)
+                p_new = store.ensure_bundle(b_new_files)
+                store.save({"switched": True, "bundle": p_old, "digest": up.digest(b_old_files)})
+                up.write_interface_kv(store.interface, {
+                    "interface": "v2", "board": BOARD, "unit": UNIT,
+                    "bundle": p_old, "checked": "yes", "rejected": p_new, "reason": "possible",
+                })
+                ident = types.SimpleNamespace(board=BOARD, unit=UNIT, acoustic=34, spts=b"ts", matches_dt=lambda: True)
+                tpath = os.path.join(d, "run", "trial")
+                lpath = os.path.join(d, "run", "upgrade.lock")
+                a = types.SimpleNamespace(
+                    store=store_dir, adt=None, at_boot=False, force=force,
+                    retry_rejected=retry_rejected, no_switch=False,
+                    seat_pending=os.path.join(d, "run", "seat-pending"),
+                    notice=os.path.join(d, "run", "motd"),
+                    desktop_notice=os.path.join(d, "run", "desktop"),
+                    trial_setting=tpath, prepare_lock=os.path.join(d, "run", "prepare.lock"),
+                    scratch=os.path.join(d, "scratch"),
+                    chosen=up.collect.CHOSEN_SPID, installer_dirs=[], ipsw=None,
+                )
+
+                def prov_check_admit(st_obj, args_obj):
+                    apath = wiring.admit_lock_path(tpath)
+                    lfd = os.open(lpath, os.O_RDWR | os.O_CREAT, 0o600)
+                    afd = os.open(apath, os.O_RDWR | os.O_CREAT, 0o600)
+                    fcntl.flock(lfd, fcntl.LOCK_EX)
+                    fcntl.flock(afd, fcntl.LOCK_EX)
+                    os.write(lfd, f"pid={os.getpid()}\nstart_time={wiring.proc_start_time(os.getpid())}\n".encode())
+                    try:
+                        cur_bid = up.boot_id()
+                        with mock.patch.object(wiring, "boot_id", lambda *x, **k: cur_bid):
+                            v_child, d_child = wiring.admission_decision(
+                                BOARD, UNIT,
+                                setting_path=st_obj.interface, state_dir=up.STATE_V2,
+                                trial_path=tpath, lock_path=lpath, is_child_prepare=True,
+                            )
+                            v_start, d_start = wiring.admission_decision(
+                                BOARD, UNIT,
+                                setting_path=st_obj.interface, state_dir=up.STATE_V2,
+                                trial_path=tpath, lock_path=lpath, is_child_prepare=False,
+                            )
+                        admit_checks.append((v_child, d_child, v_start, d_start))
+                    finally:
+                        os.close(afd)
+                        os.close(lfd)
+                    pst, pkv = up.read_interface_state(st_obj.interface, BOARD, UNIT)
+                    self.assertEqual(pst, "v2")
+                    self.assertEqual(pkv.get("bundle"), p_old)
+                    self.assertNotIn("rejected", pkv)
+                    self.assertNotIn("reason", pkv)
+
+                patches = [
+                    (up.collect, "Identity", lambda *x, **k: ident),
+                    (up, "refusal_key", lambda *x, **k: "k-rr"),
+                    (up, "wait_interface_mode", lambda *x, **k: ("v2-only", "0")),
+                    (up, "interface_mode", lambda: ("v2-only", "0")),
+                    (up, "boot_mode", lambda: "v2-only"),
+                    (up, "card_identity", lambda c: "AppleTestCard"),
+                    (up, "same_speaker_card", lambda *x, **k: None),
+                    (up, "capture_card_instance", lambda *x, **k: "AppleTestCard:100"),
+                    (up, "read_amp_fault_status", lambda *x, **k: ("clean", "")),
+                    (up, "check_hardware_post_stop", lambda *x, **k: ("clean", "")),
+                    (up, "acquire_waiting", lambda *x, **k: (b_new_files, prov_meta)),
+                    (up, "v2_owns_speakers", lambda *x, **k: True),
+                    (up, "tool", lambda n: "/usr/libexec/speakerguardd/" + n),
+                    (up, "provision", prov_check_admit),
+                    (up, "selfcheck", lambda *x, **k: False),
+                    (up, "systemctl", lambda *args: subprocess.CompletedProcess(args, 0, "", "")),
+                    (up, "wait_v2", lambda *x, **k: True),
+                    (up, "graph_deactivate", lambda: None),
+                    (up, "seat0_session", lambda: "1"),
+                    (up, "seat0_host", lambda *x: "alice"),
+                    (up, "read_v2_user", lambda: "alice"),
+                    (up, "say", lambda m: None),
+                ]
+                with contextlib.ExitStack() as es:
+                    for obj, attr, val in patches:
+                        es.enter_context(mock.patch.object(obj, attr, val))
+                    try:
+                        rc = up.cmd_run(a)
+                        return rc, None, admit_checks, up.read_interface_state(store.interface, BOARD, UNIT)
+                    except Exception as exc:
+                        return None, exc, admit_checks, up.read_interface_state(store.interface, BOARD, UNIT)
+
+        # Control: without --retry-rejected (even with --force), B_new is refused and rejected= stays on disk.
+        rc_no, exc_no, checks_no, (pst_no, pkv_no) = run_case(retry_rejected=False, force=True)
+        self.assertIsInstance(exc_no, up.Refused)
+        self.assertIn("--retry-rejected", str(exc_no))
+        self.assertEqual(checks_no, [])
+        self.assertEqual(pst_no, "v2")
+        self.assertIn("rejected", pkv_no)
+
+        # Explicit --retry-rejected (without --force): bypasses "nothing to do", strips rejected=/reason=,
+        # admits BOTH child prepare and trial start, and promotes B_new!
+        rc_ok, exc_ok, checks_ok, (pst_ok, pkv_ok) = run_case(retry_rejected=True, force=False)
+        self.assertIsNone(exc_ok, exc_ok)
+        self.assertEqual(rc_ok, up.EXIT_OK)
+        self.assertEqual(len(checks_ok), 1)
+        v_child, d_child, v_start, d_start = checks_ok[0]
+        self.assertEqual(v_child, "admit_child_prepare", d_child)
+        self.assertEqual(v_start, "admit_trial", d_start)
+        self.assertEqual(pst_ok, "v2")
+        self.assertEqual(pkv_ok.get("checked"), "yes")
+        self.assertNotIn("rejected", pkv_ok)
+
+    def test_rejected_boot_and_cached_refusal_notices_name_retry_rejected(self):
+        """Both first boot refusal and next-boot cached refused.json keep the
+        exact --retry-rejected command in BOTH desktop notice and MOTD notice."""
+        import test_upgrade as TU
+
+        H = TU.FirstBootNoSeatRetry()
+        want_cmd = "sudo aurora-speaker-upgrade run --retry-rejected"
+
+        for legacy in (False, True):
+            for mode in ("v2-only", "dual"):
+                with self.subTest(legacy=legacy, mode=mode):
+                    saved = {}
+
+                    def setup(up_, store, ident, a):
+                        store.ensure()
+                        b = {"manifest.json": json.dumps({
+                            "unit_id": ident.unit, "board": ident.board, "aid": "AID34", "macos_build": "27.2",
+                        }).encode()}
+                        p = store.ensure_bundle(b)
+                        if legacy:
+                            store.put_bundle(b)
+                        store.save({"switched": True, "bundle": p, "digest": up_.digest(b)})
+                        up_.write_interface_kv(store.interface, {
+                            "interface": "none", "board": ident.board, "unit": ident.unit,
+                            "rejected": p, "reason": "possible",
+                        })
+                        saved["store_root"] = store.root
+                        saved["refused_path"] = os.path.join(store.root, "refused.json")
+
+                    r1 = H.run_upgrade(at_boot=True, prov_rc=0, mode=mode, store_setup=setup, acoustic=34)
+                    self.assertIsNotNone(r1["exc"])
+                    self.assertIn(want_cmd, r1["desktop_notice"], f"desktop notice lost command: {r1['desktop_notice']!r}")
+                    self.assertIn(want_cmd, r1["notice"], f"MOTD notice lost command: {r1['notice']!r}")
+                    self.assertNotIn("/bundles/", r1["desktop_notice"])
+                    self.assertTrue(r1["refused_exists"])
+
+        # Boot 2: cached refused.json hit also writes both notices with --retry-rejected!
+        with tempfile.TemporaryDirectory() as d:
+            store_dir = os.path.join(d, "store")
+            os.makedirs(store_dir, exist_ok=True)
+            notice_p = os.path.join(d, "motd")
+            dnotice_p = os.path.join(d, "desktop")
+            ident = types.SimpleNamespace(board=BOARD, unit=UNIT, acoustic=34, matches_dt=lambda: True)
+            a = types.SimpleNamespace(
+                store=store_dir, adt=None, at_boot=True, force=False, retry_rejected=False,
+                notice=notice_p, desktop_notice=dnotice_p,
+                seat_pending=os.path.join(d, "seat-pending"),
+                trial_setting=os.path.join(d, "trial"),
+                prepare_lock=os.path.join(d, "prepare.lock"),
+                installer_dirs=[],
+            )
+            fake_key = "k-cached-rej"
+            with open(os.path.join(store_dir, "refused.json"), "w") as f:
+                json.dump({
+                    "key": fake_key,
+                    "reason": "speaker tuning da84cdbce2fb was previously rejected after a fault or interrupted check; "
+                              "run 'sudo aurora-speaker-upgrade run --retry-rejected' to verify and enable speakers",
+                    "when": "2027-01-02T09:00:00+1100",
+                }, f)
+            with mock.patch.object(up.collect, "Identity", lambda *x, **k: ident), \
+                 mock.patch.object(up, "refusal_key", lambda *x, **k: fake_key), \
+                 mock.patch.object(up, "boot_mode", lambda: "dual"), \
+                 mock.patch.object(up, "say", lambda m: None):
+                rc2 = up.cmd_run(a)
+            self.assertEqual(rc2, up.EXIT_OK)
+            with open(dnotice_p) as f:
+                dn2 = f.read()
+            with open(notice_p) as f:
+                mn2 = f.read()
+            self.assertIn(want_cmd, dn2, dn2)
+            self.assertIn(want_cmd, mn2, mn2)
+
+    def test_step3_unreadable_fault_or_missing_cursor_pauses_exponentially(self):
+        """Step 3 pauses 1..30 s (growing exponentially) whenever fault controls
+        are unreadable or no boot journal cursor is available, instead of
+        returning 1 immediately into a 100 ms Restart=on-failure spin loop."""
+        for reason in ("amixer_incomplete", "no_cursor"):
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as d:
+                env = TestStep5AndWatcherStateMachine()._env(d, boot_id_val="boot-2", with_old=True)
+                _write_text(env.iface, wiring.format_interface_kv({
+                    "interface": "v2", "board": BOARD, "unit": UNIT, "bundle": env.b_new,
+                    "old_bundle": env.b_old, "trial_id": "t-p", "mode": "upgrade", "checked": "no",
+                    "commit_boot_id": "boot-1", "attempt": "0", "attempt_result": "clean",
+                }))
+                fj = FakeSystemdJournal()
+                if reason == "amixer_incomplete":
+                    fj.amixer_incomplete = True
+                slept = []
+                with contextlib.ExitStack() as es:
+                    TestStep5AndWatcherStateMachine()._patch_gate(es, fj, env)
+                    es.enter_context(mock.patch.object(gate, "CLEANUP_BACKOFF_S", 1.0))
+                    if hasattr(gate, "CLEANUP_BACKOFF_MAX_S"):
+                        es.enter_context(mock.patch.object(gate, "CLEANUP_BACKOFF_MAX_S", 30.0))
+                    es.enter_context(mock.patch.object(gate.time, "sleep", lambda s: slept.append(s)))
+                    if reason == "no_cursor":
+                        es.enter_context(mock.patch.object(wiring, "capture_journal_cursor", lambda *a, **k: ""))
+                    rcs = [
+                        gate._enforce_trial_teardown(
+                            BOARD, UNIT, "", "", "", "",
+                            setting=env.iface, trial_path=env.trial, lock_path=env.lock,
+                            state=env.state, v2_unit=V2_UNIT, conf_path=env.conf,
+                            prep_lock_path=env.prep, card=None,
+                        )
+                        for _ in range(6)
+                    ]
+                self.assertEqual(rcs, [1, 1, 1, 1, 1, 1])
+                self.assertEqual(slept, [1.0, 2.0, 4.0, 8.0, 16.0, 30.0])
+
+    def test_cleanup_trial_timeout_fits_step5_budget(self):
+        """cleanup-trial callers and aurora-speaker-upgrade.service allow at
+        least the 480 s Step 5 / final-check deadline (no 120 s premature kill)."""
+        seen_timeouts = []
+
+        def fake_run(cmd, **kw):
+            seen_timeouts.append(kw.get("timeout"))
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with tempfile.TemporaryDirectory() as d:
+            store_dir = os.path.join(d, "store")
+            os.makedirs(store_dir, exist_ok=True)
+            tpath = os.path.join(d, "trial")
+            _write_text(tpath, "interface=v2\n")
+            a = types.SimpleNamespace(store=store_dir, trial_setting=tpath)
+            real_isdir = os.path.isdir
+            with mock.patch.object(up, "tool", lambda n: "/x/gate"), \
+                 mock.patch.object(up, "interface_mode", lambda: ("v2-only", "0")), \
+                 mock.patch.object(up, "v2_unit", lambda: V2_UNIT), \
+                 mock.patch.object(up, "run", fake_run), \
+                 mock.patch.object(up, "_REAL_SYSTEMCTL", up.systemctl), \
+                 mock.patch.object(up.os.path, "isdir", lambda p: True if p == "/run/systemd/system" else real_isdir(p)):
+                up.cmd_cleanup_trial(a)
+                up._teardown_dead_trial_already_locked(tpath, store_dir=store_dir)
+        self.assertEqual(len(seen_timeouts), 2)
+        for t in seen_timeouts:
+            self.assertIsNotNone(t)
+            self.assertGreaterEqual(t, 480)
+        self.assertGreaterEqual(getattr(up, "CLEANUP_TRIAL_TIMEOUT_S", 0), 480)
+
+        unit_path = os.path.join(_UPGRADE_ROOT, "systemd/aurora-speaker-upgrade.service")
+        with open(unit_path) as f:
+            unit_text = f.read()
+        m = re.search(r"^TimeoutStopSec=(\d+)$", unit_text, re.M)
+        self.assertIsNotNone(m, "aurora-speaker-upgrade.service missing TimeoutStopSec=")
+        self.assertGreaterEqual(int(m.group(1)), 480)
+
+
 if __name__ == "__main__":
     unittest.main()

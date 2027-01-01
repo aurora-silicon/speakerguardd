@@ -35,6 +35,7 @@ SuccessExitStatus=1 2
 RestartForceExitStatus=4
 RestartSec=30
 TimeoutStartSec=1260
+TimeoutStopSec=600
 StateDirectory=aurora-speaker-upgrade
 StateDirectoryMode=0700
 

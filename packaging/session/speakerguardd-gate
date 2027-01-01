@@ -84,7 +84,10 @@ PREPARE_LOCK_WAIT_S = float(os.environ.get("SGV2_PREPARE_LOCK_WAIT_S", "30"))
 ADMIT_LOCK_WAIT_S = 2.0
 GRANT_WAIT_S = float(os.environ.get("SGV2_GRANT_WAIT_S", "30"))
 CLEANUP_BACKOFF_S = float(os.environ.get("SGV2_CLEANUP_BACKOFF_S", "1.0"))
+CLEANUP_BACKOFF_MAX_S = float(os.environ.get("SGV2_CLEANUP_BACKOFF_MAX_S", "30.0"))
 _REAL_SUBPROCESS_RUN = subprocess.run
+_held_prepare_fds = []
+_cleanup_backoff_streak = {}
 PROVISION_BINS = (
     "/usr/libexec/speakerguardd/speakerguardd-provision",
     "/usr/libexec/speakerguardd-v2/speakerguardd-provision",
@@ -471,6 +474,7 @@ def _acquire_admit_lock(admit_path, timeout_s=ADMIT_LOCK_WAIT_S):
     while True:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _held_prepare_fds.append(fd)
             return fd
         except BlockingIOError:
             if time.monotonic() >= deadline:
@@ -525,6 +529,7 @@ def _acquire_prepare_lock(prep_lock_path, timeout_s=None):
     while True:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _held_prepare_fds.append(fd)
             return fd
         except BlockingIOError:
             if time.monotonic() >= deadline:
@@ -542,11 +547,72 @@ def _release_prepare_lock(fd):
     if fd is None:
         return
     try:
+        if fd in _held_prepare_fds:
+            _held_prepare_fds.remove(fd)
+    except ValueError:
+        pass
+    try:
         with contextlib.suppress(OSError):
             fcntl.flock(fd, fcntl.LOCK_UN)
     finally:
         with contextlib.suppress(OSError):
             os.close(fd)
+
+
+def _cleanup_backoff_file(trial_path):
+    if not trial_path:
+        return None
+    d = os.path.dirname(str(trial_path))
+    return os.path.join(d, ".cleanup-backoff") if d else None
+
+
+def _cleanup_backoff_reset(trial_path=None):
+    key = str(trial_path or "")
+    _cleanup_backoff_streak.pop(key, None)
+    bfile = _cleanup_backoff_file(trial_path)
+    if bfile:
+        with contextlib.suppress(OSError):
+            os.unlink(bfile)
+
+
+def _cleanup_backoff_sleep(trial_path=None):
+    """Pause 1..30 s (growing exponentially from CLEANUP_BACKOFF_S up to
+    CLEANUP_BACKOFF_MAX_S) before returning 1 from a retryable teardown/Step 3
+    failure so systemd Restart=on-failure (RestartSec=100ms, no start limit)
+    never spins in a tight loop when a sound card or journal is late."""
+    base = float(CLEANUP_BACKOFF_S)
+    if base <= 0:
+        return
+    cap = max(base, float(CLEANUP_BACKOFF_MAX_S))
+    key = str(trial_path or "")
+    cur_bid = wiring.boot_id()
+    streak = _cleanup_backoff_streak.get(key, 0)
+    bfile = _cleanup_backoff_file(trial_path)
+    if bfile:
+        try:
+            st = os.lstat(bfile)
+            if stat.S_ISREG(st.st_mode) and st.st_uid in (0, os.geteuid()):
+                with open(bfile) as f:
+                    parts = f.read().strip().split()
+                if len(parts) == 2 and parts[0] == cur_bid and parts[1].isdigit():
+                    streak = max(streak, int(parts[1]))
+        except OSError:
+            pass
+    delay = min(cap, base * (2 ** min(streak, 8)))
+    nxt = streak + 1
+    _cleanup_backoff_streak[key] = nxt
+    if bfile and cur_bid:
+        try:
+            d = os.path.dirname(bfile)
+            if d and os.path.isdir(d):
+                fd = os.open(bfile, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+                try:
+                    os.write(fd, f"{cur_bid} {nxt}\n".encode("utf-8"))
+                finally:
+                    os.close(fd)
+        except OSError:
+            pass
+    time.sleep(delay)
 
 
 def _wait_pid_exit(pid, expected_start_time, proc_root="/proc", *,
@@ -681,7 +747,7 @@ def _v2_may_run(v2_unit):
     return False
 
 
-def _stop_and_deactivate(v2_unit):
+def _stop_and_deactivate(v2_unit, *, prep_fd=None):
     """Stop `v2_unit` and deactivate the speaker graph. Returns True only when
     systemd confirms `v2_unit` is quiesced down (ActiveState in inactive/failed,
     SubState in dead/failed, Job == '', MainPID == 0, ControlPID == 0);
@@ -693,8 +759,20 @@ def _stop_and_deactivate(v2_unit):
         log(f"systemctl stop {v2_unit} failed: {e}")
     pbin = _provision_bin()
     if os.path.isfile(pbin) and os.access(pbin, os.X_OK):
+        held_fd = prep_fd if prep_fd is not None else (_held_prepare_fds[-1] if _held_prepare_fds else None)
+        run_kw = {"capture_output": True, "text": True, "timeout": 15}
+        if held_fd is not None:
+            try:
+                os.fstat(held_fd)
+            except OSError:
+                held_fd = None
+        if held_fd is not None:
+            env = dict(os.environ)
+            env[PREPARE_LOCK_ENV] = str(os.getpid())
+            run_kw["env"] = env
+            run_kw["pass_fds"] = (held_fd,)
         try:
-            subprocess.run([pbin, "deactivate"], capture_output=True, text=True, timeout=15)
+            subprocess.run([pbin, "deactivate"], **run_kw)
         except (OSError, subprocess.TimeoutExpired) as e:
             log(f"speakerguardd-provision deactivate failed: {e}")
     # Wait briefly for any ControlPID / Job to finish settling after stop.
@@ -1060,13 +1138,16 @@ def _step5_verified_start(board, unit, *, setting, trial_path, admit_path, prep_
     `mode=rollback(B_old)` while caller holds `UPGRADE_LOCK` exclusively.
     Returns 0 on terminal clean/latched state, 1 on retryable error."""
     if _depth > 2:
+        _cleanup_backoff_sleep(trial_path)
         return 1
     cur_boot = wiring.boot_id()
     pstatus, pkv = wiring.persistent_interface_info(setting, board, unit, state_dir=state)
     if pstatus != "pending":
+        _cleanup_backoff_reset(trial_path)
         return 0
     t_status, raw_t = wiring.raw_trial_state(trial_path)
     if t_status != "ok":
+        _cleanup_backoff_sleep(trial_path)
         return 1
 
     c0 = raw_t.get("journal_cursor", "")
@@ -1533,6 +1614,7 @@ def _enforce_trial_teardown(board, unit, trial_bundle, dead_pid, dead_start_time
                         old_b = ""
                     except OSError as e:
                         log(f"Step 3: could not write ROLLING_BACK after doubt: {e}")
+                        _cleanup_backoff_sleep(trial_path)
                         return 1
                 else:
                     try:
@@ -1546,7 +1628,9 @@ def _enforce_trial_teardown(board, unit, trial_bundle, dead_pid, dead_start_time
                         _delete_interface_checked(setting)
                     except OSError as e:
                         log(f"Step 3: could not write durable rejection after doubt: {e}")
+                        _cleanup_backoff_sleep(trial_path)
                         return 1
+                    _cleanup_backoff_reset(trial_path)
                     return 0
 
             # attempt == 0 or attempt_result == clean: capture fresh C0, CI, old_inv_id; check pre-trial AmpFault::hard()!
@@ -1561,13 +1645,16 @@ def _enforce_trial_teardown(board, unit, trial_bundle, dead_pid, dead_start_time
                     finally:
                         _release_prepare_lock(pfd)
                 _latch_amp_fault_marker(trial_path, kind="confirmed")
+                _cleanup_backoff_reset(trial_path)
                 return 0
             if f_st == "incomplete":
                 log(f"Step 3: pre-trial amp fault controls unreadable ({f_why}); keeping checked=no without record")
+                _cleanup_backoff_sleep(trial_path)
                 return 1
             c0_new = wiring.capture_journal_cursor()
             if not c0_new:
                 log("Step 3: cannot capture fresh boot C0 cursor; keeping checked=no")
+                _cleanup_backoff_sleep(trial_path)
                 return 1
             ci_new = wiring.card_instance_id(card, dt=dt) if card else ""
             old_inv_new = _read_v2_invocation_id(v2_unit)
@@ -1597,7 +1684,9 @@ def _enforce_trial_teardown(board, unit, trial_bundle, dead_pid, dead_start_time
                 _write_interface_kv(setting, reset_kv)
             except OSError as e:
                 log(f"Step 3: could not prepare fresh trial record ({e})")
+                _cleanup_backoff_sleep(trial_path)
                 return 1
+            _cleanup_backoff_reset(trial_path)
             return _step5_verified_start(
                 board, unit,
                 setting=setting, trial_path=trial_path, admit_path=admit_p,
