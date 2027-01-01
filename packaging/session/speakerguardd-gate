@@ -428,7 +428,7 @@ def _acquire_upgrade_lock(lock_path, *, board, unit, trial_path, dead_pid, dead_
 
 def _enforce_trial_teardown(board, unit, trial_bundle, dead_pid, dead_start_time, dead_boot_id, *,
                             setting, trial_path, lock_path, state, v2_unit,
-                            conf_path=SPEAKERGUARDD_CONF, proc_root="/proc"):
+                            conf_path=SPEAKERGUARDD_CONF, proc_root="/proc", kernel_iface=None):
     """Called once the upgrade process that owned an uncommitted trial has
     exited. Reads the permanent setting once:
     - Committed for exactly `trial_bundle` -> keep the running service untouched.
@@ -465,9 +465,15 @@ def _enforce_trial_teardown(board, unit, trial_bundle, dead_pid, dead_start_time
                     return 0
         had_trial = _unlink_dead_trial(trial_path, dead_pid, dead_start_time, dead_boot_id, proc_root=proc_root)
         store_dir = os.path.dirname(setting)
-        was_verified = (pstatus == "v2") or wiring.prior_v2_running(
-            state, board, unit, record=False, store_dir=store_dir,
-        )
+        # On a dual kernel, a Mac is already verified ONLY via persistent
+        # interface=v2 (prior_v2_running applies only to v2-only kernels that
+        # never had an interface setting file).
+        if kernel_iface == "dual":
+            was_verified = (pstatus == "v2")
+        else:
+            was_verified = (pstatus == "v2") or wiring.prior_v2_running(
+                state, board, unit, record=False, store_dir=store_dir,
+            )
         cur_tuning = _read_sgv2_tuning(conf_path)
     finally:
         try:
@@ -492,7 +498,7 @@ def _enforce_trial_teardown(board, unit, trial_bundle, dead_pid, dead_start_time
     return 0
 
 
-def _spawn_trial_watch(args, board, unit, trial, v2_unit):
+def _spawn_trial_watch(args, board, unit, trial, v2_unit, kernel_iface=""):
     """Launch an independent transient systemd service watching the trial
     owner's pidfd so an uncommitted running trial never outlives its upgrade
     process (whether run via systemd or by hand)."""
@@ -526,6 +532,7 @@ def _spawn_trial_watch(args, board, unit, trial, v2_unit):
         "--state", getattr(args, "state", "/var/lib/speakerguardd"),
         "--v2-unit", str(v2_unit),
         "--conf", getattr(args, "conf", None) or SPEAKERGUARDD_CONF,
+        "--kernel-iface", str(kernel_iface or ""),
     ]
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
@@ -539,7 +546,7 @@ def _spawn_trial_watch(args, board, unit, trial, v2_unit):
     return True
 
 
-def _arm_trial_watcher(args, board, unit, state):
+def _arm_trial_watcher(args, board, unit, state, kernel_iface=""):
     """If this supervisor start is running an uncommitted trial, arm a pidfd
     watcher for the upgrade process. Committed starts never spawn a watcher."""
     setting = getattr(args, "setting", None) or UPGRADE_SETTING
@@ -552,7 +559,7 @@ def _arm_trial_watcher(args, board, unit, state):
     if pstatus == "v2" and pkv.get("bundle") == trial["bundle"]:
         return True
     v2_unit = _current_v2_unit(getattr(args, "v2_unit", None))
-    return _spawn_trial_watch(args, board, unit, trial, v2_unit)
+    return _spawn_trial_watch(args, board, unit, trial, v2_unit, kernel_iface=kernel_iface)
 
 
 def cmd_trial_watch(args):
@@ -562,6 +569,7 @@ def cmd_trial_watch(args):
         setting=args.setting, trial_path=args.trial_setting, lock_path=args.upgrade_lock,
         state=args.state, v2_unit=_current_v2_unit(args.v2_unit),
         conf_path=args.conf, proc_root=getattr(args, "proc_root", "/proc"),
+        kernel_iface=getattr(args, "kernel_iface", None) or None,
     )
 
 
@@ -586,11 +594,14 @@ def cmd_cleanup_trial(args):
     if pid and st and wiring.proc_start_time(pid, proc_root=proc_root) == st:
         if wiring.active_trial(board, unit, trial_path=trial_path, lock_path=args.upgrade_lock, proc_root=proc_root):
             return 0
+    kiface = getattr(args, "kernel_iface", None) or None
+    if not kiface:
+        kiface, _ = kernel_interface(0, dt=getattr(args, "dt", DT))
     return _enforce_trial_teardown(
         board, unit, bundle, pid, st, bid,
         setting=args.setting, trial_path=trial_path, lock_path=args.upgrade_lock,
         state=args.state, v2_unit=_current_v2_unit(args.v2_unit),
-        conf_path=args.conf, proc_root=proc_root,
+        conf_path=args.conf, proc_root=proc_root, kernel_iface=kiface,
     )
 
 
@@ -629,7 +640,7 @@ def interface(args):
         except (wiring.Refused, OSError, subprocess.TimeoutExpired) as e:
             log(f"the speaker interface switch failed: {e}")
             return 1
-    if not _arm_trial_watcher(args, board, unit, state):
+    if not _arm_trial_watcher(args, board, unit, state, kernel_iface=iface):
         return 1
     return 0
 
@@ -793,6 +804,7 @@ def main():
     ap.add_argument("--bundle", help="trial-watch: trial bundle directory path")
     ap.add_argument("--v2-unit", default=None, help="trial-watch/cleanup-trial: supervisor systemd unit name")
     ap.add_argument("--conf", default=SPEAKERGUARDD_CONF, help="trial-watch/cleanup-trial: speakerguardd.conf path")
+    ap.add_argument("--kernel-iface", default="", help="trial-watch/cleanup-trial: kernel speaker interface ('dual' or 'v2')")
     args = ap.parse_args()
     if args.cmd == "interface":
         return interface(args)

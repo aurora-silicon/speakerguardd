@@ -2687,7 +2687,7 @@ def cleanup_unfinished_trial(store, a, identity, mode=None, card=None, *, had_st
     had_valid_interface = interface_enabled(
         store.interface, board, unit_id, state_dir=STATE_V2, store=store, switched_hint=switched_hint
     )
-    existing_v2 = bool(board and unit_id and prior_v2_running(
+    existing_v2 = bool(mode == "v2-only" and board and unit_id and prior_v2_running(
         STATE_V2, board, unit_id, record=False, store_dir=getattr(store, "root", None),
     ))
     committed_bundle = committed_bundle_path(store.interface) if had_valid_interface else None
@@ -2890,7 +2890,7 @@ def _cmd_run(a):
         # Preserve an already-verified Mac's status BEFORE writing anything:
         # persist existing-v2.bind for pre-existing v2-only installs without
         # touching store.interface, store.bundle, provision.conf, or state.json.
-        existing_v2 = bool(board and unit_id and prior_v2_running(
+        existing_v2 = bool(mode == "v2-only" and board and unit_id and prior_v2_running(
             STATE_V2, board, unit_id, record=True, store_dir=store.root,
         ))
         was_verified = bool(switched_here or had_valid_interface or existing_v2)
@@ -3394,6 +3394,8 @@ def cmd_cleanup_trial(a):
     if not gate:
         return EXIT_OK
     store = Store(a.store)
+    mode, _ = interface_mode()
+    kiface = "dual" if mode == "dual" else ("v2" if mode == "v2-only" else "")
     r = run([
         gate, "cleanup-trial",
         "--setting", store.interface,
@@ -3401,6 +3403,7 @@ def cmd_cleanup_trial(a):
         "--upgrade-lock", LOCK,
         "--state", STATE_V2,
         "--v2-unit", v2_unit(),
+        "--kernel-iface", kiface,
     ], timeout=60)
     return EXIT_OK if r.returncode == 0 else EXIT_ERROR
 

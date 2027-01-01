@@ -3956,6 +3956,26 @@ class Gate(Base):
         self.assertFalse(os.path.exists(trial))
         self.assertIn(["systemctl", "stop", "speakerguardd-v2.service"], calls)
 
+        # Case 6: Dual kernel fresh boot_allow_aids trial (provision.bind lacks consent=upgrade,
+        # no persistent interface=v2): must NOT treat as prior_v2_running -> stops v2 + deactivates!
+        os.makedirs(self.p.state, exist_ok=True)
+        with open(os.path.join(self.p.state, "provision.bind"), "w") as f:
+            f.write(f"result=pass\nboard=j773g\nunit={unit}\n")
+        with open(os.path.join(self.p.state, "selfcheck.bind"), "w") as f:
+            f.write("result=pass\nboard=j773g\nwiring=w1\n")
+        cpid, cst = fork_sleeper()
+        with open(trial, "w") as f:
+            f.write(f"interface=v2\nboard=j773g\nunit={unit}\nboot_id={bid}\npid={cpid}\nstart_time={cst}\nbundle={b_new}\n")
+        os.kill(cpid, signal.SIGKILL)
+        os.waitpid(cpid, 0)
+        calls.clear()
+        a.pid, a.start_time, a.kernel_iface = str(cpid), cst, "dual"
+        self.assertEqual(gate.cmd_trial_watch(a), 0)
+        self.assertFalse(os.path.exists(trial))
+        self.assertIn(["systemctl", "stop", "speakerguardd-v2.service"], calls)
+        self.assertTrue(any(c[-1] == "deactivate" for c in calls), calls)
+        self.assertFalse(any(c[:2] == ["systemctl", "restart"] for c in calls), calls)
+
     def test_copied_interface_file_rejected_and_legacy_corroborated_accepted(self):
         """Requirement (4): interface=v2 copied from another Mac is never
         consent for this one (neither bound with another board/unit nor bare
