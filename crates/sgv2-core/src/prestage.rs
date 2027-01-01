@@ -101,6 +101,7 @@ pub const MAX_DYNAMIC_FILTERS: usize = 32;
 pub const BANDS: usize = 4;
 
 use crate::voicing::mstk;
+use crate::voicing::tone::RealRoot;
 
 /// The level-dependent ToneMeister shapes carried by the pre-stage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1721,6 +1722,37 @@ impl PreStage {
 
     pub(crate) fn channel_mut(&mut self, c: usize) -> Option<&mut Channel> {
         (c < self.params.channels).then(|| &mut self.params.channel[c])
+    }
+
+    /// Carries a running shelf's state over a change of its real root's form
+    /// from `from` to `to`, so that the output does not step. Call it once
+    /// the new coefficients are in place; `at` is the shelf's first section in
+    /// channel `c`. `R` with state `s` goes on exactly as `R^2` with state
+    /// `(b0 s, b1 s)` (`R`'s numerator) and an empty `1/R`. The other way, `s`
+    /// is what the two sections would give next on no input. Does not
+    /// allocate.
+    pub(crate) fn carry_real_root(&mut self, c: usize, at: usize, from: RealRoot, to: RealRoot) {
+        let k = at + to.section;
+        if from.section != to.section
+            || from.doubled == to.doubled
+            || c >= self.params.channels
+            || k + 1 >= MAX_SECTIONS
+        {
+            return;
+        }
+        let sections = &self.params.channel[c].sections;
+        let [root, next] = [self.state[c][k], self.state[c][k + 1]];
+        self.state[c][k..k + 2].copy_from_slice(&if to.doubled {
+            let inverse = sections[k + 1];
+            let s = root[0] + next[0];
+            [[s / inverse.b0, s * inverse.a1 / inverse.b0], [0.0; 2]]
+        } else {
+            // R's b0 from its unit gain at Nyquist: the shelf's flat gain may
+            // be folded into this section's numerator
+            let r = sections[k];
+            let b0 = (1.0 - r.a1) / (1.0 - r.b1 / r.b0);
+            [[root[0] / b0 + next[0], 0.0], [0.0; 2]]
+        });
     }
 
     pub(crate) fn set_dynamic_filter(&mut self, index: usize, params: DynamicFilter, fs: f64) {

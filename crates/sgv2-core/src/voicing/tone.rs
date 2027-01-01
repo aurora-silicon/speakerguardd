@@ -358,10 +358,23 @@ pub const MAX_CASCADE: usize = MAX_SHELF_ORDER as usize / 2 + 1;
 pub struct Cascade {
     pub sections: [Section; MAX_CASCADE],
     pub count: usize,
+    /// Where a Butterworth shelf keeps its real root.
+    pub real_root: Option<RealRoot>,
+}
+
+/// The form of a Butterworth shelf's real root `R`. The order decides it, so
+/// it changes while the gain moves. Both forms have the same response where
+/// they meet, but not the same filter state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RealRoot {
+    /// The section that holds `R`, or `R^2` when `doubled`.
+    pub section: usize,
+    /// `R^2` with `1/R` in the next section, instead of `R` alone.
+    pub doubled: bool,
 }
 
 impl Cascade {
-    const EMPTY: Cascade = Cascade { sections: [Section::IDENTITY; MAX_CASCADE], count: 0 };
+    const EMPTY: Cascade = Cascade { sections: [Section::IDENTITY; MAX_CASCADE], count: 0, real_root: None };
 
     fn push(&mut self, s: Section) {
         self.sections[self.count] = s;
@@ -538,6 +551,8 @@ pub fn butterworth_shelf(gain_db: f64, from_hz: f64, to_hz: f64, max_order: u32,
         let zero = ((-zero_r * c) as f32, (zero_r * s) as f32);
         out.push(root_section(bilinear_root(k, pole), bilinear_root(k, zero)));
     }
+    // at exactly an odd order the last pole angle is zero, a single real root
+    out.real_root = Some(RealRoot { section: (lower / 2) as usize, doubled: lower % 2 == 1 && fraction != 0.0 });
     let even = if lower % 2 == 1 { libm::ceil(order) } else { whole };
     let t = (share * (even - order)) as f32;
     out.push(root_section(bilinear_root(k, (-libm::exp10f(t), 0.0)), bilinear_root(k, (-libm::exp10f(-t), 0.0))));

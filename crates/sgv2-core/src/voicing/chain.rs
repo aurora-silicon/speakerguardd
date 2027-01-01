@@ -51,6 +51,8 @@ use crate::MAX_CHANNELS;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use super::tone::RealRoot;
+
 /// Most boxes a chain may have; the shipped graphs have under 24 on the
 /// unit's lanes.
 pub const MAX_NODES: usize = 64;
@@ -180,7 +182,8 @@ impl Tone {
         p.dynamic_count = count;
         p.dynamic[..count].copy_from_slice(&self.dynamic[..count]);
         let mut stage = PreStage::with_rate(p, fs);
-        apply_tone_automation(&mut stage, &self.channels[..width], &self.automation, fs, scalar);
+        let mut roots = saved_real_roots(&self.automation, fs);
+        apply_tone_automation(&mut stage, &self.channels[..width], &self.automation, &mut roots, fs, scalar);
         apply_dynamic_tone_automation(&mut stage, &self.dynamic[..count], &self.dynamic_automation, fs, scalar);
         let params = stage.params();
         Tone {
@@ -464,11 +467,43 @@ fn automated_point_values(a: TonePoint, b: TonePoint, midpoint: Option<TonePoint
     }
 }
 
-fn apply_tone_automation(stage: &mut PreStage, base: &[Channel], automation: &[ToneAutomation], fs: f64, scalar: f64) {
+/// The Butterworth shelves of one slot at `scalar`: a type-2 shelf, or the two
+/// of a type-0 band shelf. None for the other shapes.
+fn moved_shelves(a: &ToneAutomation, fs: f64, scalar: f64) -> [Option<super::tone::Cascade>; 2] {
+    if !matches!(a.shape, ToneShape::ButterworthShelf | ToneShape::ButterworthBandShelf) {
+        return [None, None];
+    }
+    let (gain_db, edges) = moved_shelf(a, scalar);
+    match a.shape {
+        ToneShape::ButterworthShelf => {
+            [Some(super::tone::butterworth_shelf(gain_db, edges[0], edges[1], a.max_order, fs)), None]
+        }
+        _ => {
+            let (first, second) = super::tone::butterworth_band_shelf(gain_db, edges, a.max_order, fs);
+            [Some(first), Some(second)]
+        }
+    }
+}
+
+/// The form of each shelf's real root at the slot's saved state.
+fn saved_real_roots(automation: &[ToneAutomation], fs: f64) -> Vec<[Option<RealRoot>; 2]> {
+    automation.iter().map(|a| moved_shelves(a, fs, a.a.scalar).map(|made| made?.real_root)).collect()
+}
+
+/// `real_roots`: the forms in `stage` now ([`saved_real_roots`] at first),
+/// updated here. The filter state follows a change of form.
+fn apply_tone_automation(
+    stage: &mut PreStage,
+    base: &[Channel],
+    automation: &[ToneAutomation],
+    real_roots: &mut [[Option<RealRoot>; 2]],
+    fs: f64,
+    scalar: f64,
+) {
     for (c, channel) in base.iter().copied().enumerate() {
         stage.set_channel(c, channel);
     }
-    for a in automation {
+    for (a, roots) in automation.iter().zip(real_roots) {
         let (gain_db, frequency_hz) = automated_values(a, scalar);
         for target in &a.targets {
             let Some(channel) = stage.channel_mut(target.channel) else { continue };
@@ -493,23 +528,8 @@ fn apply_tone_automation(stage: &mut PreStage, base: &[Channel], automation: &[T
                         channel.sections[target.section] = section;
                     }
                 }
-                ToneShape::ButterworthShelf => {
-                    let (gain_db, [f3, f4, _, _]) = moved_shelf(a, scalar);
-                    let made = super::tone::butterworth_shelf(gain_db, f3, f4, a.max_order, fs);
-                    let n = super::tone::shelf_sections(a.max_order);
-                    let sections = &mut channel.sections[target.section..target.section + n];
-                    sections.fill(Section::IDENTITY);
-                    sections[..made.count].copy_from_slice(&made.sections[..made.count]);
-                }
-                ToneShape::ButterworthBandShelf => {
-                    let (gain_db, edges) = moved_shelf(a, scalar);
-                    let (first, second) = super::tone::butterworth_band_shelf(gain_db, edges, a.max_order, fs);
-                    let n = super::tone::shelf_sections(a.max_order);
-                    let sections = &mut channel.sections[target.section..target.section + 2 * n];
-                    sections.fill(Section::IDENTITY);
-                    sections[..first.count].copy_from_slice(&first.sections[..first.count]);
-                    sections[n..n + second.count].copy_from_slice(&second.sections[..second.count]);
-                }
+                // below, once per slot
+                ToneShape::ButterworthShelf | ToneShape::ButterworthBandShelf => {}
                 ToneShape::LowPass(order) | ToneShape::HighPass(order) => {
                     let n = shape_sections(a.shape, a.max_order);
                     let sections = &mut channel.sections[target.section..target.section + n];
@@ -521,6 +541,21 @@ fn apply_tone_automation(stage: &mut PreStage, base: &[Channel], automation: &[T
                     }
                 }
             }
+        }
+        let n = super::tone::shelf_sections(a.max_order);
+        for (half, made) in moved_shelves(a, fs, scalar).into_iter().enumerate() {
+            let Some(made) = made else { continue };
+            for target in &a.targets {
+                let Some(channel) = stage.channel_mut(target.channel) else { continue };
+                let at = target.section + half * n;
+                let sections = &mut channel.sections[at..at + n];
+                sections.fill(Section::IDENTITY);
+                sections[..made.count].copy_from_slice(&made.sections[..made.count]);
+                if let (Some(from), Some(to)) = (roots[half], made.real_root) {
+                    stage.carry_real_root(target.channel, at, from, to);
+                }
+            }
+            roots[half] = made.real_root;
         }
     }
 }
@@ -650,6 +685,8 @@ enum Run {
         stage: PreStage,
         base: Vec<Channel>,
         automation: Vec<ToneAutomation>,
+        /// The form of each Butterworth shelf's real root now.
+        real_roots: Vec<[Option<RealRoot>; 2]>,
         dynamic_base: Vec<DynamicAt>,
         dynamic_automation: Vec<DynamicToneAutomation>,
         fs: f64,
@@ -711,6 +748,7 @@ impl Run {
                     stage: PreStage::with_rate(p, fs),
                     base: tone.channels.clone(),
                     automation: tone.automation.clone(),
+                    real_roots: saved_real_roots(&tone.automation, fs),
                     dynamic_base: tone.dynamic.clone(),
                     dynamic_automation: tone.dynamic_automation.clone(),
                     fs,
@@ -771,12 +809,12 @@ impl Run {
                     *target = *desired;
                 }
             }
-            Run::Filters { stage, base, automation, dynamic_base, dynamic_automation, fs, ramp, .. }
-                if id == 3 && v.is_finite() =>
-            {
+            Run::Filters {
+                stage, base, automation, real_roots, dynamic_base, dynamic_automation, fs, ramp, ..
+            } if id == 3 && v.is_finite() => {
                 // before the first block a value is installed, not glided to
                 if ramp.set(v) {
-                    apply_tone_automation(stage, base, automation, *fs, v);
+                    apply_tone_automation(stage, base, automation, real_roots, *fs, v);
                     apply_dynamic_tone_automation(stage, dynamic_base, dynamic_automation, *fs, v);
                 }
             }
@@ -884,7 +922,17 @@ impl Run {
                     *current = if *left == 0 { tgt } else { c0 + inc0 * n as f32 };
                 }
             }
-            Run::Filters { stage, base, automation, dynamic_base, dynamic_automation, fs, dynamic, ramp } => {
+            Run::Filters {
+                stage,
+                base,
+                automation,
+                real_roots,
+                dynamic_base,
+                dynamic_automation,
+                fs,
+                dynamic,
+                ramp,
+            } => {
                 ramp.started = true;
                 if ramp.active() {
                     // the glide: sub-blocks with the glided automation value
@@ -897,7 +945,7 @@ impl Run {
                     while at < frames {
                         let n = if ramp.active() { TONE_RAMP_STEP.min(frames - at) } else { frames - at };
                         if let Some(v) = ramp.advance(n) {
-                            apply_tone_automation(stage, base, automation, *fs, v);
+                            apply_tone_automation(stage, base, automation, real_roots, *fs, v);
                             apply_dynamic_tone_automation(stage, dynamic_base, dynamic_automation, *fs, v);
                         }
                         process_filters_in_place(stage, *dynamic, y, at, n);
@@ -1426,6 +1474,60 @@ mod tests {
         let (_, moved) = shelf_tone(ToneShape::ButterworthShelf, [240.0, 360.0, 0.0, 0.0], 3.0, b);
         for f in [30.0, 150.0, 300.0, 1000.0] {
             assert!((db(tone_channel(&c), f) - db(&moved, f)).abs() < 1e-9, "{f} Hz type 2 at B");
+        }
+    }
+
+    /// The largest output difference, relative to the output's peak, between a
+    /// shelf that stays at `from` and one that moves to `to` while it plays.
+    fn shelf_move_error(spec: &Spec, from: f64, to: f64) -> f32 {
+        let fs = 48_000.0;
+        let mut chains = [from, to].map(|moved| {
+            let mut c = Chain::new(spec.clone(), fs, 512).unwrap();
+            c.set_param(GraphParam::VolumeScalar, from);
+            (c, moved)
+        });
+        let (mut peak, mut error) = (0.0f32, 0.0f32);
+        for block in 0..40 {
+            let x: [f32; 512] = core::array::from_fn(|i| {
+                (0.25 * libm::sin(2.0 * core::f64::consts::PI * 60.0 * (block * 512 + i) as f64 / fs)) as f32
+            });
+            let mut y = [[0.0f32; 512]; 2];
+            for ((c, moved), y) in chains.iter_mut().zip(&mut y) {
+                if block == 20 {
+                    c.set_param(GraphParam::VolumeScalar, *moved);
+                }
+                c.process(&[&x], &mut [&mut y[..]], 512);
+            }
+            for (held, moved) in y[0].iter().zip(&y[1]) {
+                peak = peak.max(held.abs());
+                error = error.max((held - moved).abs());
+            }
+        }
+        error / peak
+    }
+
+    #[test]
+    fn a_shelf_keeps_its_state_where_its_real_root_changes_form() {
+        // Edges an octave apart give order |gain| / 3, and the gain runs from
+        // -20 to 20 dB, so the order passes 1, 3 and 5 at 3, 9 and 15 dB. The
+        // response is the same to 0.001 dB on both sides of each, so a move
+        // across must do no more than one beside them (up to 0.002 here). The
+        // state left in its old form makes it 0.05 and more.
+        let b = TonePoint { scalar: 1.0, gain_db: 20.0, frequency_hz: 100.0 };
+        for (shape, saved) in [
+            (ToneShape::ButterworthShelf, [100.0, 200.0, 0.0, 0.0]),
+            (ToneShape::ButterworthShelf, [200.0, 100.0, 0.0, 0.0]),
+            (ToneShape::ButterworthBandShelf, [50.0, 100.0, 200.0, 400.0]),
+        ] {
+            let reference = if shape == ToneShape::ButterworthBandShelf { libm::sqrt(100.0 * 200.0) } else { saved[0] };
+            let (spec, _) = shelf_tone(shape, saved, -20.0, TonePoint { frequency_hz: reference, ..b });
+            for gain in [-15.0, -9.0, -3.0, 3.0, 9.0, 15.0] {
+                let at = (gain + 20.0) / 40.0;
+                for (from, to) in [(at - 1e-5, at + 1e-5), (at + 1e-5, at - 1e-5)] {
+                    let error = shelf_move_error(&spec, from, to);
+                    assert!(error < 3e-3, "{shape:?} {saved:?} across {gain} dB, {from} to {to}: {error}");
+                }
+            }
         }
     }
 
