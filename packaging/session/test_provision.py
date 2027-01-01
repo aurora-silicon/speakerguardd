@@ -3976,6 +3976,24 @@ class Gate(Base):
         self.assertTrue(any(c[-1] == "deactivate" for c in calls), calls)
         self.assertFalse(any(c[:2] == ["systemctl", "restart"] for c in calls), calls)
 
+        # Case 7: Verified Mac with ephemeral amp-fault marker in this boot -> trial-watch
+        # must NOT restart v2 (stays silent until next start)!
+        with open(setting, "w") as f:
+            f.write(f"v2\nboard=j773g\nunit={unit}\nbundle={b_old}\n")
+        af_marker = os.path.join(os.path.dirname(trial), "amp-fault")
+        with open(af_marker, "w") as f:
+            f.write(f"boot_id={bid}\n")
+        cpid, cst = fork_sleeper()
+        os.kill(cpid, signal.SIGKILL)
+        os.waitpid(cpid, 0)
+        calls.clear()
+        a.pid, a.start_time, a.kernel_iface = str(cpid), cst, "v2"
+        self.assertEqual(gate.cmd_trial_watch(a), 0)
+        self.assertIn(["systemctl", "stop", "speakerguardd-v2.service"], calls)
+        self.assertTrue(any(c[-1] == "deactivate" for c in calls), calls)
+        self.assertFalse(any(c[:2] == ["systemctl", "restart"] for c in calls), calls)
+        os.unlink(af_marker)
+
     def test_copied_interface_file_rejected_and_legacy_corroborated_accepted(self):
         """Requirement (4): interface=v2 copied from another Mac is never
         consent for this one (neither bound with another board/unit nor bare

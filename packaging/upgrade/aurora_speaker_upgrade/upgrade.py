@@ -62,6 +62,7 @@ STORE = "/var/lib/aurora-speaker-upgrade"
 LOCK = "/run/aurora-speaker-upgrade.lock"
 SEAT_PENDING = "/run/aurora-speaker-upgrade/seat-pending"
 TRIAL_SETTING = "/run/aurora-speaker-upgrade/trial"
+AMP_FAULT_MARKER = "/run/aurora-speaker-upgrade/amp-fault"
 BOOT_ID_PATH = "/proc/sys/kernel/random/boot_id"
 EXISTING_V2_BIND = "existing-v2.bind"
 GRAPH_RUN_DIR = "/run/speakerguardd-graph"
@@ -3292,6 +3293,12 @@ def back_to_floor(store, state, mode, card, *, restart_v2=True, trial_path=None,
     if trial_path is not None:
         clear_trial(path=trial_path)
     if amp_fault:
+        # Record ephemeral /run amp-fault marker (cleared automatically on next
+        # reboot) so trial-watch knows not to restart v2 in this boot even on
+        # an already-verified Mac.
+        af_path = os.path.join(os.path.dirname(trial_path), "amp-fault") if trial_path else AMP_FAULT_MARKER
+        with contextlib.suppress(OSError):
+            write_atomic_root(af_path, f"boot_id={boot_id()}\n", mode=0o600, dir_mode=0o700)
         if mode == "dual":
             with contextlib.suppress(Refused):
                 session_stop()

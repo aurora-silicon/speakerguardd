@@ -426,6 +426,17 @@ def _acquire_upgrade_lock(lock_path, *, board, unit, trial_path, dead_pid, dead_
             return None
 
 
+def _amp_fault_this_boot(trial_path):
+    """True when an ephemeral /run amp-fault marker exists for the current boot
+    (root-owned regular file): speakers must stay off until the next start."""
+    af_path = os.path.join(os.path.dirname(trial_path), "amp-fault") if trial_path else "/run/aurora-speaker-upgrade/amp-fault"
+    kv = _read_raw_trial(af_path)
+    if not kv:
+        return False
+    bid = wiring.boot_id()
+    return bool(not bid or kv.get("boot_id") == bid)
+
+
 def _enforce_trial_teardown(board, unit, trial_bundle, dead_pid, dead_start_time, dead_boot_id, *,
                             setting, trial_path, lock_path, state, v2_unit,
                             conf_path=SPEAKERGUARDD_CONF, proc_root="/proc", kernel_iface=None):
@@ -465,10 +476,14 @@ def _enforce_trial_teardown(board, unit, trial_bundle, dead_pid, dead_start_time
                     return 0
         had_trial = _unlink_dead_trial(trial_path, dead_pid, dead_start_time, dead_boot_id, proc_root=proc_root)
         store_dir = os.path.dirname(setting)
-        # On a dual kernel, a Mac is already verified ONLY via persistent
-        # interface=v2 (prior_v2_running applies only to v2-only kernels that
-        # never had an interface setting file).
-        if kernel_iface == "dual":
+        # If an amplifier fault occurred in this boot, never restart v2 in this
+        # boot even on an already-verified Mac: stay silent until the next start.
+        if _amp_fault_this_boot(trial_path):
+            was_verified = False
+        elif kernel_iface == "dual":
+            # On a dual kernel, a Mac is already verified ONLY via persistent
+            # interface=v2 (prior_v2_running applies only to v2-only kernels that
+            # never had an interface setting file).
             was_verified = (pstatus == "v2")
         else:
             was_verified = (pstatus == "v2") or wiring.prior_v2_running(
