@@ -3700,7 +3700,12 @@ class TrialCrashAndBindingSafety(unittest.TestCase):
                         "v2", 36, unit_kind="atsp",
                     )
                     self.assertTrue(g["prepare"][0], g["prepare"])
-                    self.assertTrue(g["v2"][0], g["v2"])
+                    if stop_at == "ensure_bundle":
+                        self.assertTrue(g["v2"][0], g["v2"])
+                    else:
+                        # Dead /run/trial still present before teardown/reboot: gate v2 refuses!
+                        self.assertFalse(g["v2"][0], g["v2"])
+                        self.assertIn("no live upgrade owner", g["v2"][1])
 
                 # Next run in same boot cleans stale trial and restarts v2 onto installer tuning.
                 class FakeId:
@@ -3809,7 +3814,21 @@ class TrialCrashAndBindingSafety(unittest.TestCase):
                         "dual", 15, unit_kind="spp3",
                     )
                     self.assertTrue(g["prepare"][0], g["prepare"])
-                    self.assertTrue(g["v2"][0], g["v2"])
+                    if stop_at == "ensure_bundle":
+                        self.assertTrue(g["v2"][0], g["v2"])
+                    else:
+                        # Dead /run/trial still present before teardown/reboot: gate v2 refuses,
+                        # and once /run/trial is cleared (teardown or reboot), gate v2 admits OLD.
+                        self.assertFalse(g["v2"][0], g["v2"])
+                        os.unlink(os.path.join(root, "run", "trial"))
+                        g2 = self._gate_decide(
+                            gate, dt, state_v2,
+                            os.path.join(store_dir, "interface"),
+                            os.path.join(root, "run", "trial"),
+                            os.path.join(root, "run", "aurora-speaker-upgrade.lock"),
+                            "dual", 15, unit_kind="spp3",
+                        )
+                        self.assertTrue(g2["v2"][0], g2["v2"])
 
     def test_failed_live_check_on_working_mac_leaves_old_tuning_bytes_unchanged(self):
         """ORCH5-DEPUTY 22:10 / REVIEW10 blocker 1: on an already-switched Mac,
@@ -4554,3 +4573,188 @@ class TrialCrashAndBindingSafety(unittest.TestCase):
             self.assertFalse(os.path.exists(a.trial_setting))
             # Old verified interface & bundle remain intact for the next boot.
             self.assertIn(old_dir, open(st.interface).read())
+            # AmpFault atomically renamed trial -> amp-fault with current boot_id.
+            af_path = up.amp_fault_path(a=a)
+            self.assertTrue(os.path.exists(af_path))
+            self.assertTrue(up.amp_fault_blocked(a)[0])
+
+    def test_amp_fault_atomic_rename_error_propagation_and_entry_blocking(self):
+        """ORCH5-DEPUTY Blocker 1 & REVIEW10 Point 4:
+        - back_to_floor(amp_fault=True) atomically renames trial -> amp-fault
+          BEFORE stopping v2 and never swallows a rename error (leaves trial in
+          place, stops v2 + deactivates, propagates OSError).
+        - cleanup_unfinished_trial, cmd_run, _cmd_run, and cmd_interface_apply
+          all stay OFF while amp-fault is active or unreadable, and recover on a
+          new boot_id."""
+        import contextlib
+        import errno
+        import json
+        import tempfile
+        import types
+        from unittest import mock
+        from aurora_speaker_upgrade import upgrade as up
+
+        with tempfile.TemporaryDirectory() as root:
+            st = up.Store(os.path.join(root, "store"))
+            st.ensure()
+            old_dir = st.ensure_bundle({"manifest.json": json.dumps({"unit_id": "u" * 64, "aid": "AID36"}).encode()})
+            up.write_interface(st.interface, "j773g", "u" * 64, bundle_path=old_dir)
+            st.save({"switched": True, "bundle": old_dir, "digest": "d"})
+            trial = os.path.join(root, "run", "trial")
+            af = up.amp_fault_path(trial_path=trial)
+            a = types.SimpleNamespace(
+                store=st.root, trial_setting=trial, seat_pending=os.path.join(root, "run", "sp"),
+                prepare_lock=os.path.join(root, "run", "prep.lock"), adt=None, at_boot=False,
+                force=False, no_switch=False, installer_dirs=[],
+            )
+            os.makedirs(os.path.dirname(trial), exist_ok=True)
+            with open(trial, "w") as f:
+                f.write("interface=v2\nboot_id=bootA\nboard=j773g\nunit=" + "u" * 64 + "\n")
+
+            # 1. Order proof: rename(trial -> amp-fault) happens BEFORE systemctl stop + deactivate!
+            events = []
+            orig_replace = os.replace
+            def track_replace(src, dst):
+                events.append(("replace", src, dst))
+                return orig_replace(src, dst)
+            with mock.patch.object(os, "replace", track_replace), \
+                 mock.patch.object(up, "v2_unit", lambda: "speakerguardd-v2.service"), \
+                 mock.patch.object(up, "systemctl", lambda *c: (events.append(("sc", c)), types.SimpleNamespace(returncode=0, stdout="", stderr=""))[1]), \
+                 mock.patch.object(up, "graph_deactivate", lambda: events.append(("deact",))), \
+                 mock.patch.object(up, "boot_id", lambda p=None: "bootA"):
+                res = up.back_to_floor(st, st.state(), "v2-only", "0", trial_path=trial, keep_verified=False, amp_fault=True)
+            self.assertFalse(res)
+            self.assertFalse(os.path.exists(trial))
+            self.assertTrue(os.path.exists(af))
+            self.assertEqual(events[0], ("replace", trial, af))
+            self.assertEqual(events[1], ("sc", ("stop", "speakerguardd-v2.service")))
+            self.assertEqual(events[2], ("deact",))
+
+            # 2. Rename error (ENOSPC/EIO): NOT swallowed, trial stays in place, v2 stopped + deactivated!
+            os.unlink(af)
+            with open(trial, "w") as f:
+                f.write("interface=v2\nboot_id=bootA\n")
+            events.clear()
+            with mock.patch.object(os, "replace", side_effect=OSError(errno.ENOSPC, "no space")), \
+                 mock.patch.object(up, "v2_unit", lambda: "speakerguardd-v2.service"), \
+                 mock.patch.object(up, "systemctl", lambda *c: (events.append(("sc", c)), types.SimpleNamespace(returncode=0, stdout="", stderr=""))[1]), \
+                 mock.patch.object(up, "graph_deactivate", lambda: events.append(("deact",))), \
+                 mock.patch.object(up, "say", lambda m: None):
+                with self.assertRaises(OSError) as cm:
+                    up.back_to_floor(st, st.state(), "v2-only", "0", trial_path=trial, keep_verified=False, amp_fault=True)
+            self.assertEqual(cm.exception.errno, errno.ENOSPC)
+            self.assertTrue(os.path.exists(trial))
+            self.assertEqual(events, [("sc", ("stop", "speakerguardd-v2.service")), ("deact",)])
+
+            # 3. cleanup_unfinished_trial, cmd_interface_apply, cmd_run stay OFF on active OR unreadable marker!
+            for content in ("boot_id=bootA\n", "corrupt-marker\n", ""):
+                with open(af, "w") as f:
+                    f.write(content)
+                sc_calls = []
+                with mock.patch.object(up, "boot_id", lambda p=None: "bootA"), \
+                     mock.patch.object(up, "v2_unit", lambda: "speakerguardd-v2.service"), \
+                     mock.patch.object(up, "systemctl", lambda *c: (sc_calls.append(c), types.SimpleNamespace(returncode=0, stdout="", stderr=""))[1]), \
+                     mock.patch.object(up, "starts_at_boot", lambda u: True), \
+                     mock.patch.object(up, "graph_deactivate", lambda: sc_calls.append(("deactivate",))), \
+                     mock.patch.object(up, "say", lambda m: None):
+                    up.cleanup_unfinished_trial(st, a, types.SimpleNamespace(board="j773g", unit="u" * 64), mode="v2-only", had_stale_trial=True)
+                    self.assertIn(("stop", "speakerguardd-v2.service"), sc_calls)
+                    self.assertFalse(any(c and c[0] == "restart" for c in sc_calls), sc_calls)
+                    self.assertEqual(up.cmd_interface_apply(a), up.EXIT_REFUSED)
+                    class FakeId:
+                        board, unit, acoustic = "j773g", "u" * 64, 36
+                        def __init__(self, adt=None): pass
+                        def matches_dt(self): return True
+                    with mock.patch.object(up.collect, "Identity", FakeId), \
+                         mock.patch.object(up, "refusal_key", lambda *x: "rk"), \
+                         mock.patch.object(up, "boot_mode", lambda: "v2-only"):
+                        with self.assertRaises(up.Refused):
+                            up.cmd_run(a)
+
+            # 4. New boot_id clears a valid old marker!
+            with open(af, "w") as f:
+                f.write("boot_id=bootA\n")
+            with mock.patch.object(up, "boot_id", lambda p=None: "bootB"):
+                self.assertFalse(up.amp_fault_blocked(a)[0])
+
+    def test_commit_post_replace_dir_fsync_error_keeps_b_new(self):
+        """REVIEW10 Point 3 (S6a vs S6b):
+        - Pre-replace _fsync_fd EIO aborts and keeps old interface untouched.
+        - Post-replace _fsync_dir EIO logs warning and KEEPS committed B_new."""
+        import errno
+        import tempfile
+        from unittest import mock
+        from aurora_speaker_upgrade import upgrade as up
+
+        with tempfile.TemporaryDirectory() as root:
+            iface = os.path.join(root, "interface")
+            b_old = os.path.join(root, "bundles", "1" * 64)
+            b_new = os.path.join(root, "bundles", "2" * 64)
+            os.makedirs(b_old)
+            os.makedirs(b_new)
+            up.write_interface(iface, "j773g", "u" * 64, bundle_path=b_old)
+
+            # S6a: pre-replace _fsync_fd fails -> raises, keeps b_old!
+            with mock.patch.object(up, "_fsync_fd", side_effect=OSError(errno.EIO, "fd io")):
+                with self.assertRaises(OSError):
+                    up.write_interface(iface, "j773g", "u" * 64, bundle_path=b_new)
+            self.assertIn(b_old, open(iface).read())
+
+            # S6b: post-replace _fsync_dir fails -> logs warning, DOES NOT raise, keeps b_new!
+            msgs = []
+            with mock.patch.object(up, "_fsync_dir", side_effect=OSError(errno.EIO, "dir io")), \
+                 mock.patch.object(up, "say", msgs.append):
+                up.write_interface(iface, "j773g", "u" * 64, bundle_path=b_new)
+            self.assertIn(b_new, open(iface).read())
+            self.assertTrue(any("post-commit directory fsync failed" in m for m in msgs), msgs)
+
+    def test_upgrade_journal_sync_and_empty_journal_fail_closed(self):
+        """REVIEW10 Point 5: real v2_log runs `journalctl --sync` first and reads
+        all starts since trial start; error, timeout, or 0 entries fails closed."""
+        import types
+        from unittest import mock
+        from aurora_speaker_upgrade import upgrade as up
+
+        seen = []
+        def fake_run(cmd, **kw):
+            seen.append(list(cmd))
+            if cmd[:2] == ["journalctl", "--sync"]:
+                return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+            return types.SimpleNamespace(returncode=0, stdout="amp fault, protection withdrawn until restart: OC\nrestarted\n", stderr="")
+        with mock.patch.object(up, "run", fake_run):
+            st, _ = up._check_trial_journal_amp_fault("speakerguardd-v2.service", 1700000000)
+        self.assertEqual(st, "amp_fault")
+        self.assertEqual(seen[0], ["journalctl", "--sync"])
+        self.assertIn("--since=@1699999999", seen[1])
+
+        # Sync error -> journal_unreadable (latches amp-fault = OFF for this boot).
+        with mock.patch.object(up, "run", lambda cmd, **kw: types.SimpleNamespace(returncode=1, stdout="", stderr="err")):
+            st, _ = up._check_trial_journal_amp_fault("speakerguardd-v2.service", 1700000000)
+        self.assertEqual(st, "journal_unreadable")
+
+        # Empty journal output (0 entries) -> journal_unreadable (OFF for this boot).
+        with mock.patch.object(up, "run", lambda cmd, **kw: types.SimpleNamespace(returncode=0, stdout="", stderr="")):
+            st, _ = up._check_trial_journal_amp_fault("speakerguardd-v2.service", 1700000000)
+        self.assertEqual(st, "journal_unreadable")
+
+    def test_prep_watcher_arm_failure_unlinks_trial_before_provision(self):
+        """S3a E8: if arming the -prep watcher fails on a live systemd host,
+        /run/trial is unlinked and Refused is raised before provision runs."""
+        import tempfile
+        import types
+        from unittest import mock
+        from aurora_speaker_upgrade import upgrade as up
+
+        with tempfile.TemporaryDirectory() as root:
+            trial = os.path.join(root, "trial")
+            a = types.SimpleNamespace(store=root, trial_setting=trial)
+            up.write_trial(a, "j773g", "u" * 64, bundle_path=root)
+            self.assertTrue(os.path.exists(trial))
+            with mock.patch.object(os.path, "isdir", lambda p: True if p == "/run/systemd/system" else os.path.exists(p)), \
+                 mock.patch.object(up, "tool", lambda name: "/usr/libexec/speakerguardd/speakerguardd-gate"), \
+                 mock.patch.object(up.shutil, "which", lambda name: "/usr/bin/systemd-run"), \
+                 mock.patch.object(up, "v2_unit", lambda: "speakerguardd-v2.service"), \
+                 mock.patch.object(up, "run", lambda cmd, **kw: types.SimpleNamespace(returncode=1, stdout="", stderr="SELinux denied")):
+                with self.assertRaises(up.Refused):
+                    up._arm_prep_watcher(a, "j773g", "u" * 64, trial, root, "dual")
+            self.assertFalse(os.path.exists(trial))

@@ -1198,6 +1198,7 @@ IF_LEASE = "Speaker Protection"
 IF_UNLOCK = "Speaker Volume Unlock"
 UPGRADE_SETTING = "/var/lib/aurora-speaker-upgrade/interface"
 TRIAL_SETTING = "/run/aurora-speaker-upgrade/trial"
+AMP_FAULT_MARKER = "/run/aurora-speaker-upgrade/amp-fault"
 UPGRADE_LOCK = "/run/aurora-speaker-upgrade.lock"
 BOOT_ID_PATH = "/proc/sys/kernel/random/boot_id"
 DT = "/proc/device-tree"
@@ -1247,35 +1248,75 @@ def proc_start_time(pid, proc_root="/proc"):
     return st if st.isdigit() else None
 
 
+def _match_lock_dev_ino(dev_ino_s, want_maj, want_min, want_ino):
+    dev_ino = dev_ino_s.split(":")
+    if len(dev_ino) != 3 or dev_ino[2] != want_ino:
+        return False
+    try:
+        maj, minor = int(dev_ino[0], 16), int(dev_ino[1], 16)
+    except ValueError:
+        return False
+    # On btrfs subvolumes, st_dev carries an anonymous major 00 while
+    # /proc/locks and fdinfo report the superblock anonymous minor (also major 00).
+    return maj == 0 or (maj == want_maj and minor == want_min)
+
+
 def _locks_held_by_pid(fd, expected_pid, proc_root="/proc"):
-    """Check /proc/locks for an active FLOCK WRITE lock held by `expected_pid`
-    on `fd`'s inode. Returns True if confirmed, False if /proc/locks was read
-    without a match, or None if /proc/locks could not be read."""
+    """Verify an active FLOCK WRITE lock held by `expected_pid` on `fd`'s inode.
+    Reads `/proc/<expected_pid>/fdinfo/*` first (single-PID, immune to 4 KB
+    `/proc/locks` seq_file tearing under unrelated lock churn), falling back to
+    retried `/proc/locks` when fdinfo is unavailable. Returns True if confirmed,
+    False if read without a match, or None if neither proc view could be read."""
     try:
         st = os.fstat(fd)
-        with open(os.path.join(proc_root, "locks")) as f:
-            lines = f.read().splitlines()
     except OSError:
         return None
     want_pid = str(expected_pid)
     want_ino = str(st.st_ino)
     want_maj, want_min = os.major(st.st_dev), os.minor(st.st_dev)
-    for line in lines:
-        parts = line.split()
-        if len(parts) < 6 or parts[1] != "FLOCK" or parts[3] != "WRITE" or parts[4] != want_pid:
-            continue
-        dev_ino = parts[5].split(":")
-        if len(dev_ino) != 3 or dev_ino[2] != want_ino:
-            continue
+
+    fdinfo_dir = os.path.join(proc_root, want_pid, "fdinfo")
+    fdinfo_checked = False
+    try:
+        names = os.listdir(fdinfo_dir)
+    except OSError:
+        names = None
+    if names is not None:
+        for name in names:
+            try:
+                with open(os.path.join(fdinfo_dir, name)) as f:
+                    text = f.read()
+            except OSError:
+                continue
+            fdinfo_checked = True
+            for line in text.splitlines():
+                if not line.startswith("lock:"):
+                    continue
+                parts = line[5:].split()
+                # Format: "<n>: FLOCK ADVISORY WRITE <pid> <maj>:<min>:<ino> 0 EOF"
+                if (len(parts) >= 6 and parts[1] == "FLOCK" and parts[3] == "WRITE"
+                        and parts[4] == want_pid
+                        and _match_lock_dev_ino(parts[5], want_maj, want_min, want_ino)):
+                    return True
+
+    locks_path = os.path.join(proc_root, "locks")
+    read_any = False
+    for _ in range(3):
         try:
-            maj, minor = int(dev_ino[0], 16), int(dev_ino[1], 16)
-        except ValueError:
-            continue
-        # On btrfs subvolumes, st_dev carries an anonymous major 00 while
-        # /proc/locks reports the superblock anonymous minor (also major 00).
-        if maj == 0 or (maj == want_maj and minor == want_min):
-            return True
-    return False
+            with open(locks_path) as f:
+                lines = f.read().splitlines()
+        except OSError:
+            break
+        read_any = True
+        for line in lines:
+            parts = line.split()
+            if (len(parts) >= 6 and parts[1] == "FLOCK" and parts[3] == "WRITE"
+                    and parts[4] == want_pid
+                    and _match_lock_dev_ino(parts[5], want_maj, want_min, want_ino)):
+                return True
+    if read_any or fdinfo_checked:
+        return False
+    return None
 
 
 def upgrade_lock_held(lock_path=None, *, expected_pid=None, expected_start_time=None, proc_root="/proc"):
@@ -1396,6 +1437,149 @@ def _read_root_text(path):
         return "ok", data.decode("utf-8")
     except UnicodeDecodeError:
         return "invalid", None
+
+
+def amp_fault_path(trial_path=None):
+    """Path to the ephemeral /run amplifier-fault marker beside `trial_path`."""
+    if trial_path:
+        d = os.path.dirname(str(trial_path))
+        if d:
+            return os.path.join(d, "amp-fault")
+    return AMP_FAULT_MARKER
+
+
+def amp_fault_state(trial_path=None, *, marker_path=None, boot_id_path=None):
+    """Inspect the ephemeral /run amp-fault marker (bound to kernel boot_id).
+    Returns ('clear', ''), ('active', reason), or ('unreadable', reason).
+    Any existing file that is unreadable, corrupt, empty, symlinked, wrong
+    owner, or missing boot_id fails closed as ('unreadable', ...)."""
+    af_path = marker_path or amp_fault_path(trial_path)
+    status, text = _read_root_text(af_path)
+    if status is None:
+        return "clear", ""
+    if status != "ok":
+        return "unreadable", f"amp-fault marker {af_path} is {status}; failing closed until next start"
+    kv = {}
+    for line in text.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        if "=" not in s:
+            return "unreadable", f"amp-fault marker {af_path} is malformed; failing closed until next start"
+        k, v = s.split("=", 1)
+        kv[k.strip()] = v.strip()
+    marker_bid = kv.get("boot_id", "")
+    if not marker_bid:
+        return "unreadable", f"amp-fault marker {af_path} has no boot_id; failing closed until next start"
+    cur_bid = boot_id(boot_id_path)
+    if not cur_bid:
+        return "unreadable", f"cannot read kernel boot_id while {af_path} exists; failing closed until next start"
+    if marker_bid == cur_bid:
+        return "active", f"hardware amplifier fault latched in this boot ({af_path}); speakers stay off until the next start"
+    return "clear", ""
+
+
+def amp_fault_blocked(trial_path=None, *, marker_path=None, boot_id_path=None):
+    """(blocked, reason): True when an amplifier fault is latched for this boot
+    OR the marker exists and cannot be read/validated (fail-closed)."""
+    st, why = amp_fault_state(trial_path, marker_path=marker_path, boot_id_path=boot_id_path)
+    return (st != "clear"), why
+
+
+def raw_trial_state(trial_path=None):
+    """Inspect `/run/aurora-speaker-upgrade/trial` without checking liveness.
+    Returns ('absent', None), ('unreadable', None) when a file exists but is
+    unreadable/corrupt/empty/non-regular/wrong-owner, or ('ok', kv_dict)."""
+    path = trial_path or TRIAL_SETTING
+    status, text = _read_root_text(path)
+    if status is None:
+        return "absent", None
+    if status != "ok":
+        return "unreadable", None
+    kv = {}
+    for line in text.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        if "=" not in s:
+            return "unreadable", None
+        k, v = s.split("=", 1)
+        kv[k.strip()] = v.strip()
+    if not kv:
+        return "unreadable", None
+    return "ok", kv
+
+
+def uncommitted_upgrade_bundle(tuning_path, setting_path, board, unit, *, state_dir=None,
+                               trial_path=None, lock_path=None, boot_id_path=None, proc_root="/proc"):
+    """True when `tuning_path` (e.g. SGV2_TUNING from speakerguardd.conf) points
+    into `<store>/bundles/` (an upgrade-staged bundle) and is NEITHER committed
+    in `setting_path` for `(board, unit)` NOR backed by a live active trial.
+    When `B_new == B_old` is already committed, returns False."""
+    if not tuning_path or not isinstance(tuning_path, str):
+        return False
+    store_dir = os.path.dirname(setting_path or UPGRADE_SETTING)
+    bundles_dir = os.path.join(store_dir, "bundles")
+    try:
+        real_bdir = os.path.realpath(bundles_dir)
+        real_tun = os.path.realpath(tuning_path)
+    except OSError:
+        return False
+    if not (real_tun.startswith(real_bdir + os.sep) or tuning_path.startswith(bundles_dir + os.sep)):
+        return False
+    pstatus, pkv = persistent_interface_info(setting_path or UPGRADE_SETTING, board, unit, state_dir=state_dir)
+    if pstatus == "v2" and pkv.get("bundle"):
+        try:
+            if pkv["bundle"] == tuning_path or os.path.realpath(pkv["bundle"]) == real_tun:
+                return False
+        except OSError:
+            pass
+    t = active_trial_info(
+        board, unit,
+        trial_path=trial_path, lock_path=lock_path,
+        boot_id_path=boot_id_path, proc_root=proc_root,
+    )
+    if t and t.get("bundle"):
+        try:
+            if t["bundle"] == tuning_path or os.path.realpath(t["bundle"]) == real_tun:
+                return False
+        except OSError:
+            pass
+    return True
+
+
+AMP_FAULT_RE = re.compile(r"^amp fault, protection withdrawn until restart", re.M)
+
+
+def v2_journal_amp_fault(unit, since_epoch, *, runner=None, sync_timeout=5, query_timeout=10):
+    """Fail-closed journal check for amplifier faults across ALL starts of
+    `unit` since `since_epoch` (epoch seconds, floored by 1 s for timestamp
+    granularity). Runs `journalctl --sync` first.
+    Returns (blocked: bool, reason: str): True if an amp fault was logged OR if
+    journal sync/query failed, timed out, or returned zero entries for `unit`."""
+    run_fn = runner or subprocess.run
+    since = max(0, int(since_epoch) - 1)
+    try:
+        rs = run_fn(["journalctl", "--sync"], capture_output=True, text=True, timeout=sync_timeout)
+    except (OSError, subprocess.SubprocessError) as e:
+        return True, f"journalctl --sync failed ({e}); failing closed for this boot"
+    if rs.returncode != 0:
+        return True, f"journalctl --sync exited {rs.returncode}; failing closed for this boot"
+    try:
+        rq = run_fn(
+            ["journalctl", "-b", "-u", unit, f"--since=@{since}", "--no-pager", "-o", "cat"],
+            capture_output=True, text=True, timeout=query_timeout,
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        return True, f"journalctl query for {unit} failed ({e}); failing closed for this boot"
+    if rq.returncode != 0:
+        return True, f"journalctl query for {unit} exited {rq.returncode}; failing closed for this boot"
+    out = rq.stdout or ""
+    if AMP_FAULT_RE.search(out):
+        return True, f"amplifier fault logged for {unit} since @{since}"
+    if not out.strip():
+        return True, f"journal has no entries for {unit} since @{since}; failing closed for this boot"
+    return False, ""
 
 
 def active_trial_info(board, unit, *, trial_path=None, lock_path=None, boot_id_path=None, proc_root="/proc"):

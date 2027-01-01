@@ -905,7 +905,11 @@ def run_speakers(args, p):
            "voicing_pre": "false", "protection_units": "-", "compile_refusals": -1, "provenance": "-", "compiled": False, "seat_user": "-", "seat_how": "-"}
     no_seat = False
     consent_upgrade = False
+    trial_info = None
     try:
+        af_blocked, af_why = wiring.amp_fault_blocked(p.upgrade_trial)
+        if af_blocked:
+            raise Failed(af_why)
         ensure_pipewire_graph_requirement(p, getattr(args, "graph_unit", None), read_kv(p.conf).get("SGV2_USER"))
         ensure_dir(p.state, 0o755, live)
         ensure_dir(p.etc, 0o755, live)
@@ -914,6 +918,10 @@ def run_speakers(args, p):
         key, want_card, hw = machine_of(args.dt)
         import gen
         rec["voicing_pre"] = str(gen.runtime_voicing_enabled(rec["board"])).lower()
+        trial_info = wiring.active_trial_info(
+            rec["board"], rec["unit"],
+            trial_path=p.upgrade_trial, lock_path=p.upgrade_lock,
+        )
         upgrade_bundle = _read_upgrade_bundle(p, rec["board"], rec["unit"])
         src, sargs = source_args(args, override, bundle=upgrade_bundle)
         cli = tuning_cli(args)
@@ -981,6 +989,13 @@ def run_speakers(args, p):
             pw = by_name(user)
             if pw is None:
                 raise Failed(f"seat user {user!r} disappeared")
+            if trial_info and upgrade_bundle and trial_info.get("bundle") == upgrade_bundle:
+                now_trial = wiring.active_trial_info(
+                    rec["board"], rec["unit"],
+                    trial_path=p.upgrade_trial, lock_path=p.upgrade_lock,
+                )
+                if not now_trial or now_trial.get("pid") != trial_info.get("pid") or now_trial.get("start_time") != trial_info.get("start_time"):
+                    raise Failed("speaker upgrade trial ended before provisioning completed")
             rec.update(seat_user=user, seat_how=how)
             write_conf(p, conf_text(rec, key, user, pw.pw_uid, card, devices["speaker_dev"], p, src))
             if how == "seat0":
@@ -1886,6 +1901,8 @@ def _cmd_deactivate(args, p):
         unlink(f)
     log(f"speaker graph, raw-PCM rules and UCM marker removed from {p.graph}: the distribution's speaker graph returns")
     user = conf.get("SGV2_USER")
+    if is_generated(p.conf):
+        unlink(p.conf)
     if not user or p.root:
         return 0
     r = user_systemctl(user, "show", "pipewire.service", "--property=ActiveState")
