@@ -3048,14 +3048,25 @@ class Gate(Base):
     def test_interface_switches_only_dual_and_upgraded(self):
         sets = []
         state = {"iface": "dual"}
+        self.board("j999")
+        unit = prov.wiring.unit_id(self.dt)
         setting = os.path.join(self.t, "upgrade-interface")
+        trial = os.path.join(self.t, "upgrade-trial")
+        lock = os.path.join(self.t, "upgrade.lock")
         self.patch(gate, "kernel_interface", lambda wait, **kw: (state["iface"], "AppleX"))
         self.patch(gate.wiring, "interface_lease", lambda card: sets.append(card) or True)
-        a = types.SimpleNamespace(wait=0, setting=setting)
+        a = types.SimpleNamespace(wait=0, setting=setting, dt=self.dt, state=self.p.state,
+                                  trial_setting=trial, upgrade_lock=lock)
         self.assertEqual(gate.interface(a), 0)
         self.assertEqual(sets, [])
+        # Copied setting from another Mac (wrong unit) must NOT switch.
         with open(setting, "w") as f:
-            f.write("v2\n")
+            f.write(f"v2\nboard=j999\nunit={'0' * 64}\n")
+        self.assertEqual(gate.interface(a), 0)
+        self.assertEqual(sets, [])
+        # Bound setting for this Mac switches on dual.
+        with open(setting, "w") as f:
+            f.write(f"v2\nboard=j999\nunit={unit}\n")
         self.assertEqual(gate.interface(a), 0)
         self.assertEqual(sets, ["AppleX"])
         state["iface"] = "v2"
@@ -3438,12 +3449,24 @@ class Gate(Base):
         # No interface=v2 written yet -> still refused!
         self.assertFalse(self.decide(iface="v2", gate_data=shipped, cmd="prepare"))
         self.assertFalse(self.decide(iface="v2", gate_data=shipped, cmd="v2"))
-        # Commit interface=v2 -> admitted!
-        with open(setting, "w") as f:
-            f.write("v2\n")
+        # Copied bare 'v2\n' (uncorroborated) or wrong-unit bound setting -> still refused!
+        unit = prov.wiring.unit_id(self.dt)
         os.makedirs(os.path.dirname(self.p.upgrade_interface), exist_ok=True)
-        with open(self.p.upgrade_interface, "w") as f:
-            f.write("v2\n")
+        for bad in ("v2\n", f"v2\nboard=j773g\nunit={'f' * 64}\n", f"v2\nboard=j416s\nunit={unit}\n"):
+            for path in (setting, self.p.upgrade_interface):
+                with open(path, "w") as f:
+                    f.write(bad)
+            self.assertFalse(self.decide(iface="v2", gate_data=shipped, cmd="prepare"), bad)
+            self.assertFalse(self.decide(iface="v2", gate_data=shipped, cmd="v2"), bad)
+            self.assertEqual(self.run_(), 1, bad)
+        # Re-establish consent=upgrade passing provision + selfcheck before committing bound interface=v2.
+        self.assertEqual(self.run_(allow_unlisted=True), 0)
+        self.checked()
+        # Commit bound interface=v2 for this (board, unit) -> admitted!
+        bound = f"v2\nboard=j773g\nunit={unit}\n"
+        for path in (setting, self.p.upgrade_interface):
+            with open(path, "w") as f:
+                f.write(bound)
         self.assertTrue(self.decide(iface="v2", gate_data=shipped, cmd="prepare"))
         self.assertTrue(self.decide(iface="v2", gate_data=shipped, cmd="v2"))
         self.assertEqual(self.run_(), 0)
@@ -3506,12 +3529,14 @@ class Gate(Base):
         self.setting = os.path.join(self.t, "upgrade-interface")
         return gen.load_gate()
 
-    def _set_upgrade_interface(self, on):
+    def _set_upgrade_interface(self, on, *, board="j773g", unit=None):
         os.makedirs(os.path.dirname(self.p.upgrade_interface), exist_ok=True)
+        if unit is None:
+            unit = prov.wiring.unit_id(self.dt)
         for path in (self.setting, self.p.upgrade_interface):
             if on:
                 with open(path, "w") as f:
-                    f.write("v2\n")
+                    f.write(f"v2\nboard={board}\nunit={unit}\n")
             elif os.path.exists(path):
                 os.unlink(path)
 
@@ -3544,6 +3569,112 @@ class Gate(Base):
         self._set_upgrade_interface(False)
         self.assertFalse(self.decide(iface="v2", gate_data=shipped, cmd="v2"))
         self.assertFalse(self.decide(iface="v2", gate_data=shipped, cmd="prepare"))
+
+    def test_trial_setting_admits_only_while_upgrade_lock_held_and_matches_boot(self):
+        """An in-flight /run trial setting admits gate/provision ONLY while
+        aurora-speaker-upgrade holds its flock and board+unit+boot_id match.
+        Killing the upgrade process releases the lock and fails closed at once;
+        a new boot_id (power cut) or wrong board/unit also fails closed."""
+        import fcntl
+        shipped = self._setup_aid36()
+        unit = prov.wiring.unit_id(self.dt)
+        bid = prov.wiring.boot_id()
+        trial = os.path.join(self.t, "trial")
+        lock = os.path.join(self.t, "upgrade.lock")
+        self.patch(gate, "TRIAL_SETTING", trial)
+        self.patch(gate, "UPGRADE_LOCK", lock)
+        self.patch(self.p, "upgrade_trial", trial)
+        self.patch(self.p, "upgrade_lock", lock)
+
+        self.assertEqual(self.run_(allow_unlisted=True), 0)
+        self.checked()
+
+        # Write trial for this (board, unit, boot_id) WITHOUT holding the lock
+        # (simulates kill -9 of aurora-speaker-upgrade).
+        with open(trial, "w") as f:
+            f.write(f"interface=v2\nboard=j773g\nunit={unit}\nboot_id={bid}\n")
+        self.assertFalse(self.decide(iface="v2", gate_data=shipped, cmd="prepare"))
+        self.assertFalse(self.decide(iface="v2", gate_data=shipped, cmd="v2"))
+        self.assertEqual(self.run_(), 1)
+
+        # Re-establish passing provision+selfcheck, then hold the lock: trial admitted!
+        self.assertEqual(self.run_(allow_unlisted=True), 0)
+        self.checked()
+        fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            self.assertTrue(self.decide(iface="v2", gate_data=shipped, cmd="prepare"))
+            self.assertTrue(self.decide(iface="v2", gate_data=shipped, cmd="v2"))
+            self.assertEqual(self.run_(), 0)
+            # Provisioning during a trial must preserve consent=upgrade and never
+            # create existing-v2.bind!
+            self.assertEqual(prov.read_kv(self.p.bind).get("consent"), "upgrade")
+            self.assertFalse(os.path.exists(os.path.join(self.p.state, prov.wiring.EXISTING_V2_BIND)))
+
+            # Wrong boot_id (or wrong board/unit) must refuse even while lock is held.
+            for bad_trial in (
+                f"interface=v2\nboard=j773g\nunit={unit}\nboot_id=other-boot-id\n",
+                f"interface=v2\nboard=j416s\nunit={unit}\nboot_id={bid}\n",
+                f"interface=v2\nboard=j773g\nunit={'1' * 64}\nboot_id={bid}\n",
+            ):
+                with open(trial, "w") as f:
+                    f.write(bad_trial)
+                self.assertFalse(self.decide(iface="v2", gate_data=shipped, cmd="prepare"), bad_trial)
+                self.assertFalse(self.decide(iface="v2", gate_data=shipped, cmd="v2"), bad_trial)
+
+            # Restore valid trial, then release lock (simulates SIGKILL) -> refused at once!
+            with open(trial, "w") as f:
+                f.write(f"interface=v2\nboard=j773g\nunit={unit}\nboot_id={bid}\n")
+            self.assertTrue(self.decide(iface="v2", gate_data=shipped, cmd="v2"))
+        finally:
+            os.close(fd)
+        self.assertFalse(self.decide(iface="v2", gate_data=shipped, cmd="prepare"))
+        self.assertFalse(self.decide(iface="v2", gate_data=shipped, cmd="v2"))
+        self.assertEqual(self.run_(), 1)
+
+    def test_copied_interface_file_rejected_and_legacy_corroborated_accepted(self):
+        """Requirement (4): interface=v2 copied from another Mac is never
+        consent for this one (neither bound with another board/unit nor bare
+        'v2\\n' without local corroboration). Legacy bare 'v2\\n' on an
+        existing verified Mac (corroborated by store state+manifest or
+        prior_v2_running) stays working."""
+        shipped = self._setup_aid36()
+        unit = prov.wiring.unit_id(self.dt)
+        self.assertEqual(self.run_(allow_unlisted=True), 0)
+        self.checked()
+
+        # Bound interface copied from another Mac's unit or board -> refused.
+        self._set_upgrade_interface(True, board="j773g", unit="a" * 64)
+        self.assertFalse(self.decide(iface="v2", gate_data=shipped, cmd="prepare"))
+        self.assertFalse(self.decide(iface="v2", gate_data=shipped, cmd="v2"))
+        self.assertEqual(self.run_(), 1)
+
+        # Re-establish passing records, test bare 'v2\n' copied with NO corroboration -> refused.
+        self.assertEqual(self.run_(allow_unlisted=True), 0)
+        self.checked()
+        store_dir = os.path.join(self.t, "store")
+        os.makedirs(os.path.join(store_dir, "bundle"), exist_ok=True)
+        setting = os.path.join(store_dir, "interface")
+        with open(setting, "w") as f:
+            f.write("v2\n")
+        self.assertEqual(
+            prov.wiring.persistent_interface_setting(setting, "j773g", unit, state_dir=self.p.state),
+            None,
+        )
+        # With switched=True + manifest matching THIS (board, unit) -> legacy bare 'v2\n' accepted!
+        with open(os.path.join(store_dir, "state.json"), "w") as f:
+            json.dump({"switched": True}, f)
+        with open(os.path.join(store_dir, "bundle", "manifest.json"), "w") as f:
+            json.dump({"board": "j773g", "unit_id": unit}, f)
+        self.assertEqual(
+            prov.wiring.persistent_interface_setting(setting, "j773g", unit, state_dir=self.p.state),
+            "v2",
+        )
+        # Cloned disk (different unit_id in manifest) -> refused!
+        self.assertEqual(
+            prov.wiring.persistent_interface_setting(setting, "j773g", "b" * 64, state_dir=self.p.state),
+            None,
+        )
 
     def test_existing_v2_survives_one_bad_selfcheck(self):
         """An existing running AID36 persists existing-v2.bind on first

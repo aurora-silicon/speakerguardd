@@ -57,6 +57,7 @@ names it "Apple" and the model's last word), the model, and the transport
 advance). Nothing per board is written by hand; the self-check confirms the
 card id and the speaker format against ALSA on the running Mac.
 """
+import fcntl
 import hashlib
 import json
 import os
@@ -1114,6 +1115,7 @@ def _write_existing_v2_bind(path, board, unit):
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
         try:
             os.write(fd, f"board={board}\nunit={unit}\n".encode())
+            os.fsync(fd)
         finally:
             os.close(fd)
         os.replace(tmp, path)
@@ -1181,16 +1183,207 @@ INTERFACE_CONTROL = "Speaker Protection Interface"
 IF_LEASE = "Speaker Protection"
 IF_UNLOCK = "Speaker Volume Unlock"
 UPGRADE_SETTING = "/var/lib/aurora-speaker-upgrade/interface"
+TRIAL_SETTING = "/run/aurora-speaker-upgrade/trial"
+UPGRADE_LOCK = "/run/aurora-speaker-upgrade.lock"
+BOOT_ID_PATH = "/proc/sys/kernel/random/boot_id"
+DT = "/proc/device-tree"
 
 
-def upgraded(path=None):
-    """True when aurora-speaker-upgrade switched this Mac to v2 (its
-    persistent choice). Only that tool writes the file."""
+def board_of_dt(dt=DT):
+    """The board name from the device tree's first compatible (`apple,<board>`)."""
     try:
-        with open(path or UPGRADE_SETTING) as f:
-            return f.read() == "v2\n"
+        with open(os.path.join(dt, "compatible"), "rb") as f:
+            first = f.read().split(b"\0", 1)[0].decode()
+    except (OSError, UnicodeDecodeError):
+        return None
+    return first[len("apple,"):] if first.startswith("apple,") and len(first) > 6 else None
+
+
+def boot_id(path=None):
+    """This boot's kernel boot ID, or '' if unavailable."""
+    try:
+        with open(path or BOOT_ID_PATH) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def upgrade_lock_held(lock_path=None):
+    """True when a live process currently holds the exclusive flock on
+    aurora-speaker-upgrade's lock file."""
+    try:
+        fd = os.open(lock_path or UPGRADE_LOCK, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
     except OSError:
         return False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        except OSError:
+            return False
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
+
+
+def _read_root_text(path):
+    """Read a root-owned (or current-euid in tests) regular file without
+    following symlinks. Returns (status, text) where status is 'ok', None
+    (missing), 'unreadable', or 'invalid'."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None, None
+    except PermissionError:
+        return "unreadable", None
+    except OSError:
+        return ("unreadable" if os.path.lexists(os.path.dirname(path)) else None), None
+    if not stat.S_ISREG(st.st_mode) or st.st_uid not in (0, os.geteuid()):
+        return "invalid", None
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return None, None
+    except PermissionError:
+        return "unreadable", None
+    except OSError:
+        return "invalid", None
+    try:
+        data = os.read(fd, 4096)
+    except OSError:
+        return "invalid", None
+    finally:
+        os.close(fd)
+    try:
+        return "ok", data.decode("utf-8")
+    except UnicodeDecodeError:
+        return "invalid", None
+
+
+def active_trial(board, unit, *, trial_path=None, lock_path=None, boot_id_path=None):
+    """True only while aurora-speaker-upgrade is actively running an in-flight
+    live check trial for THIS (board, unit, boot_id) AND holding its lock.
+    A power cut clears /run (and changes boot_id); kill -9 immediately
+    releases the flock so the next gate or provision fails closed."""
+    if not board or not re.fullmatch(r"[0-9a-f]{64}", unit or ""):
+        return False
+    cur_boot = boot_id(boot_id_path)
+    if not cur_boot:
+        return False
+    status, text = _read_root_text(trial_path or TRIAL_SETTING)
+    if status != "ok":
+        return False
+    kv = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if "=" not in line:
+            return False
+        k, v = line.split("=", 1)
+        kv[k.strip()] = v.strip()
+    if (kv.get("interface") != "v2" or kv.get("board") != board
+            or kv.get("unit") != unit or kv.get("boot_id") != cur_boot):
+        return False
+    return upgrade_lock_held(lock_path or UPGRADE_LOCK)
+
+
+def _legacy_interface_corroborated(setting_path, state_dir, board, unit):
+    """Legacy bare 'v2\\n' (written before board+unit binding) is accepted only
+    when local root-owned records corroborate that THIS exact (board, unit)
+    was already verified working on this Mac — never when copied onto another
+    Mac or a fresh held install."""
+    if state_dir and prior_v2_running(state_dir, board, unit, record=False):
+        return True
+    store_dir = os.path.dirname(setting_path)
+    st_ok, st_text = _read_root_text(os.path.join(store_dir, "state.json"))
+    mf_ok, mf_text = _read_root_text(os.path.join(store_dir, "bundle", "manifest.json"))
+    if st_ok != "ok" or mf_ok != "ok":
+        return False
+    try:
+        st = json.loads(st_text)
+        mf = json.loads(mf_text)
+    except ValueError:
+        return False
+    if not isinstance(st, dict) or not isinstance(mf, dict):
+        return False
+    if st.get("switched") is not True:
+        return False
+    if mf.get("unit_id") != unit:
+        return False
+    if mf.get("board") is not None and mf.get("board") != board:
+        return False
+    return True
+
+
+def persistent_interface_setting(path=None, board=None, unit=None, *, state_dir=None):
+    """Read the upgrade's persistent interface setting, bound to (board, unit).
+    Returns 'v2', 'unreadable', or None. A file copied from another Mac
+    (wrong board or unit, or bare 'v2' without local corroboration for this
+    Mac) returns None."""
+    path = path or UPGRADE_SETTING
+    status, text = _read_root_text(path)
+    if status == "unreadable":
+        return "unreadable"
+    if status != "ok":
+        return None
+    if not board or not re.fullmatch(r"[0-9a-f]{64}", unit or ""):
+        return None
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not lines:
+        return None
+    if len(lines) == 1 and "=" not in lines[0]:
+        if lines[0] != "v2":
+            return None
+        return "v2" if _legacy_interface_corroborated(path, state_dir, board, unit) else None
+    kv = {}
+    if "=" not in lines[0]:
+        if lines[0] != "v2":
+            return None
+        body = lines[1:]
+        iface = "v2"
+    else:
+        body = lines
+        iface = None
+    for line in body:
+        if "=" not in line:
+            return None
+        k, v = line.split("=", 1)
+        kv[k.strip()] = v.strip()
+    if iface is None:
+        iface = kv.get("interface")
+    if iface != "v2" or kv.get("board") != board or kv.get("unit") != unit:
+        return None
+    return "v2"
+
+
+def upgrade_interface_state(path=None, board=None, unit=None, *, state_dir=None,
+                            trial_path=None, lock_path=None, boot_id_path=None,
+                            allow_trial=True):
+    """Return 'v2' (verified persistent setting for this board+unit), 'trial'
+    (in-flight /run trial for this board+unit+boot_id with held upgrade lock),
+    'unreadable', or None."""
+    res = persistent_interface_setting(path, board, unit, state_dir=state_dir)
+    if res in ("v2", "unreadable"):
+        return res
+    if allow_trial and active_trial(board, unit, trial_path=trial_path,
+                                    lock_path=lock_path, boot_id_path=boot_id_path):
+        return "trial"
+    return None
+
+
+def upgraded(path=None, *, dt=DT, state_dir="/var/lib/speakerguardd",
+             trial_path=None, lock_path=None, boot_id_path=None):
+    """True when aurora-speaker-upgrade switched THIS Mac to v2 (persistent
+    bound choice, or an active in-flight trial holding the upgrade lock)."""
+    board = board_of_dt(dt)
+    unit = unit_id(dt)
+    return upgrade_interface_state(
+        path or UPGRADE_SETTING, board, unit, state_dir=state_dir,
+        trial_path=trial_path, lock_path=lock_path, boot_id_path=boot_id_path,
+    ) in ("v2", "trial")
 
 
 def _amixer(card, *args):

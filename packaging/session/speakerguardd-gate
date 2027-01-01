@@ -63,7 +63,9 @@ PROVISION_CONF = "/etc/speakerguardd/provision.conf"
 CONTROL = "Speaker Protection"
 # The dual kernel's selector (linux#1279) and the upgrade's persistent choice.
 INTERFACE_CONTROL = "Speaker Protection Interface"
-UPGRADE_SETTING = "/var/lib/aurora-speaker-upgrade/interface"
+UPGRADE_SETTING = wiring.UPGRADE_SETTING
+TRIAL_SETTING = wiring.TRIAL_SETTING
+UPGRADE_LOCK = wiring.UPGRADE_LOCK
 SEAT_PENDING = "/run/aurora-speaker-upgrade/seat-pending"
 
 
@@ -182,21 +184,21 @@ def dt_speaker_node(dt=DT):
     return False
 
 
-def upgrade_setting(path=None):
-    """The upgrade's persistent interface choice: "v2", None (not switched),
-    or "unreadable" (it exists but this process may not read it: the
-    store is root only, so a gate not running as root cannot know)."""
-    path = path or UPGRADE_SETTING
-    try:
-        with open(path) as f:
-            v = f.read().strip()
-    except FileNotFoundError:
-        return None
-    except PermissionError:
-        return "unreadable"
-    except OSError:
-        return "unreadable" if os.path.lexists(os.path.dirname(path)) else None
-    return v if v == "v2" else None
+def upgrade_setting(path=None, *, board=None, unit=None, state=None, trial=None, lock=None, allow_trial=True):
+    """The upgrade's interface state for this Mac: "v2" (committed for this
+    board+unit), "trial" (active /run trial for this board+unit+boot_id while
+    aurora-speaker-upgrade holds its lock), None (not switched or copied from
+    another Mac), or "unreadable" (it exists but this process may not read it:
+    the store is root only, so a gate not running as root cannot know)."""
+    return wiring.upgrade_interface_state(
+        path or UPGRADE_SETTING,
+        board,
+        unit,
+        state_dir=state,
+        trial_path=trial or TRIAL_SETTING,
+        lock_path=lock or UPGRADE_LOCK,
+        allow_trial=allow_trial,
+    )
 
 
 def upgrade_seat_pending(path=None):
@@ -282,10 +284,22 @@ def interface(args):
     on a kernel with one interface and on a Mac the upgrade did not switch.
     Fails (the start fails; Restart= tries again) only when the kernel
     refuses the switch."""
-    iface, card = kernel_interface(args.wait, dt=getattr(args, "dt", DT))
+    dt = getattr(args, "dt", DT)
+    iface, card = kernel_interface(args.wait, dt=dt)
     if iface != "dual":
         return 0
-    if upgrade_setting(args.setting) != "v2":
+    board = board_of(dt)
+    unit = wiring.unit_id(dt)
+    state = getattr(args, "state", "/var/lib/speakerguardd")
+    setting = upgrade_setting(
+        args.setting,
+        board=board,
+        unit=unit,
+        state=state,
+        trial=getattr(args, "trial_setting", None),
+        lock=getattr(args, "upgrade_lock", None),
+    )
+    if setting not in ("v2", "trial"):
         log("not switching the speaker interface: the upgrade did not switch this Mac to v2")
         return 0
     try:
@@ -334,9 +348,22 @@ def _seat_pending_allowed(args):
     return True
 
 
+def _setting_for(args, board, unit):
+    return upgrade_setting(
+        getattr(args, "setting", None),
+        board=board,
+        unit=unit,
+        state=getattr(args, "state", "/var/lib/speakerguardd"),
+        trial=getattr(args, "trial_setting", None),
+        lock=getattr(args, "upgrade_lock", None),
+    )
+
+
 def decide(args):
     """(v2 runs, reason). Whenever v2 does not run, nothing does."""
-    setting = upgrade_setting(getattr(args, "setting", None))
+    board = board_of(args.dt)
+    unit = wiring.unit_id(args.dt)
+    setting = _setting_for(args, board, unit)
     if setting == "unreadable":
         return False, (f"cannot read the upgrade's setting {getattr(args, 'setting', None) or UPGRADE_SETTING} "
                        f"as uid {os.geteuid()} (the gate must run as root, ExecCondition=+...): {FLOOR}")
@@ -349,6 +376,8 @@ def _decide(args):
     board = board_of(args.dt)
     if board is None:
         return False, f"no Apple device tree: not an Apple Silicon Mac; {FLOOR}"
+    unit = wiring.unit_id(args.dt)
+    setting = _setting_for(args, board, unit)
     units = []
     why_not = None
     missing_tuning = False
@@ -363,11 +392,9 @@ def _decide(args):
         aid = tuning_aid(args.tuning_cli)
         if gen.held_for_playback_rows(units, gate):
             gen.playback_policy(aid, units, gate)
-        setting = upgrade_setting(getattr(args, "setting", None))
         state = getattr(args, "state", "/var/lib/speakerguardd")
-        unit = wiring.unit_id(args.dt)
         record_existing = getattr(args, "cmd", "v2") != "explain"
-        if (not gen.boot_allowed(aid, gate) and setting != "v2"
+        if (not gen.boot_allowed(aid, gate) and setting not in ("v2", "trial")
                 and not wiring.prior_v2_running(state, board, unit, record=record_existing)):
             raise wiring.Refused(
                 f"{aid} is not in playback_rows or boot_allow_aids and has no user consent yet "
@@ -392,13 +419,14 @@ def _decide(args):
         return True, (f"{board}: aurora-speaker-upgrade waits for the next seat0 login on {card} (no seat user "
                       "or no network at boot): "
                       "allowing seat follower to retry the switch")
-    if iface == "dual" and upgrade_setting(getattr(args, "setting", None)) != "v2":
+    if iface == "dual" and setting not in ("v2", "trial"):
         return False, (f"{board} is gated for v2 and the kernel serves both interfaces on {card}, but the upgrade has not "
                        f"switched this Mac ({UPGRADE_SETTING} is not \"v2\"; aurora-speaker-upgrade run switches it): "
                        f"{FLOOR}")
     if iface == "dual":
+        how = "running a live trial on this Mac" if setting == "trial" else "switched this Mac to v2"
         return True, (f"{board} ({','.join(units)}) is gated for v2, the kernel serves both interfaces on {card} and the "
-                      "upgrade switched this Mac to v2: speakerguardd v2 protects the speakers")
+                      f"upgrade {how}: speakerguardd v2 protects the speakers")
     return True, f"{board} ({','.join(units)}) is gated for v2 and the kernel has the v2 interface on {card}: speakerguardd v2 protects the speakers"
 
 
@@ -415,6 +443,10 @@ def main():
     # is not coming.
     ap.add_argument("--wait", type=float, default=5.0, help="seconds to wait for the speaker card")
     ap.add_argument("--setting", default=UPGRADE_SETTING, help="the upgrade's persistent interface choice")
+    ap.add_argument("--trial-setting", default=TRIAL_SETTING,
+                    help="ephemeral /run trial setting while aurora-speaker-upgrade runs its live check")
+    ap.add_argument("--upgrade-lock", default=UPGRADE_LOCK,
+                    help="lock file held by aurora-speaker-upgrade during an active trial")
     ap.add_argument("--seat-pending", default=SEAT_PENDING,
                     help="marker written by aurora-speaker-upgrade while waiting for the first seat0 user")
     args = ap.parse_args()

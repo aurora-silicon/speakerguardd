@@ -221,6 +221,17 @@ class LeaseInterface(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.setting = os.path.join(self.tmp.name, "interface")
+        self.trial = os.path.join(self.tmp.name, "trial")
+        self.lock = os.path.join(self.tmp.name, "upgrade.lock")
+        self.state = os.path.join(self.tmp.name, "state")
+        os.makedirs(self.state)
+        self.dt = os.path.join(self.tmp.name, "dt")
+        os.makedirs(self.dt)
+        with open(os.path.join(self.dt, "compatible"), "wb") as f:
+            f.write(b"apple,j416s\0")
+        with open(os.path.join(self.dt, "serial-number"), "wb") as f:
+            f.write(b"C02VERIFY01\0")
+        self.unit = sgsc.wiring.unit_id(self.dt)
         self.cur, self.sets = "Speaker Volume Unlock", []
 
         def amix(card, *a):
@@ -237,7 +248,11 @@ class LeaseInterface(unittest.TestCase):
             self.cur = a[-1]
             return subprocess.CompletedProcess(a, 0, "", "")
         self.patches = [mock.patch.object(sgsc.wiring, "_amixer", amix),
-                        mock.patch.object(sgsc.wiring, "UPGRADE_SETTING", self.setting)]
+                        mock.patch.object(sgsc.wiring, "UPGRADE_SETTING", self.setting),
+                        mock.patch.object(sgsc.wiring, "TRIAL_SETTING", self.trial),
+                        mock.patch.object(sgsc.wiring, "UPGRADE_LOCK", self.lock),
+                        mock.patch.object(sgsc.wiring, "DT", self.dt),
+                        mock.patch.object(sgsc, "STATE", self.state)]
         for p in self.patches:
             p.start()
 
@@ -258,20 +273,51 @@ class LeaseInterface(unittest.TestCase):
 
     def test_upgraded_switches_once(self):
         with open(self.setting, "w") as f:
-            f.write("v2\n")
-        self.assertEqual(sgsc.lease_interface(0), "dual")
-        self.assertEqual(sgsc.lease_interface(0), "dual")
+            f.write(f"v2\nboard=j416s\nunit={self.unit}\n")
+        self.assertEqual(sgsc.lease_interface(0, dt=self.dt, state=self.state), "dual")
+        self.assertEqual(sgsc.lease_interface(0, dt=self.dt, state=self.state), "dual")
         self.assertEqual(self.sets, ["Speaker Protection"])
 
+    def test_copied_interface_from_another_mac_is_refused(self):
+        with open(self.setting, "w") as f:
+            f.write(f"v2\nboard=j416s\nunit={'a' * 64}\n")
+        with self.assertRaises(sgsc.wiring.Refused):
+            sgsc.lease_interface(0, dt=self.dt, state=self.state)
+        self.assertEqual(self.sets, [])
+        # Bare legacy 'v2\n' with no local corroboration for this Mac is also refused.
+        with open(self.setting, "w") as f:
+            f.write("v2\n")
+        with self.assertRaises(sgsc.wiring.Refused):
+            sgsc.lease_interface(0, dt=self.dt, state=self.state)
+        self.assertEqual(self.sets, [])
+
+    def test_active_trial_requires_held_upgrade_lock(self):
+        import fcntl
+        bid = sgsc.wiring.boot_id()
+        with open(self.trial, "w") as f:
+            f.write(f"interface=v2\nboard=j416s\nunit={self.unit}\nboot_id={bid}\n")
+        # No lock held (e.g. upgrade process killed with SIGKILL) -> refused.
+        with self.assertRaises(sgsc.wiring.Refused):
+            sgsc.lease_interface(0, dt=self.dt, state=self.state)
+        self.assertEqual(self.sets, [])
+        # With exclusive flock held -> admitted.
+        fd = os.open(self.lock, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            self.assertEqual(sgsc.lease_interface(0, dt=self.dt, state=self.state), "dual")
+            self.assertEqual(self.sets, ["Speaker Protection"])
+        finally:
+            os.close(fd)
+
     def test_the_upgrade_tool_may_switch_before_its_setting(self):
-        self.assertEqual(sgsc.lease_interface(0, switch=True), "dual")
+        self.assertEqual(sgsc.lease_interface(0, switch=True, dt=self.dt, state=self.state), "dual")
         self.assertEqual(self.sets, ["Speaker Protection"])
 
     def test_a_setting_other_than_v2_does_not_switch(self):
         with open(self.setting, "w") as f:
             f.write("legacy\n")
         with self.assertRaises(sgsc.wiring.Refused):
-            sgsc.lease_interface(0)
+            sgsc.lease_interface(0, dt=self.dt, state=self.state)
 
 
 class Pilot(unittest.TestCase):

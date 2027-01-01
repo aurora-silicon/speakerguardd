@@ -180,8 +180,9 @@ class NoSeatUser(Failed):
 EXIT_NO_SEAT = 2
 SEAT_PENDING = "/run/aurora-speaker-upgrade/seat-pending"
 UPGRADE_UNIT = "aurora-speaker-upgrade.service"
-UPGRADE_LOCK = "/run/aurora-speaker-upgrade.lock"
-UPGRADE_INTERFACE = "/var/lib/aurora-speaker-upgrade/interface"
+UPGRADE_LOCK = wiring.UPGRADE_LOCK
+UPGRADE_INTERFACE = wiring.UPGRADE_SETTING
+UPGRADE_TRIAL = wiring.TRIAL_SETTING
 PREPARE_LOCK_ENV = "SGV2_PREPARE_LOCK_PID"
 UPGRADE_LOCK_ENV = "SGV2_UPGRADE_LOCK_PID"
 UPGRADE_WAIT_S = 35.0
@@ -229,6 +230,7 @@ class Paths:
         self.prepare_lock = os.path.join(self.graph, "prepare.lock")
         self.upgrade_lock = r(UPGRADE_LOCK)
         self.upgrade_interface = r(UPGRADE_INTERFACE)
+        self.upgrade_trial = r(UPGRADE_TRIAL)
         self.pipewire_graph_reloaded = os.path.join(self.graph, "pipewire-dropin.reloaded")
         # The built-in microphone (mic_step): its blob, binding and record
         # beside the speakers', never in them
@@ -790,12 +792,15 @@ def _seat_pending_path(args, p):
     return sp
 
 
-def _read_upgrade_interface(p):
-    try:
-        with open(p.upgrade_interface) as f:
-            return f.read().strip()
-    except OSError:
-        return ""
+def _read_upgrade_interface(p, board=None, unit=None):
+    return wiring.upgrade_interface_state(
+        p.upgrade_interface,
+        board,
+        unit,
+        state_dir=p.state,
+        trial_path=p.upgrade_trial,
+        lock_path=p.upgrade_lock,
+    )
 
 
 def _upgrade_lock_busy(lock_path):
@@ -848,10 +853,15 @@ def cmd_run(args, p):
         # switch (seat-pending present, no interface=v2, no SGV2_BUNDLE
         # override), leave speaker preparation to aurora-speaker-upgrade
         # instead of failing and restarting the user's audio session.
+        try:
+            _run_board = board_of(args.dt)
+        except Failed:
+            _run_board = None
+        _run_unit = unit_id(args.dt)
         if (not _held_by_ancestor(PREPARE_LOCK_ENV)
                 and not getattr(args, "bundle", None)
                 and upgrade_seat_pending(_seat_pending_path(args, p))
-                and _read_upgrade_interface(p) != "v2"
+                and _read_upgrade_interface(p, _run_board, _run_unit) not in ("v2", "trial")
                 and not read_kv(p.override).get("SGV2_BUNDLE")):
             if is_generated(p.conf):
                 unlink(p.conf)
@@ -919,7 +929,8 @@ def run_speakers(args, p):
         if not gen.boot_allowed(ident.get("aid")):
             existing = wiring.prior_v2_running(p.state, rec["board"], rec["unit"], record=True)
             if not existing:
-                if _read_upgrade_interface(p) != "v2" and not getattr(args, "allow_unlisted", False):
+                iface_state = _read_upgrade_interface(p, rec["board"], rec["unit"])
+                if iface_state not in ("v2", "trial") and not getattr(args, "allow_unlisted", False):
                     raise Failed(
                         f"{ident.get('aid')}: not in playback_rows or boot_allow_aids and has no user consent yet "
                         "(run sudo aurora-speaker-upgrade to run the silent safety check and turn speakers on)"
@@ -935,8 +946,15 @@ def run_speakers(args, p):
         if args.force or not have or stale or old.get("result") != "pass":
             why = "forced" if args.force else ("no blob" if not have else f"changed: {', '.join(stale) or 'result'}")
             log(f"compiling {rec['aid']} (macOS {rec['macos_build']}) for {rec['board']} on {rec['kernel']} ({why})")
-            for line in compile_blob(cli, sargs, p.params, rec["voicing_pre"] == "true").splitlines():
-                log(line)
+            tmp_params = f"{p.params}.new{os.getpid()}"
+            try:
+                for line in compile_blob(cli, sargs, tmp_params, rec["voicing_pre"] == "true").splitlines():
+                    log(line)
+                os.chmod(tmp_params, 0o600)
+                os.replace(tmp_params, p.params)
+            except BaseException:
+                unlink(tmp_params)
+                raise
             rec["params_sha256"] = sha256_file(p.params)
             rec["compiled"] = True
         else:

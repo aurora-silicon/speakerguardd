@@ -44,6 +44,7 @@ import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -60,6 +61,9 @@ log = logging.getLogger("aurora-speaker-upgrade")
 STORE = "/var/lib/aurora-speaker-upgrade"
 LOCK = "/run/aurora-speaker-upgrade.lock"
 SEAT_PENDING = "/run/aurora-speaker-upgrade/seat-pending"
+TRIAL_SETTING = "/run/aurora-speaker-upgrade/trial"
+BOOT_ID_PATH = "/proc/sys/kernel/random/boot_id"
+EXISTING_V2_BIND = "existing-v2.bind"
 GRAPH_RUN_DIR = "/run/speakerguardd-graph"
 PREPARE_LOCK = "/run/speakerguardd-graph/prepare.lock"
 PREPARE_LOCK_ENV = "SGV2_PREPARE_LOCK_PID"
@@ -210,6 +214,8 @@ class Store:
         with os.fdopen(fd, "w") as f:
             json.dump(state, f, indent=2, sort_keys=True)
             f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
         os.rename(tmp, self.state_path)
 
     def put_bundle(self, bundle):
@@ -655,6 +661,218 @@ def read_text(path):
             return f.read()
     except FileNotFoundError:
         return None
+
+
+def boot_id(path=None):
+    """This boot's kernel boot ID, or '' if unavailable."""
+    try:
+        with open(path or BOOT_ID_PATH) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def trial_setting_path(a=None):
+    """Path to the ephemeral /run trial setting for this run (kept inside the
+    test directory when tests customize --seat-pending or --store)."""
+    explicit = getattr(a, "trial_setting", None)
+    if isinstance(explicit, (str, os.PathLike)) and explicit:
+        return str(explicit)
+    sp = getattr(a, "seat_pending", None)
+    if isinstance(sp, (str, os.PathLike)) and sp and str(sp) != SEAT_PENDING:
+        return os.path.join(os.path.dirname(str(sp)), "trial")
+    store = getattr(a, "store", None)
+    if isinstance(store, (str, os.PathLike)) and store and str(store) != STORE:
+        return os.path.join(str(store), "trial.run")
+    return TRIAL_SETTING
+
+
+def write_atomic_root(path, text, mode=0o600, dir_mode=0o700):
+    """Write a root-only file atomically with O_NOFOLLOW and fsync."""
+    d = os.path.dirname(path)
+    if d and not os.path.isdir(d):
+        os.makedirs(d, mode=dir_mode, exist_ok=True)
+        os.chmod(d, dir_mode)
+    tmp = f"{path}.{os.getpid()}.new"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC | os.O_NOFOLLOW, mode)
+    try:
+        os.fchmod(fd, mode)
+        data = text.encode("utf-8")
+        view = memoryview(data)
+        while view:
+            n = os.write(fd, view)
+            if n <= 0:
+                raise OSError("short write")
+            view = view[n:]
+        os.fsync(fd)
+    except BaseException:
+        os.close(fd)
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+    os.close(fd)
+    os.replace(tmp, path)
+
+
+def format_interface(board, unit_id):
+    return f"v2\nboard={board}\nunit={unit_id}\n"
+
+
+def write_interface(path, board, unit_id):
+    if not board or not unit_id:
+        raise Refused("cannot persist speaker interface setting without board and unit identity")
+    write_atomic_root(path, format_interface(board, unit_id), mode=0o600, dir_mode=0o700)
+
+
+def write_trial(a, board, unit_id):
+    if not board or not unit_id:
+        raise Refused("cannot start speaker trial without board and unit identity")
+    bid = boot_id()
+    if not bid:
+        raise Retry("cannot read kernel boot_id for speaker trial")
+    path = trial_setting_path(a)
+    write_atomic_root(
+        path,
+        f"interface=v2\nboard={board}\nunit={unit_id}\nboot_id={bid}\n",
+        mode=0o600,
+        dir_mode=0o700,
+    )
+    return path
+
+
+def clear_trial(a=None, path=None):
+    target = path or trial_setting_path(a)
+    with contextlib.suppress(OSError):
+        os.unlink(target)
+
+
+def parse_interface_text(text):
+    """Parse persistent interface setting text.
+    Returns ('bare', {}) for legacy 'v2\\n', ('bound', {'board': ..., 'unit': ...})
+    for bound settings, or (None, {}) otherwise."""
+    if not isinstance(text, str):
+        return None, {}
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not lines:
+        return None, {}
+    if len(lines) == 1 and "=" not in lines[0]:
+        return ("bare", {}) if lines[0] == "v2" else (None, {})
+    kv = {}
+    if "=" not in lines[0]:
+        if lines[0] != "v2":
+            return None, {}
+        body = lines[1:]
+        iface = "v2"
+    else:
+        body = lines
+        iface = None
+    for line in body:
+        if "=" not in line:
+            return None, {}
+        k, v = line.split("=", 1)
+        kv[k.strip()] = v.strip()
+    if iface is None:
+        iface = kv.get("interface")
+    if iface != "v2" or not kv.get("board") or not kv.get("unit"):
+        return None, {}
+    return "bound", kv
+
+
+def _read_root_binding(path):
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode) or st.st_uid not in (0, os.geteuid()):
+        return None
+    try:
+        with open(path) as f:
+            return dict(line.strip().split("=", 1) for line in f if "=" in line)
+    except OSError:
+        return None
+
+
+def prior_v2_running(state_dir, board, unit_id, *, record=False):
+    """Mirror of wiring.prior_v2_running: True when this Mac (board + 64-hex
+    unit) already ran v2 before boot_allow_aids enforcement. With record=True,
+    atomically persists root-only existing-v2.bind before any trial writes."""
+    if not state_dir or not board or not re.fullmatch(r"[0-9a-f]{64}", unit_id or ""):
+        return False
+    marker = os.path.join(state_dir, EXISTING_V2_BIND)
+    mb = _read_root_binding(marker)
+    if mb is not None and mb.get("board") == board and mb.get("unit") == unit_id:
+        return True
+    pb = _read_root_binding(os.path.join(state_dir, "provision.bind"))
+    sb = _read_root_binding(os.path.join(state_dir, "selfcheck.bind"))
+    if pb is None or sb is None:
+        return False
+    if pb.get("consent") == "upgrade":
+        return False
+    if pb.get("board") != board or pb.get("unit") != unit_id:
+        return False
+    if pb.get("result") not in ("pass", "deferred"):
+        return False
+    if sb.get("result") != "pass" or sb.get("board") != board:
+        return False
+    wiring_id = (sb.get("wiring") or "").strip()
+    if not wiring_id or wiring_id == "-":
+        return False
+    if record:
+        with contextlib.suppress(OSError):
+            write_atomic_root(marker, f"board={board}\nunit={unit_id}\n", mode=0o600, dir_mode=0o755)
+    return True
+
+
+def _store_corroborates(store, board, unit_id):
+    if store is None or not unit_id:
+        return False
+    st = store.state()
+    if st.get("switched") is not True:
+        return False
+    m = None
+    have = store.read_bundle()
+    if have:
+        with contextlib.suppress(KeyError, ValueError, TypeError):
+            m = json.loads(have[audio_tuning.MANIFEST])
+    if m is None and getattr(store, "bundle", None):
+        mf_path = os.path.join(store.bundle, audio_tuning.MANIFEST)
+        try:
+            fst = os.lstat(mf_path)
+            if stat.S_ISREG(fst.st_mode) and fst.st_uid in (0, os.geteuid()):
+                with open(mf_path) as f:
+                    m = json.load(f)
+        except (OSError, ValueError):
+            return False
+    if not isinstance(m, dict) or m.get("unit_id") != unit_id:
+        return False
+    if board and m.get("board") is not None and m.get("board") != board:
+        return False
+    return True
+
+
+def interface_enabled(path, board, unit_id, *, state_dir=None, store=None, switched_hint=False):
+    """True when `path` is a valid persistent v2 setting for THIS (board, unit).
+    Bound files must match both board and unit. Legacy bare 'v2\\n' files from
+    older releases are accepted only when corroborated by this Mac's own local
+    verified records (never when copied onto another Mac)."""
+    if path and os.path.lexists(path):
+        try:
+            st = os.lstat(path)
+        except OSError:
+            return False
+        if not stat.S_ISREG(st.st_mode) or st.st_uid not in (0, os.geteuid()):
+            return False
+    text = read_text(path)
+    kind, kv = parse_interface_text(text)
+    if kind == "bound":
+        return bool(board and unit_id and kv.get("board") == board and kv.get("unit") == unit_id)
+    if kind == "bare":
+        if switched_hint:
+            return True
+        if state_dir and prior_v2_running(state_dir, board, unit_id, record=False):
+            return True
+        return _store_corroborates(store, board, unit_id)
+    return False
 
 
 def gate_paths():
@@ -1789,7 +2007,8 @@ LOCK_RETRY_DELAY_S = 0.01
 @contextlib.contextmanager
 def locked(retries=LOCK_RETRIES, delay=LOCK_RETRY_DELAY_S, sleep=time.sleep):
     global _upgrade_lock_depth
-    fd = os.open(LOCK, os.O_RDWR | os.O_CREAT, 0o600)
+    make_parents(LOCK, mode=0o755)
+    fd = os.open(LOCK, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
     for attempt in range(retries + 1):
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -2015,6 +2234,89 @@ def unsteady_notice(a, mode, e):
                  "on yet.", f"It is tried again {when}, or now: sudo aurora-speaker-upgrade.")
 
 
+def _restore_provision_conf(state, key="trial_provision_conf_before"):
+    if key in state:
+        before = state[key]
+    elif "provision_conf_before" in state:
+        before = state["provision_conf_before"]
+    else:
+        return
+    if before is None:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(PROVISION_CONF)
+    else:
+        write_file(PROVISION_CONF, before)
+
+
+def _clear_trial_state_keys(state):
+    for k in ("trial_pending", "trial_was_verified", "trial_provision_conf_before"):
+        state.pop(k, None)
+
+
+def cleanup_unfinished_trial(store, a, identity, mode=None, card=None):
+    """At the start of a run, fail-closed take back any unfinished trial left
+    by a kill -9 or power cut. A Mac that was already verified working before
+    the interrupted trial stays on (preserving its persistent interface or
+    existing-v2 binding and restoring its pre-trial provision.conf)."""
+    state = store.state()
+    trial_path = trial_setting_path(a)
+    has_trial = os.path.lexists(trial_path)
+    trial_pending = bool(state.get("trial_pending"))
+    if not trial_pending and not has_trial:
+        return state
+    board = getattr(identity, "board", None)
+    unit_id = getattr(identity, "unit", None)
+    have = store.read_bundle()
+    m = json.loads(have[audio_tuning.MANIFEST]) if have else {}
+    switched_hint = bool(state.get("switched") and have and m.get("unit_id") == unit_id)
+    had_valid_interface = interface_enabled(
+        store.interface, board, unit_id, state_dir=STATE_V2, store=store, switched_hint=switched_hint
+    )
+    existing_v2 = bool(board and unit_id and prior_v2_running(STATE_V2, board, unit_id, record=False))
+    trial_was_verified = bool(state.get("trial_was_verified"))
+    if trial_was_verified or existing_v2:
+        say("cleaning up interrupted speaker re-check on already-verified Mac")
+        need_restart = False
+        with prepare_locked(a):
+            clear_trial(path=trial_path)
+            if "trial_provision_conf_before" in state:
+                _restore_provision_conf(state, "trial_provision_conf_before")
+            _clear_trial_state_keys(state)
+            if trial_pending:
+                store.save(state)
+            if mode in ("dual", "v2-only") and starts_at_boot(v2_unit()) \
+                    and systemctl("is-active", "-q", v2_unit()).returncode != 0:
+                need_restart = True
+        if need_restart:
+            systemctl("restart", v2_unit())
+        return state
+    if had_valid_interface:
+        say("finishing committed speaker switch after interrupted state save")
+        clear_trial(path=trial_path)
+        state["switched"] = True
+        _clear_trial_state_keys(state)
+        store.save(state)
+        return state
+    say("taking back unfinished speaker trial (fail-closed)")
+    with prepare_locked(a):
+        clear_trial(path=trial_path)
+        if trial_pending:
+            _restore_provision_conf(state, "trial_provision_conf_before")
+            state["switched"] = False
+            _clear_trial_state_keys(state)
+            store.save(state)
+        if mode == "dual":
+            with contextlib.suppress(Refused):
+                session_stop()
+            systemctl("stop", v2_unit())
+            graph_deactivate()
+            session_start()
+        elif mode == "v2-only":
+            systemctl("stop", v2_unit())
+            graph_deactivate()
+    return state
+
+
 def _cmd_run(a):
     store = Store(a.store)
     identity = collect.Identity(a.adt)
@@ -2023,6 +2325,7 @@ def _cmd_run(a):
     try:
         mode, card = wait_interface_mode(CARD_WAIT_S if getattr(a, "at_boot", False) else 0)
     except Retry as e:
+        cleanup_unfinished_trial(store, a, identity, mode="none")
         if getattr(a, "at_boot", False):
             msg = str(e)
             if "device tree describes no speaker card" in msg or unit.dt_speaker_card() is False:
@@ -2042,12 +2345,17 @@ def _cmd_run(a):
                     always=True,
                 )
         raise
-    state = store.state()
+    state = cleanup_unfinished_trial(store, a, identity, mode=mode, card=card)
     have = store.read_bundle()
     m = json.loads(have[audio_tuning.MANIFEST]) if have else {}
-    switched_here = bool(state.get("switched") and have and m.get("unit_id") == identity.unit)
+    board = getattr(identity, "board", None)
+    unit_id = getattr(identity, "unit", None)
+    switched_here = bool(state.get("switched") and have and m.get("unit_id") == unit_id)
+    had_valid_interface = interface_enabled(
+        store.interface, board, unit_id, state_dir=STATE_V2, store=store, switched_hint=switched_here
+    )
     if switched_here and not getattr(a, "force", False):
-        if (mode != "dual" or read_text(store.interface) == "v2\n") \
+        if (mode != "dual" or had_valid_interface) \
                 and (getattr(a, "at_boot", False) or v2_owns_speakers(mode, card)):
             say(f"nothing to do: speakerguardd v2 owns the speakers with {m.get('aid')} from macOS "
                 f"{m.get('macos_build')} ({state.get('source')})")
@@ -2120,6 +2428,15 @@ def _cmd_run(a):
             say(f"tuning {prov.get('aid')} from macOS {prov.get('macos_build')} ({prov.get('source')}), stored earlier")
         same_speaker_card(mode, card, ident)
         store.ensure()
+        # Preserve an already-verified Mac's status BEFORE writing anything:
+        # persist existing-v2.bind for pre-existing v2-only installs and upgrade
+        # corroborated legacy bare 'v2\n' interface files to bound format.
+        existing_v2 = bool(board and unit_id and prior_v2_running(STATE_V2, board, unit_id, record=True))
+        was_verified = bool(switched_here or had_valid_interface or existing_v2)
+        if had_valid_interface and board and unit_id and os.path.lexists(store.interface):
+            if parse_interface_text(read_text(store.interface))[0] == "bare":
+                with contextlib.suppress(OSError):
+                    write_interface(store.interface, board, unit_id)
         if not have or digest(have) != digest(b):
             store.put_bundle(b)
             say(f"stored in {store.bundle} (root only)")
@@ -2127,14 +2444,22 @@ def _cmd_run(a):
             state["provision_conf_before"] = read_text(PROVISION_CONF)
         if not stored:
             state["collected"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
-        state.update(prov, digest=digest(b), collect_key=key, switched=False)
-        store.save(state)
+        state.update(prov, digest=digest(b), collect_key=key)
+        if not (switched_here or had_valid_interface):
+            state["switched"] = False
         if a.no_switch:
+            store.save(state)
             say("collected; --no-switch: nothing switched")
             return EXIT_OK
         if mode == "legacy-only":
+            store.save(state)
             raise Refused("this kernel has no v2 speaker interface, so no switch is possible: no speaker daemon runs "
                           "and the kernel's own limit holds the speakers (the bundle is stored; run again on a newer kernel)")
+        state["trial_pending"] = True
+        state["trial_was_verified"] = was_verified
+        state["trial_provision_conf_before"] = read_text(PROVISION_CONF)
+        store.save(state)
+        trial_path = trial_setting_path(a)
         for attempt in range(2):
             seat = seat0_session()
             note_switching(a)  # the login may have come during the download
@@ -2163,13 +2488,17 @@ def _cmd_run(a):
                     with _watching_seat(seat):
                         live_owed = (selfcheck(a, mode) if need_session_uid is None
                                      else selfcheck(a, mode, need_session_uid=need_session_uid))
-                    # v2's gate reads this when v2 starts. The switch itself is on
-                    # record only after the live check: a run cut short before that
-                    # is done again. Written under prepare_locked before releasing
-                    # it for `systemctl restart v2_unit()`.
-                    write_file(store.interface, "v2\n", 0o600)
+                    # Write ONLY an ephemeral /run trial setting tied to
+                    # (board, unit, boot_id), honored by gate/provision only
+                    # while this process holds LOCK. Permanent interface=v2 is
+                    # written only after v2 starts and selfcheck_live() passes:
+                    # power cut clears /run and kill -9 releases LOCK immediately.
+                    write_trial(a, board, unit_id)
                 except NoSeatUser as e:
-                    need_v2_restart = back_to_floor(store, state, mode, card, restart_v2=False)
+                    need_v2_restart = back_to_floor(
+                        store, state, mode, card, restart_v2=False,
+                        trial_path=trial_path, keep_verified=was_verified,
+                    )
                     if getattr(a, "at_boot", False):
                         mark_seat_pending(getattr(a, "seat_pending", None))
                         # Reconcile after publishing seat-pending: a first login or
@@ -2192,12 +2521,25 @@ def _cmd_run(a):
                     )
                     if not retrying_seat:
                         clear_preparing(a)
-                    need_v2_restart = back_to_floor(store, state, mode, card, restart_v2=False)
+                    need_v2_restart = back_to_floor(
+                        store, state, mode, card, restart_v2=False,
+                        trial_path=trial_path,
+                        keep_verified=was_verified and not isinstance(e, AmpFault),
+                    )
                     if retrying_seat:
                         say("seat0 changed during the switch; repeating immediately in the new session")
                         retrying_loop = True
                     else:
                         pending_fail = e
+                except BaseException:
+                    need_v2_restart = back_to_floor(
+                        store, state, mode, card, restart_v2=False,
+                        trial_path=trial_path, keep_verified=was_verified,
+                    )
+                    if need_v2_restart:
+                        with contextlib.suppress(Exception):
+                            systemctl("restart", "--no-block", v2_unit())
+                    raise
             if pending_exc is not None:
                 if need_v2_restart:
                     systemctl("restart", v2_unit())
@@ -2211,10 +2553,10 @@ def _cmd_run(a):
                 raise pending_fail
             if retrying_loop:
                 continue
-            systemctl("daemon-reload")
-            systemctl("reset-failed", v2_unit())
-            r = systemctl("restart", v2_unit())
             try:
+                systemctl("daemon-reload")
+                systemctl("reset-failed", v2_unit())
+                r = systemctl("restart", v2_unit())
                 # The pilots first: with nothing playing v2 has nothing to grant.
                 if r.returncode != 0 or not wait_v2(False):
                     raise Refused(f"speakerguardd v2 did not take the speakers within {GRANT_WAIT_S} s: {NO_SWITCH}")
@@ -2241,7 +2583,11 @@ def _cmd_run(a):
                 if not retrying_seat:
                     clear_preparing(a)
                 with prepare_locked(a):
-                    need_v2_restart = back_to_floor(store, state, mode, card, restart_v2=False)
+                    need_v2_restart = back_to_floor(
+                        store, state, mode, card, restart_v2=False,
+                        trial_path=trial_path,
+                        keep_verified=was_verified and not isinstance(e, AmpFault),
+                    )
                 if retrying_seat:
                     say("seat0 changed during the live check; repeating immediately in the new session")
                     retrying_loop = True
@@ -2252,9 +2598,24 @@ def _cmd_run(a):
                     if isinstance(e, GraphUnsteady):
                         unsteady_notice(a, mode, e)
                     raise e
+            except BaseException:
+                with prepare_locked(a):
+                    need_v2_restart = back_to_floor(
+                        store, state, mode, card, restart_v2=False,
+                        trial_path=trial_path, keep_verified=was_verified,
+                    )
+                if need_v2_restart:
+                    with contextlib.suppress(Exception):
+                        systemctl("restart", v2_unit())
+                raise
             if retrying_loop:
                 continue
+        # Commit permanent board+unit-bound interface=v2 ONLY after v2 started
+        # and the live check passed.
+        write_interface(store.interface, board, unit_id)
+        clear_trial(path=trial_path)
         state["switched"] = True
+        _clear_trial_state_keys(state)
         store.save(state)
         clear_seat_pending(getattr(a, "seat_pending", None))
         cancel_retry_timer(a)
@@ -2339,6 +2700,10 @@ def cmd_run(a):
     record = os.path.join(store.root, "refused.json")
     key = refusal_key(identity, getattr(a, "installer_dirs", collect.INSTALLER_BUNDLES), store.bundle)
     if getattr(a, "at_boot", False):
+        if getattr(identity, "matches_dt", lambda: False)():
+            st_now = store.state()
+            if st_now.get("trial_pending") or os.path.lexists(trial_setting_path(a)):
+                cleanup_unfinished_trial(store, a, identity, mode=boot_mode())
         try:
             with open(record) as f:
                 old = json.load(f)
@@ -2422,27 +2787,40 @@ def v2_owns_speakers(mode, card, *, include_activating=False):
     return mode != "dual" or interface_get(card) == IF_V2
 
 
-def back_to_floor(store, state, mode, card, *, restart_v2=True):
-    """A switch that did not go through: the setting and provisioning's
+def back_to_floor(store, state, mode, card, *, restart_v2=True, trial_path=None, keep_verified=False):
+    """A switch that did not go through: the trial setting and provisioning's
     pointer to the bundle go, and on a dual kernel v2 lets the speakers go.
     No speaker daemon takes over and the interface is not written: the
     kernel returns to its volume lock by itself 30 s after the last lease
     closes, at its own limit.
 
+    When `keep_verified=True` (an interrupted or transient re-run on a Mac
+    that was already verified working before), persistent `store.interface`
+    and `state["switched"]` are preserved and `PROVISION_CONF` is restored to
+    its pre-trial value.
+
     On a v2-only kernel, restarting v2 synchronously while holding prepare.lock
     deadlocks against speakerguardd-v2-provision.service. Callers inside
     prepare_locked() pass restart_v2=False and restart v2 after releasing the
     lock (returning True when a restart is needed)."""
-    with contextlib.suppress(FileNotFoundError):
-        os.unlink(store.interface)
-    before = state.get("provision_conf_before")
-    if before is None:
+    if trial_path is not None:
+        clear_trial(path=trial_path)
+    if not keep_verified:
         with contextlib.suppress(FileNotFoundError):
-            os.unlink(PROVISION_CONF)
-    elif "provision_conf_before" in state:
-        write_file(PROVISION_CONF, before)
-    state["switched"] = False
+            os.unlink(store.interface)
+        state["switched"] = False
+    _restore_provision_conf(state, "trial_provision_conf_before")
+    _clear_trial_state_keys(state)
     store.save(state)
+    if keep_verified:
+        if mode in ("dual", "v2-only") and starts_at_boot(v2_unit()):
+            if not restart_v2:
+                return True
+            if _prepare_lock_depth > 0:
+                systemctl("restart", "--no-block", v2_unit())
+            else:
+                systemctl("restart", v2_unit())
+        return False
     if mode == "dual":
         # The session first (it would keep starting the speaker PCM once v2
         # releases it), then v2; the session starts again on the
@@ -2475,13 +2853,18 @@ def cmd_status(a):
     b = store.read_bundle()
     m = json.loads(b[audio_tuning.MANIFEST]) if b else {}
     fill_needed = bool(b) and collect.lsm2_fill.needs_fill(b) and m.get("lsm2_param_fill") is None
+    board = unit_id = None
+    with contextlib.suppress(collect.CollectError):
+        ident = collect.Identity(getattr(a, "adt", None))
+        board, unit_id = ident.board, ident.unit
+    setting = "v2" if interface_enabled(store.interface, board, unit_id, state_dir=STATE_V2, store=store) else None
     print(json.dumps({"lsm2_fill": "needed, not present" if fill_needed
                       else "present" if m.get("lsm2_param_fill") is not None else "not required",
                       "lsm2_fill_next": "run 'sudo aurora-speaker-upgrade run --force' to derive the fill from the pinned restore image"
                       if fill_needed else None,
                       "lsm2_fill_source": st.get("lsm2_fill_from"),
                       "kernel_interface": mode, "switched": bool(st.get("switched")),
-                      "setting": (read_text(store.interface) or "").strip() or None,
+                      "setting": setting,
                       "source": st.get("source"), "aid": m.get("aid"), "macos_build": m.get("macos_build"),
                       "speaker_id": m.get("speaker_id"), "bundle_digest": st.get("digest"),
                       "boot_migration": boot_migration(a)}, indent=2))
@@ -2512,7 +2895,10 @@ def cmd_interface_apply(a):
     mode, card = interface_mode()
     if mode != "dual":
         return EXIT_OK
-    if read_text(store.interface) == "v2\n":
+    identity = collect.Identity(a.adt)
+    if not identity.matches_dt():
+        return EXIT_OK
+    if interface_enabled(store.interface, identity.board, identity.unit, state_dir=STATE_V2, store=store):
         interface_set(card, IF_V2)
         say("kernel speaker interface: speakerguardd v2")
     return EXIT_OK

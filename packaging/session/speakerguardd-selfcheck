@@ -330,7 +330,7 @@ class Control:
         os.close(self.fd)
 
 
-def lease_interface(card, switch=False):
+def lease_interface(card, switch=False, dt=wiring.DT, state=STATE):
     """On a dual kernel ("Speaker Protection Interface", linux 98cb6a86 and
     later) "Speaker Volume Unlock" is in charge at boot, and "Speaker
     Protection" grants nothing until root switches the interface. The check
@@ -342,7 +342,7 @@ def lease_interface(card, switch=False):
     if cur is None:
         return None
     if cur != wiring.IF_LEASE:
-        if not (switch or wiring.upgraded()):
+        if not (switch or wiring.upgraded(dt=dt, state_dir=state)):
             raise wiring.Refused(
                 f"this kernel serves both speaker interfaces and {wiring.IF_UNLOCK!r} is in charge: this Mac was not "
                 "switched to speakerguardd v2 (aurora-speaker-upgrade), so the kernel's volume lock holds the speakers")

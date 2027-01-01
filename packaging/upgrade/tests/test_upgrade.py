@@ -341,7 +341,7 @@ class DualKernelRun(unittest.TestCase):
     def test_order_and_setting(self):
         calls, rc, iface = self.dual_run()
         self.assertEqual(rc, "ok")
-        self.assertEqual(iface, "v2\n")
+        self.assertEqual(iface, f"v2\nboard=j316s\nunit={'u' * 64}\n")
         names = self.names(calls)
         i = names.index
         # the session stops before the lease and starts on the new graph before verify
@@ -364,7 +364,7 @@ class DualKernelRun(unittest.TestCase):
 
     def test_without_a_user_session_a_running_v2_is_enough(self):
         calls, rc, iface = self.dual_run(granted=False, pilots=False)
-        self.assertEqual((rc, iface), ("ok", "v2\n"))
+        self.assertEqual((rc, iface), ("ok", f"v2\nboard=j316s\nunit={'u' * 64}\n"))
         self.assertNotIn(("wait_v2", True), calls)
 
     def test_a_running_v2_that_fails_goes_back_to_the_floor(self):
@@ -425,20 +425,23 @@ class DualKernelRun(unittest.TestCase):
         from unittest import mock
         from aurora_speaker_upgrade import upgrade as up
         saved = []
+        iface_during_live = []
         save = up.Store.save
 
         def keep(store, state):
             saved.append(state.get("switched"))
             save(store, state)
 
-        def cut(_a, **_kw):
+        def cut(a, **_kw):
             saved.append("live check")
+            iface_during_live.append(os.path.exists(up.Store(a.store).interface))
             raise KeyboardInterrupt
         with mock.patch.object(up.Store, "save", keep), mock.patch.object(up, "selfcheck_live", cut), \
                 self.assertRaises(KeyboardInterrupt):
             self.dual_run()
-        self.assertEqual(saved[-1], "live check")
+        self.assertIn("live check", saved)
         self.assertNotIn(True, saved)
+        self.assertEqual(iface_during_live, [False])
         saved.clear()
         with mock.patch.object(up.Store, "save", keep):
             self.assertEqual(self.dual_run()[1], "ok")
@@ -3261,3 +3264,611 @@ class SameSessionRetryAndPrepareLock(unittest.TestCase):
                 with up.prepare_locked(a):
                     up.back_to_floor(store, {}, "v2-only", "AppleJ773G")
             self.assertEqual(calls, [("restart", "--no-block", "speakerguardd-v2.service")])
+
+
+class TrialCrashAndBindingSafety(unittest.TestCase):
+    """Real SIGKILL at every write point between first write and final commit,
+    next-start unfinished-trial rollback, preservation of already-verified Macs,
+    and rejection of interface=v2 copied from another Mac."""
+
+    WRITE_POINTS = (
+        "put_bundle",
+        "save_trial_state",
+        "provision_conf",
+        "provision_run",
+        "selfcheck_before",
+        "write_trial",
+        "restart_v2",
+        "selfcheck_live",
+    )
+
+    @staticmethod
+    def _session_dir():
+        return os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "session")
+
+    @staticmethod
+    def _load_session_module(name, filename):
+        import importlib.machinery
+        import importlib.util
+        sdir = TrialCrashAndBindingSafety._session_dir()
+        if sdir not in sys.path:
+            sys.path.insert(0, sdir)
+        path = os.path.join(sdir, filename)
+        loader = importlib.machinery.SourceFileLoader(name, path)
+        spec = importlib.util.spec_from_loader(name, loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        return mod
+
+    def _spawn_and_sigkill(self, root, *, board, aid, mode, serial, unit_id, stop_at,
+                           unit_kind="atsp", force=False):
+        """Spawn a real child process that holds up.locked() and runs up._cmd_run(),
+        writes real files into `root`, signals readiness at `stop_at`, and is then
+        killed with a real SIGKILL so the kernel releases LOCK atomically."""
+        import json
+        import signal
+        import subprocess
+        import time
+
+        upgrade_pkg_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        session_dir = self._session_dir()
+        ready_file = os.path.join(root, "ready.flag")
+        if os.path.exists(ready_file):
+            os.unlink(ready_file)
+        child_script = os.path.join(root, "kill_child.py")
+        cfg = {
+            "root": root,
+            "board": board,
+            "aid": aid,
+            "mode": mode,
+            "serial": serial,
+            "unit_id": unit_id,
+            "unit_kind": unit_kind,
+            "stop_at": stop_at,
+            "force": force,
+            "ready_file": ready_file,
+            "upgrade_pkg_root": upgrade_pkg_root,
+            "session_dir": session_dir,
+        }
+        cfg_path = os.path.join(root, "child_cfg.json")
+        with open(cfg_path, "w") as f:
+            json.dump(cfg, f)
+
+        with open(child_script, "w") as f:
+            f.write(
+                "import contextlib, json, os, sys, time, types\n"
+                "from unittest import mock\n"
+                "cfg = json.load(open(sys.argv[1]))\n"
+                "sys.path.insert(0, cfg['upgrade_pkg_root'])\n"
+                "from aurora_speaker_upgrade import upgrade as up\n"
+                "root = cfg['root']\n"
+                "store_dir = os.path.join(root, 'store')\n"
+                "state_v2 = os.path.join(root, 'var_lib_sgv2')\n"
+                "prov_conf = os.path.join(root, 'etc', 'provision.conf')\n"
+                "v2_conf = os.path.join(root, 'etc', 'speakerguardd.conf')\n"
+                "lock_path = os.path.join(root, 'run', 'aurora-speaker-upgrade.lock')\n"
+                "trial_path = os.path.join(root, 'run', 'trial')\n"
+                "seat_pending = os.path.join(root, 'run', 'seat-pending')\n"
+                "os.makedirs(os.path.dirname(lock_path), exist_ok=True)\n"
+                "os.makedirs(os.path.dirname(prov_conf), exist_ok=True)\n"
+                "os.makedirs(state_v2, exist_ok=True)\n"
+                "def pause_if(point):\n"
+                "    if cfg['stop_at'] == point:\n"
+                "        with open(cfg['ready_file'], 'w') as rf:\n"
+                "            rf.write(point + '\\n')\n"
+                "            rf.flush()\n"
+                "            os.fsync(rf.fileno())\n"
+                "        while True:\n"
+                "            time.sleep(10)\n"
+                "class FakeId:\n"
+                "    board = cfg['board']\n"
+                "    acoustic = cfg['aid']\n"
+                "    unit = cfg['unit_id']\n"
+                "    def __init__(self, adt=None): pass\n"
+                "    def matches_dt(self): return True\n"
+                "bundle = {up.audio_tuning.MANIFEST: json.dumps({\n"
+                "    'unit_id': cfg['unit_id'], 'board': cfg['board'],\n"
+                "    'aid': f\"AID{cfg['aid']}\", 'macos_build': '26B123',\n"
+                "}).encode()}\n"
+                "prov_meta = {'source': 'ipsw', 'macos_build': '26B123', 'aid': f\"AID{cfg['aid']}\"}\n"
+                "orig_put = up.Store.put_bundle\n"
+                "def wrap_put(self, b):\n"
+                "    r = orig_put(self, b)\n"
+                "    pause_if('put_bundle')\n"
+                "    return r\n"
+                "orig_save = up.Store.save\n"
+                "def wrap_save(self, st):\n"
+                "    r = orig_save(self, st)\n"
+                "    if st.get('trial_pending'):\n"
+                "        pause_if('save_trial_state')\n"
+                "    return r\n"
+                "orig_write_file = up.write_file\n"
+                "def wrap_write_file(path, text, mode=0o644):\n"
+                "    r = orig_write_file(path, text, mode)\n"
+                "    if path == prov_conf:\n"
+                "        pause_if('provision_conf')\n"
+                "    return r\n"
+                "orig_write_trial = up.write_trial\n"
+                "def wrap_write_trial(a, b, u):\n"
+                "    r = orig_write_trial(a, b, u)\n"
+                "    pause_if('write_trial')\n"
+                "    return r\n"
+                "def fake_provision(store, a):\n"
+                "    # Simulate speakerguardd-provision writing provision.bind with consent=upgrade\n"
+                "    # unless existing-v2.bind is already present.\n"
+                "    existing = os.path.exists(os.path.join(state_v2, 'existing-v2.bind'))\n"
+                "    params = os.path.join(state_v2, 'params.bin')\n"
+                "    with open(params, 'wb') as pf: pf.write(b'SGV2BLOB')\n"
+                "    import hashlib\n"
+                "    digest = hashlib.sha256(b'SGV2BLOB').hexdigest()\n"
+                "    rec = {'version': 2, 'result': 'pass', 'board': cfg['board'], 'unit': cfg['unit_id'],\n"
+                "           'kernel': os.uname().release, 'bundle_digest': 'bd', 'macos_build': '26B123',\n"
+                "           'speaker_id': '-', 'compiler': 'c:1', 'source': store.bundle, 'params_sha256': digest,\n"
+                "           'voicing_pre': 'false', 'protection_units': cfg['unit_kind'], 'compile_refusals': 0,\n"
+                "           'provenance': 'own-macos'}\n"
+                "    with open(os.path.join(state_v2, 'provision.json'), 'w') as jf: json.dump(rec, jf)\n"
+                "    lines = [f'{k}={rec[k]}\\n' for k in ['result','version','board','unit','kernel','bundle_digest',\n"
+                "             'macos_build','speaker_id','compiler','source','params_sha256','voicing_pre',\n"
+                "             'protection_units','compile_refusals','provenance']]\n"
+                "    if not existing:\n"
+                "        lines.append('consent=upgrade\\n')\n"
+                "    with open(os.path.join(state_v2, 'provision.bind'), 'w') as bf: bf.write(''.join(lines))\n"
+                "    pause_if('provision_run')\n"
+                "def fake_selfcheck(a, mode, **kw):\n"
+                "    import hashlib\n"
+                "    digest = hashlib.sha256(b'SGV2BLOB').hexdigest()\n"
+                "    srec = {'result': 'pass', 'board': cfg['board'], 'kernel': os.uname().release,\n"
+                "            'params_sha256': digest, 'wiring': 'w1234567890abcdef'}\n"
+                "    with open(os.path.join(state_v2, 'selfcheck.bind'), 'w') as sf:\n"
+                "        sf.write(''.join(f'{k}={v}\\n' for k, v in srec.items()))\n"
+                "    with open(os.path.join(state_v2, 'selfcheck.json'), 'w') as sj:\n"
+                "        json.dump({'record': srec}, sj)\n"
+                "    pause_if('selfcheck_before')\n"
+                "    return True\n"
+                "def fake_systemctl(*args):\n"
+                "    if args[:2] == ('restart', 'speakerguardd-v2.service'):\n"
+                "        pause_if('restart_v2')\n"
+                "    return types.SimpleNamespace(returncode=0, stdout='', stderr='')\n"
+                "def fake_live(a, **kw):\n"
+                "    # Assert persistent interface has NOT been written yet during live check\n"
+                "    # (unless this Mac was already verified before the run).\n"
+                "    pause_if('selfcheck_live')\n"
+                "    return True\n"
+                "a = types.SimpleNamespace(\n"
+                "    store=store_dir, adt=None, at_boot=False, force=cfg['force'], no_switch=False,\n"
+                "    ipsw=None, scratch=os.path.join(root, 'scratch'), chosen='', installer_dirs=[],\n"
+                "    seat_pending=seat_pending, trial_setting=trial_path,\n"
+                "    notice=os.path.join(root, 'run', 'motd'), desktop_notice=os.path.join(root, 'run', 'dnotice'),\n"
+                ")\n"
+                "patches = [\n"
+                "    mock.patch.object(up, 'LOCK', lock_path),\n"
+                "    mock.patch.object(up, 'STATE_V2', state_v2),\n"
+                "    mock.patch.object(up, 'PROVISION_CONF', prov_conf),\n"
+                "    mock.patch.object(up, 'V2_CONF', v2_conf),\n"
+                "    mock.patch.object(up.collect, 'Identity', FakeId),\n"
+                "    mock.patch.object(up.Store, 'put_bundle', wrap_put),\n"
+                "    mock.patch.object(up.Store, 'save', wrap_save),\n"
+                "    mock.patch.object(up, 'write_file', wrap_write_file),\n"
+                "    mock.patch.object(up, 'write_trial', wrap_write_trial),\n"
+                "    mock.patch.object(up, 'wait_interface_mode', lambda w: (cfg['mode'], '0')),\n"
+                "    mock.patch.object(up, 'interface_mode', lambda: (cfg['mode'], '0')),\n"
+                "    mock.patch.object(up, 'card_identity', lambda c: 'AppleTest'),\n"
+                "    mock.patch.object(up, 'collect_key', lambda i, a: 'ck1'),\n"
+                "    mock.patch.object(up, 'acquire_waiting', lambda i, a, w: (bundle, prov_meta)),\n"
+                "    mock.patch.object(up, 'same_speaker_card', lambda m, c, id_: None),\n"
+                "    mock.patch.object(up, 'older_stop', lambda: None),\n"
+                "    mock.patch.object(up, 'session_stop', lambda: None),\n"
+                "    mock.patch.object(up, 'session_start', lambda: None),\n"
+                "    mock.patch.object(up, 'graph_deactivate', lambda: None),\n"
+                "    mock.patch.object(up, 'interface_set', lambda c, v: None),\n"
+                "    mock.patch.object(up, 'seat0_session', lambda: ('1', 'alice', 'user')),\n"
+                "    mock.patch.object(up, 'seat0_host', lambda: 'alice'),\n"
+                "    mock.patch.object(up, 'provision', fake_provision),\n"
+                "    mock.patch.object(up, 'selfcheck', fake_selfcheck),\n"
+                "    mock.patch.object(up, 'selfcheck_live', fake_live),\n"
+                "    mock.patch.object(up, 'systemctl', fake_systemctl),\n"
+                "    mock.patch.object(up, 'starts_at_boot', lambda u: True),\n"
+                "    mock.patch.object(up, 'v2_unit', lambda: 'speakerguardd-v2.service'),\n"
+                "    mock.patch.object(up, 'v2_log', lambda u: ''),\n"
+                "    mock.patch.object(up, 'wait_v2', lambda p: True),\n"
+                "    mock.patch.object(up, 'say', lambda m: None),\n"
+                "]\n"
+                "with contextlib.ExitStack() as es:\n"
+                "    for p in patches: es.enter_context(p)\n"
+                "    with up.locked():\n"
+                "        up._cmd_run(a)\n"
+            )
+        proc = subprocess.Popen(
+            [sys.executable, child_script, cfg_path],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            deadline = time.monotonic() + 15.0
+            while not os.path.exists(ready_file):
+                if proc.poll() is not None:
+                    out, err = proc.communicate()
+                    self.fail(f"child exited early ({proc.returncode}) before {stop_at}: {err}")
+                if time.monotonic() > deadline:
+                    proc.kill()
+                    out, err = proc.communicate()
+                    self.fail(f"child timed out waiting for {stop_at}: {err}")
+                time.sleep(0.02)
+            # Real SIGKILL: kernel tears down the process and releases LOCK immediately.
+            os.kill(proc.pid, signal.SIGKILL)
+            rc = proc.wait(timeout=5)
+            self.assertEqual(rc, -signal.SIGKILL)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
+
+    def _make_fake_dt(self, root, board, serial):
+        dt = os.path.join(root, "dt")
+        os.makedirs(dt, exist_ok=True)
+        with open(os.path.join(dt, "compatible"), "wb") as f:
+            f.write(f"apple,{board}\0".encode())
+        with open(os.path.join(dt, "serial-number"), "wb") as f:
+            f.write(serial.encode() + b"\0")
+        return dt
+
+    def _gate_decide(self, gate, dt, state_v2, setting, trial, lock, iface, aid, unit_kind="atsp"):
+        import types
+        from unittest import mock
+        sdir = self._session_dir()
+        gate_json = os.path.join(sdir, "gate.json")
+        args = types.SimpleNamespace(
+            cmd="v2", gate=gate_json, dt=dt, state=state_v2,
+            tuning_cli="fake", wait=0.0, setting=setting,
+            trial_setting=trial, upgrade_lock=lock,
+            seat_pending=os.path.join(os.path.dirname(trial), "seat-pending"),
+        )
+        res = {}
+        for cmd in ("prepare", "v2"):
+            args.cmd = cmd
+            with mock.patch.object(gate, "tuning_units", lambda cli: [unit_kind]), \
+                    mock.patch.object(gate, "tuning_aid", lambda cli: f"AID{aid}"), \
+                    mock.patch.object(gate, "kernel_interface", lambda wait, **kw: (iface, "AppleTest")):
+                ok, why = gate.decide(args)
+            res[cmd] = (ok, why)
+        return res
+
+    def test_sigkill_at_every_write_point_fails_closed_for_held_types(self):
+        """Adapted from Dj's cloud-agent reproducer (seq 47450/47453/47454)
+        and extended to EVERY write point between first write and final commit:
+        real SIGKILL leaves no persistent interface=v2, releases LOCK so gate
+        refuses at once, and next --at-boot takes back the unfinished trial
+        fail-closed (restoring provision.conf and stopping v2)."""
+        import contextlib
+        import hashlib
+        import json
+        import tempfile
+        import types
+        from unittest import mock
+        from aurora_speaker_upgrade import upgrade as up
+
+        has_session = os.path.isdir(self._session_dir())
+        gate = self._load_session_module("sgv2_gate_kill_test", "speakerguardd-gate") if has_session else None
+        wiring = self._load_session_module("sgv2_wiring_kill_test", "wiring.py") if has_session else None
+
+        cases = (
+            ("j773g", 36, "v2-only", "v2", "atsp", "C02KILLJ773G"),
+            ("j416s", 15, "dual", "dual", "spp3", "C02KILLJ416S"),
+        )
+        for board, aid, mode, gate_iface, unit_kind, serial in cases:
+            unit_id = hashlib.sha256(b"aurora-speaker-unit-v1\0" + serial.encode()).hexdigest()
+            for stop_at in self.WRITE_POINTS:
+                with self.subTest(board=board, mode=mode, stop_at=stop_at), tempfile.TemporaryDirectory() as root:
+                    self._spawn_and_sigkill(
+                        root, board=board, aid=aid, mode=mode,
+                        serial=serial, unit_id=unit_id, unit_kind=unit_kind, stop_at=stop_at,
+                    )
+                    store_dir = os.path.join(root, "store")
+                    state_v2 = os.path.join(root, "var_lib_sgv2")
+                    prov_conf = os.path.join(root, "etc", "provision.conf")
+                    lock_path = os.path.join(root, "run", "aurora-speaker-upgrade.lock")
+                    trial_path = os.path.join(root, "run", "trial")
+                    iface_path = os.path.join(store_dir, "interface")
+
+                    # 1. Persistent interface=v2 MUST NOT exist after SIGKILL before commit!
+                    self.assertFalse(os.path.exists(iface_path), f"persistent interface leaked at {stop_at}")
+                    self.assertFalse(os.path.exists(os.path.join(state_v2, "existing-v2.bind")))
+
+                    # 2. Immediately after SIGKILL (same boot), LOCK is free and real gate refuses!
+                    if has_session:
+                        dt = self._make_fake_dt(root, board, serial)
+                        self.assertFalse(wiring.upgrade_lock_held(lock_path))
+                        self.assertIsNone(wiring.upgrade_interface_state(
+                            iface_path, board, unit_id, state_dir=state_v2,
+                            trial_path=trial_path, lock_path=lock_path,
+                        ))
+                        g = self._gate_decide(gate, dt, state_v2, iface_path, trial_path, lock_path,
+                                              gate_iface, aid, unit_kind=unit_kind)
+                        self.assertFalse(g["prepare"][0], (stop_at, g["prepare"]))
+                        self.assertFalse(g["v2"][0], (stop_at, g["v2"]))
+
+                    # 3. Next start (--at-boot) takes back any unfinished trial fail-closed.
+                    class FakeId:
+                        pass
+                    FakeId.board, FakeId.acoustic, FakeId.unit = board, aid, unit_id
+                    FakeId.__init__ = lambda self, adt=None: None
+                    FakeId.matches_dt = lambda self: True
+
+                    stopped_v2 = []
+                    deactivated = []
+                    a = types.SimpleNamespace(
+                        store=store_dir, adt=None, at_boot=True, force=False, no_switch=False,
+                        ipsw=None, scratch=os.path.join(root, "scratch"), chosen="", installer_dirs=[],
+                        seat_pending=os.path.join(root, "run", "seat-pending"),
+                        trial_setting=trial_path,
+                        notice=os.path.join(root, "run", "motd"),
+                        desktop_notice=os.path.join(root, "run", "dnotice"),
+                    )
+                    def fake_sc(*args):
+                        if args[:2] == ("stop", "speakerguardd-v2.service"):
+                            stopped_v2.append(args)
+                        return types.SimpleNamespace(returncode=1 if args[:1] == ("is-active",) else 0, stdout="", stderr="")
+                    with mock.patch.object(up, "STATE_V2", state_v2), \
+                            mock.patch.object(up, "PROVISION_CONF", prov_conf), \
+                            mock.patch.object(up.collect, "Identity", FakeId), \
+                            mock.patch.object(up, "wait_interface_mode", lambda w: (mode, "0")), \
+                            mock.patch.object(up, "interface_mode", lambda: (mode, "0")), \
+                            mock.patch.object(up, "session_stop", lambda: None), \
+                            mock.patch.object(up, "session_start", lambda: None), \
+                            mock.patch.object(up, "graph_deactivate", lambda: deactivated.append(1)), \
+                            mock.patch.object(up, "systemctl", fake_sc), \
+                            mock.patch.object(up, "v2_unit", lambda: "speakerguardd-v2.service"), \
+                            mock.patch.object(up, "v2_activating", lambda *a, **kw: False), \
+                            mock.patch.object(up, "v2_owns_speakers", lambda *a, **kw: False), \
+                            mock.patch.object(up, "say", lambda m: None):
+                        rc = up._cmd_run(a)
+                    self.assertEqual(rc, up.EXIT_OK)
+                    self.assertFalse(os.path.exists(iface_path))
+                    self.assertFalse(os.path.exists(trial_path))
+                    self.assertFalse(os.path.exists(prov_conf), f"provision.conf not rolled back after {stop_at}")
+                    st = up.Store(store_dir).state()
+                    self.assertFalse(st.get("switched"))
+                    self.assertNotIn("trial_pending", st)
+                    if stop_at in ("save_trial_state", "provision_conf", "provision_run",
+                                   "selfcheck_before", "write_trial", "restart_v2", "selfcheck_live"):
+                        self.assertTrue(stopped_v2, f"v2 not stopped on cleanup after {stop_at}")
+                        self.assertTrue(deactivated, f"graph not deactivated on cleanup after {stop_at}")
+                    if has_session:
+                        g = self._gate_decide(gate, dt, state_v2, iface_path, trial_path, lock_path,
+                                              gate_iface, aid, unit_kind=unit_kind)
+                        self.assertFalse(g["prepare"][0])
+                        self.assertFalse(g["v2"][0])
+
+    def test_sigkill_during_trial_preserves_already_verified_macs(self):
+        """Requirement (3): a Mac that was already verified working before
+        (either pre-existing v2-only AID36 without interface=v2, or a dual Mac
+        with legacy bare 'v2\\n' or bound interface=v2) stays on even when a
+        re-run trial is killed with SIGKILL at any write point."""
+        import hashlib
+        import json
+        import tempfile
+        import types
+        from unittest import mock
+        from aurora_speaker_upgrade import upgrade as up
+
+        has_session = os.path.isdir(self._session_dir())
+        gate = self._load_session_module("sgv2_gate_exist_test", "speakerguardd-gate") if has_session else None
+
+        # (a) Pre-existing v2-only J773g (AID36, upgraded from aada1a35, no interface=v2)
+        serial_a = "C02EXISTJ773G"
+        unit_a = hashlib.sha256(b"aurora-speaker-unit-v1\0" + serial_a.encode()).hexdigest()
+        for stop_at in ("save_trial_state", "provision_conf", "write_trial", "selfcheck_live"):
+            with self.subTest(kind="pre-existing-v2only", stop_at=stop_at), tempfile.TemporaryDirectory() as root:
+                state_v2 = os.path.join(root, "var_lib_sgv2")
+                os.makedirs(state_v2, exist_ok=True)
+                with open(os.path.join(state_v2, "params.bin"), "wb") as pf:
+                    pf.write(b"SGV2BLOB")
+                digest = hashlib.sha256(b"SGV2BLOB").hexdigest()
+                prec = {
+                    "version": 2, "result": "pass", "board": "j773g", "unit": unit_a,
+                    "kernel": os.uname().release, "bundle_digest": "bd0", "macos_build": "26B123",
+                    "speaker_id": "-", "compiler": "c:1", "source": "/lib/firmware/vendor/apple/audio-tuning",
+                    "params_sha256": digest, "voicing_pre": "false", "protection_units": "atsp",
+                    "compile_refusals": 0, "provenance": "own-macos",
+                }
+                with open(os.path.join(state_v2, "provision.json"), "w") as jf:
+                    json.dump(prec, jf)
+                with open(os.path.join(state_v2, "provision.bind"), "w") as bf:
+                    bf.write("".join(f"{k}={prec[k]}\n" for k in (
+                        "result", "version", "board", "unit", "kernel", "bundle_digest",
+                        "macos_build", "speaker_id", "compiler", "source", "params_sha256",
+                        "voicing_pre", "protection_units", "compile_refusals", "provenance")))
+                srec = {"result": "pass", "board": "j773g", "kernel": os.uname().release,
+                        "params_sha256": digest, "wiring": "w_preexisting_1234"}
+                with open(os.path.join(state_v2, "selfcheck.bind"), "w") as sf:
+                    sf.write("".join(f"{k}={v}\n" for k, v in srec.items()))
+                with open(os.path.join(state_v2, "selfcheck.json"), "w") as sj:
+                    json.dump({"record": srec}, sj)
+
+                self._spawn_and_sigkill(
+                    root, board="j773g", aid=36, mode="v2-only",
+                    serial=serial_a, unit_id=unit_a, stop_at=stop_at, force=True,
+                )
+                # existing-v2.bind was persisted BEFORE any mutation, so gate stays GREEN!
+                self.assertTrue(os.path.exists(os.path.join(state_v2, "existing-v2.bind")))
+                if has_session:
+                    dt = self._make_fake_dt(root, "j773g", serial_a)
+                    g = self._gate_decide(
+                        gate, dt, state_v2,
+                        os.path.join(root, "store", "interface"),
+                        os.path.join(root, "run", "trial"),
+                        os.path.join(root, "run", "aurora-speaker-upgrade.lock"),
+                        "v2", 36, unit_kind="atsp",
+                    )
+                    self.assertTrue(g["prepare"][0], g["prepare"])
+                    self.assertTrue(g["v2"][0], g["v2"])
+
+                # Next boot cleans up unfinished trial, restores provision.conf, and keeps Mac ON.
+                class FakeId:
+                    board, acoustic, unit = "j773g", 36, unit_a
+                    def __init__(self, adt=None): pass
+                    def matches_dt(self): return True
+                prov_conf = os.path.join(root, "etc", "provision.conf")
+                trial_path = os.path.join(root, "run", "trial")
+                store_dir = os.path.join(root, "store")
+                restarted = []
+                a = types.SimpleNamespace(
+                    store=store_dir, adt=None, at_boot=True, force=False, no_switch=False,
+                    ipsw=None, scratch=os.path.join(root, "scratch"), chosen="", installer_dirs=[],
+                    seat_pending=os.path.join(root, "run", "seat-pending"),
+                    trial_setting=trial_path,
+                    notice=os.path.join(root, "run", "motd"),
+                    desktop_notice=os.path.join(root, "run", "dnotice"),
+                )
+                def fake_sc(*args):
+                    if args[:2] == ("restart", "speakerguardd-v2.service"):
+                        restarted.append(args)
+                    return types.SimpleNamespace(returncode=1 if args[:1] == ("is-active",) else 0, stdout="", stderr="")
+                with mock.patch.object(up, "STATE_V2", state_v2), \
+                        mock.patch.object(up, "PROVISION_CONF", prov_conf), \
+                        mock.patch.object(up.collect, "Identity", FakeId), \
+                        mock.patch.object(up, "wait_interface_mode", lambda w: ("v2-only", "0")), \
+                        mock.patch.object(up, "interface_mode", lambda: ("v2-only", "0")), \
+                        mock.patch.object(up, "systemctl", fake_sc), \
+                        mock.patch.object(up, "starts_at_boot", lambda u: True), \
+                        mock.patch.object(up, "v2_unit", lambda: "speakerguardd-v2.service"), \
+                        mock.patch.object(up, "v2_activating", lambda *a, **kw: False), \
+                        mock.patch.object(up, "v2_owns_speakers", lambda *a, **kw: True), \
+                        mock.patch.object(up, "say", lambda m: None):
+                    up._cmd_run(a)
+                self.assertFalse(os.path.exists(trial_path))
+                self.assertFalse(os.path.exists(prov_conf))
+                self.assertTrue(restarted)
+
+        # (b) Previously-switched dual J416s (AID15, legacy bare 'v2\n' upgraded on start)
+        serial_b = "C02EXISTJ416S"
+        unit_b = hashlib.sha256(b"aurora-speaker-unit-v1\0" + serial_b.encode()).hexdigest()
+        for stop_at in ("save_trial_state", "write_trial", "selfcheck_live"):
+            with self.subTest(kind="pre-switched-dual", stop_at=stop_at), tempfile.TemporaryDirectory() as root:
+                store_dir = os.path.join(root, "store")
+                state_v2 = os.path.join(root, "var_lib_sgv2")
+                prov_conf = os.path.join(root, "etc", "provision.conf")
+                os.makedirs(os.path.join(store_dir, "bundle"), exist_ok=True)
+                os.makedirs(os.path.dirname(prov_conf), exist_ok=True)
+                os.makedirs(state_v2, exist_ok=True)
+                orig_conf = f"SGV2_BUNDLE={os.path.join(store_dir, 'bundle')}\n"
+                with open(prov_conf, "w") as cf:
+                    cf.write(orig_conf)
+                with open(os.path.join(store_dir, "bundle", "manifest.json"), "w") as mf:
+                    json.dump({"board": "j416s", "unit_id": unit_b, "aid": "AID15", "macos_build": "26B123"}, mf)
+                with open(os.path.join(store_dir, "state.json"), "w") as sf:
+                    json.dump({"switched": True, "source": "ipsw"}, sf)
+                with open(os.path.join(store_dir, "interface"), "w") as inf:
+                    inf.write("v2\n")
+                # Seed passing params/provision/selfcheck for gate v2 check
+                with open(os.path.join(state_v2, "params.bin"), "wb") as pf:
+                    pf.write(b"SGV2BLOB")
+                digest = hashlib.sha256(b"SGV2BLOB").hexdigest()
+                prec = {
+                    "version": 2, "result": "pass", "board": "j416s", "unit": unit_b,
+                    "kernel": os.uname().release, "bundle_digest": "bd", "macos_build": "26B123",
+                    "speaker_id": "-", "compiler": "c:1", "source": os.path.join(store_dir, "bundle"),
+                    "params_sha256": digest, "voicing_pre": "false", "protection_units": "spp3",
+                    "compile_refusals": 0, "provenance": "own-macos",
+                }
+                with open(os.path.join(state_v2, "provision.json"), "w") as jf:
+                    json.dump(prec, jf)
+                with open(os.path.join(state_v2, "provision.bind"), "w") as bf:
+                    bf.write("".join(f"{k}={prec[k]}\n" for k in (
+                        "result", "version", "board", "unit", "kernel", "bundle_digest",
+                        "macos_build", "speaker_id", "compiler", "source", "params_sha256",
+                        "voicing_pre", "protection_units", "compile_refusals", "provenance")) + "consent=upgrade\n")
+                srec = {"result": "pass", "board": "j416s", "kernel": os.uname().release,
+                        "params_sha256": digest, "wiring": "w_dual_1234"}
+                with open(os.path.join(state_v2, "selfcheck.bind"), "w") as sf:
+                    sf.write("".join(f"{k}={v}\n" for k, v in srec.items()))
+                with open(os.path.join(state_v2, "selfcheck.json"), "w") as sj:
+                    json.dump({"record": srec}, sj)
+
+                self._spawn_and_sigkill(
+                    root, board="j416s", aid=15, mode="dual",
+                    serial=serial_b, unit_id=unit_b, unit_kind="spp3", stop_at=stop_at, force=True,
+                )
+                # Verified interface MUST still exist (upgraded to bound format), and switched stays True!
+                iface_text = up.read_text(os.path.join(store_dir, "interface"))
+                self.assertEqual(iface_text, f"v2\nboard=j416s\nunit={unit_b}\n")
+                self.assertTrue(up.Store(store_dir).state().get("switched"))
+                if has_session:
+                    dt = self._make_fake_dt(root, "j416s", serial_b)
+                    g = self._gate_decide(
+                        gate, dt, state_v2,
+                        os.path.join(store_dir, "interface"),
+                        os.path.join(root, "run", "trial"),
+                        os.path.join(root, "run", "aurora-speaker-upgrade.lock"),
+                        "dual", 15, unit_kind="spp3",
+                    )
+                    self.assertTrue(g["prepare"][0], g["prepare"])
+                    self.assertTrue(g["v2"][0], g["v2"])
+
+    def test_copied_interface_from_another_mac_is_rejected_everywhere(self):
+        """Requirement (4): interface=v2 copied from another Mac (wrong unit,
+        wrong board, or uncorroborated bare 'v2\\n') is rejected by
+        interface_enabled(), cmd_interface_apply(), and cmd_status()."""
+        import contextlib
+        import io
+        import json
+        import tempfile
+        import types
+        from unittest import mock
+        from aurora_speaker_upgrade import upgrade as up
+
+        unit_this = "1" * 64
+        unit_other = "2" * 64
+        with tempfile.TemporaryDirectory() as d:
+            store_dir = os.path.join(d, "store")
+            os.makedirs(store_dir)
+            iface = os.path.join(store_dir, "interface")
+
+            class FakeId:
+                board, acoustic, unit = "j416s", 15, unit_this
+                def __init__(self, adt=None): pass
+                def matches_dt(self): return True
+
+            for bad_text in (
+                f"v2\nboard=j416s\nunit={unit_other}\n",
+                f"v2\nboard=j414s\nunit={unit_this}\n",
+                "v2\n",
+            ):
+                with open(iface, "w") as f:
+                    f.write(bad_text)
+                self.assertFalse(up.interface_enabled(iface, "j416s", unit_this, state_dir=os.path.join(d, "empty"),
+                                                      store=up.Store(store_dir)), bad_text)
+                switched = []
+                a = types.SimpleNamespace(store=store_dir, adt=None)
+                with mock.patch.object(up, "STATE_V2", os.path.join(d, "empty")), \
+                        mock.patch.object(up.collect, "Identity", FakeId), \
+                        mock.patch.object(up, "interface_mode", lambda: ("dual", "0")), \
+                        mock.patch.object(up, "interface_set", lambda c, v: switched.append((c, v))), \
+                        mock.patch.object(up, "say", lambda m: None):
+                    self.assertEqual(up.cmd_interface_apply(a), up.EXIT_OK)
+                    self.assertEqual(switched, [], bad_text)
+                    buf = io.StringIO()
+                    with contextlib.redirect_stdout(buf):
+                        up.cmd_status(a)
+                    self.assertIsNone(json.loads(buf.getvalue())["setting"], bad_text)
+
+            # Matching bound setting IS accepted by all three.
+            up.write_interface(iface, "j416s", unit_this)
+            self.assertTrue(up.interface_enabled(iface, "j416s", unit_this, state_dir=os.path.join(d, "empty"),
+                                                 store=up.Store(store_dir)))
+            switched = []
+            a = types.SimpleNamespace(store=store_dir, adt=None)
+            with mock.patch.object(up, "STATE_V2", os.path.join(d, "empty")), \
+                    mock.patch.object(up.collect, "Identity", FakeId), \
+                    mock.patch.object(up, "interface_mode", lambda: ("dual", "0")), \
+                    mock.patch.object(up, "interface_set", lambda c, v: switched.append((c, v))), \
+                    mock.patch.object(up, "say", lambda m: None):
+                self.assertEqual(up.cmd_interface_apply(a), up.EXIT_OK)
+                self.assertEqual(switched, [("0", up.IF_V2)])
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    up.cmd_status(a)
+                self.assertEqual(json.loads(buf.getvalue())["setting"], "v2")
