@@ -1859,9 +1859,20 @@ class TestReviewRegressionSuite(unittest.TestCase):
             self.assertIn(want_cmd, mn2, mn2)
 
     def test_step3_unreadable_fault_or_missing_cursor_pauses_exponentially(self):
-        """Step 3 pauses 1..30 s (growing exponentially) whenever fault controls
-        are unreadable or no boot journal cursor is available, instead of
-        returning 1 immediately into a 100 ms Restart=on-failure spin loop."""
+        """Step 3 pauses 1..30 s (growing exponentially) AFTER releasing
+        UPGRADE_LOCK whenever fault controls are unreadable or no boot journal
+        cursor is available, so neither a 100 ms spin loop nor a lock block
+        against manual `aurora-speaker-upgrade run` occurs; also verifies
+        _acquire_admit_lock never pollutes _held_prepare_fds."""
+        with tempfile.TemporaryDirectory() as d:
+            before_fds = list(gate._held_prepare_fds)
+            afd = gate._acquire_admit_lock(os.path.join(d, "admit.lock"))
+            self.assertIsNotNone(afd)
+            try:
+                self.assertEqual(list(gate._held_prepare_fds), before_fds)
+            finally:
+                gate._release_admit_lock(afd)
+
         for reason in ("amixer_incomplete", "no_cursor"):
             with self.subTest(reason=reason), tempfile.TemporaryDirectory() as d:
                 env = TestStep5AndWatcherStateMachine()._env(d, boot_id_val="boot-2", with_old=True)
@@ -1874,12 +1885,23 @@ class TestReviewRegressionSuite(unittest.TestCase):
                 if reason == "amixer_incomplete":
                     fj.amixer_incomplete = True
                 slept = []
+                lock_states = []
+
+                def on_sleep(s):
+                    slept.append(s)
+                    with mock.patch.object(up, "LOCK", env.lock):
+                        try:
+                            with up.locked(sleep=lambda _: None):
+                                lock_states.append("free")
+                        except up.Retry as exc:
+                            lock_states.append(str(exc))
+
                 with contextlib.ExitStack() as es:
                     TestStep5AndWatcherStateMachine()._patch_gate(es, fj, env)
                     es.enter_context(mock.patch.object(gate, "CLEANUP_BACKOFF_S", 1.0))
                     if hasattr(gate, "CLEANUP_BACKOFF_MAX_S"):
                         es.enter_context(mock.patch.object(gate, "CLEANUP_BACKOFF_MAX_S", 30.0))
-                    es.enter_context(mock.patch.object(gate.time, "sleep", lambda s: slept.append(s)))
+                    es.enter_context(mock.patch.object(gate.time, "sleep", on_sleep))
                     if reason == "no_cursor":
                         es.enter_context(mock.patch.object(wiring, "capture_journal_cursor", lambda *a, **k: ""))
                     rcs = [
@@ -1893,6 +1915,7 @@ class TestReviewRegressionSuite(unittest.TestCase):
                     ]
                 self.assertEqual(rcs, [1, 1, 1, 1, 1, 1])
                 self.assertEqual(slept, [1.0, 2.0, 4.0, 8.0, 16.0, 30.0])
+                self.assertEqual(lock_states, ["free"] * 6, f"UPGRADE_LOCK held during sleep: {lock_states}")
 
     def test_cleanup_trial_timeout_fits_step5_budget(self):
         """cleanup-trial callers and aurora-speaker-upgrade.service allow at

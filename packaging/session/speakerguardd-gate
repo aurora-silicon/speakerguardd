@@ -474,7 +474,6 @@ def _acquire_admit_lock(admit_path, timeout_s=ADMIT_LOCK_WAIT_S):
     while True:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            _held_prepare_fds.append(fd)
             return fd
         except BlockingIOError:
             if time.monotonic() >= deadline:
@@ -1138,7 +1137,6 @@ def _step5_verified_start(board, unit, *, setting, trial_path, admit_path, prep_
     `mode=rollback(B_old)` while caller holds `UPGRADE_LOCK` exclusively.
     Returns 0 on terminal clean/latched state, 1 on retryable error."""
     if _depth > 2:
-        _cleanup_backoff_sleep(trial_path)
         return 1
     cur_boot = wiring.boot_id()
     pstatus, pkv = wiring.persistent_interface_info(setting, board, unit, state_dir=state)
@@ -1147,7 +1145,6 @@ def _step5_verified_start(board, unit, *, setting, trial_path, admit_path, prep_
         return 0
     t_status, raw_t = wiring.raw_trial_state(trial_path)
     if t_status != "ok":
-        _cleanup_backoff_sleep(trial_path)
         return 1
 
     c0 = raw_t.get("journal_cursor", "")
@@ -1177,8 +1174,6 @@ def _step5_verified_start(board, unit, *, setting, trial_path, admit_path, prep_
         # Always quiesced-stop v2 under PREPARE_LOCK before finalizing 5.6.
         pfd = _acquire_prepare_lock(prep_lock_path)
         if pfd is None:
-            if CLEANUP_BACKOFF_S > 0:
-                time.sleep(CLEANUP_BACKOFF_S)
             return 1
         try:
             if not _stop_and_deactivate(v2_unit):
@@ -1211,8 +1206,6 @@ def _step5_verified_start(board, unit, *, setting, trial_path, admit_path, prep_
                 commit_boot_id=cur_boot, commit_cursor=c_rb,
             )
             if not _latch_amp_fault_marker(trial_path, kind=fk) or not disk_ok:
-                if CLEANUP_BACKOFF_S > 0:
-                    time.sleep(CLEANUP_BACKOFF_S)
                 return 1
             return 0
 
@@ -1258,8 +1251,6 @@ def _step5_verified_start(board, unit, *, setting, trial_path, admit_path, prep_
             clean_kv["attempt_result"] = "clean"
             _write_interface_kv(setting, clean_kv)
         if not _latch_amp_fault_marker(trial_path, kind="unchecked"):
-            if CLEANUP_BACKOFF_S > 0:
-                time.sleep(CLEANUP_BACKOFF_S)
             return 1
         return 0
 
@@ -1268,8 +1259,6 @@ def _step5_verified_start(board, unit, *, setting, trial_path, admit_path, prep_
         # attempt_result=clean, verify ALL starts since C0 + hw BEFORE any new start!
         pfd = _acquire_prepare_lock(prep_lock_path)
         if pfd is None:
-            if CLEANUP_BACKOFF_S > 0:
-                time.sleep(CLEANUP_BACKOFF_S)
             return 1
         try:
             if not _stop_and_deactivate(v2_unit):
@@ -1433,8 +1422,6 @@ def _step5_verified_start(board, unit, *, setting, trial_path, admit_path, prep_
                     except OSError as e:
                         # ONLY unlink failed after checked=yes: retry ONLY unlink (never stop/restart v2!).
                         log(f"checked=yes promoted, but unlink({trial_path}) failed ({e}); retrying unlink only")
-                        if CLEANUP_BACKOFF_S > 0:
-                            time.sleep(CLEANUP_BACKOFF_S)
                         return 1
                     # Once /run/trial is gone: if v2 is inactive (refused during check), start ONCE normally!
                     _ensure_v2_active_once(v2_unit)
@@ -1444,8 +1431,6 @@ def _step5_verified_start(board, unit, *, setting, trial_path, admit_path, prep_
             # Non-pass attempt: quiesced stop, check since C0 + hw, write attempt_result=clean!
             pfd = _acquire_prepare_lock(prep_lock_path)
             if pfd is None:
-                if CLEANUP_BACKOFF_S > 0:
-                    time.sleep(CLEANUP_BACKOFF_S)
                 return 1
             try:
                 if not _stop_and_deactivate(v2_unit):
@@ -1504,6 +1489,7 @@ def _enforce_trial_teardown(board, unit, trial_bundle, dead_pid, dead_start_time
         if lock_fd is None:
             log(f"another live upgrade took ownership and cleaned up trial after pid={dead_pid}; leaving {v2_unit} to it")
             return 0
+    post_unlock_backoff = None  # None | "fixed" | "exp"
     try:
         af_blocked, af_why = wiring.amp_fault_blocked(trial_path)
         t_status, raw_t = wiring.raw_trial_state(trial_path)
@@ -1535,8 +1521,7 @@ def _enforce_trial_teardown(board, unit, trial_bundle, dead_pid, dead_start_time
             log(f"Step 1 ({why}): stopping {v2_unit} under PREPARE_LOCK")
             pfd = _acquire_prepare_lock(prep_p)
             if pfd is None:
-                if CLEANUP_BACKOFF_S > 0:
-                    time.sleep(CLEANUP_BACKOFF_S)
+                post_unlock_backoff = "fixed"
                 return 1
             try:
                 if not _stop_and_deactivate(v2_unit):
@@ -1552,8 +1537,7 @@ def _enforce_trial_teardown(board, unit, trial_bundle, dead_pid, dead_start_time
                 # Disk already has rejected=/blocked_boot_id, earlier rename failed -> retry ONLY rename!
                 rk = pkv.get("reason") or ("confirmed" if pstatus == "blocked" else "possible")
                 if not _latch_amp_fault_marker(trial_path, kind=rk):
-                    if CLEANUP_BACKOFF_S > 0:
-                        time.sleep(CLEANUP_BACKOFF_S)
+                    post_unlock_backoff = "fixed"
                     return 1
             return 0
 
@@ -1568,8 +1552,7 @@ def _enforce_trial_teardown(board, unit, trial_bundle, dead_pid, dead_start_time
                 except OSError as e:
                     # ONLY unlink failed: retry ONLY unlink, NEVER stop/restart v2!
                     log(f"Step 2: unlink({trial_path}) failed ({e}); retrying unlink only")
-                    if CLEANUP_BACKOFF_S > 0:
-                        time.sleep(CLEANUP_BACKOFF_S)
+                    post_unlock_backoff = "fixed"
                     return 1
             # Once /run/trial is gone: ensure v2 is active once normally!
             _ensure_v2_active_once(v2_unit)
@@ -1614,7 +1597,7 @@ def _enforce_trial_teardown(board, unit, trial_bundle, dead_pid, dead_start_time
                         old_b = ""
                     except OSError as e:
                         log(f"Step 3: could not write ROLLING_BACK after doubt: {e}")
-                        _cleanup_backoff_sleep(trial_path)
+                        post_unlock_backoff = "exp"
                         return 1
                 else:
                     try:
@@ -1628,7 +1611,7 @@ def _enforce_trial_teardown(board, unit, trial_bundle, dead_pid, dead_start_time
                         _delete_interface_checked(setting)
                     except OSError as e:
                         log(f"Step 3: could not write durable rejection after doubt: {e}")
-                        _cleanup_backoff_sleep(trial_path)
+                        post_unlock_backoff = "exp"
                         return 1
                     _cleanup_backoff_reset(trial_path)
                     return 0
@@ -1649,12 +1632,12 @@ def _enforce_trial_teardown(board, unit, trial_bundle, dead_pid, dead_start_time
                 return 0
             if f_st == "incomplete":
                 log(f"Step 3: pre-trial amp fault controls unreadable ({f_why}); keeping checked=no without record")
-                _cleanup_backoff_sleep(trial_path)
+                post_unlock_backoff = "exp"
                 return 1
             c0_new = wiring.capture_journal_cursor()
             if not c0_new:
                 log("Step 3: cannot capture fresh boot C0 cursor; keeping checked=no")
-                _cleanup_backoff_sleep(trial_path)
+                post_unlock_backoff = "exp"
                 return 1
             ci_new = wiring.card_instance_id(card, dt=dt) if card else ""
             old_inv_new = _read_v2_invocation_id(v2_unit)
@@ -1684,24 +1667,30 @@ def _enforce_trial_teardown(board, unit, trial_bundle, dead_pid, dead_start_time
                 _write_interface_kv(setting, reset_kv)
             except OSError as e:
                 log(f"Step 3: could not prepare fresh trial record ({e})")
-                _cleanup_backoff_sleep(trial_path)
+                post_unlock_backoff = "exp"
                 return 1
             _cleanup_backoff_reset(trial_path)
-            return _step5_verified_start(
+            rc = _step5_verified_start(
                 board, unit,
                 setting=setting, trial_path=trial_path, admit_path=admit_p,
                 prep_lock_path=prep_p, state=state, v2_unit=v2_unit,
                 lock_path=lock_path, conf_path=conf_path, dt=dt, card=card,
             )
+            if rc != 0:
+                post_unlock_backoff = "fixed"
+            return rc
 
         # --- STEP 5: Pending verification (`checked=no` + `/run/trial` present) ---
         if pstatus == "pending" and t_status == "ok":
-            return _step5_verified_start(
+            rc = _step5_verified_start(
                 board, unit,
                 setting=setting, trial_path=trial_path, admit_path=admit_p,
                 prep_lock_path=prep_p, state=state, v2_unit=v2_unit,
                 lock_path=lock_path, conf_path=conf_path, dt=dt, card=card,
             )
+            if rc != 0:
+                post_unlock_backoff = "fixed"
+            return rc
 
         # --- STEP 4: Close pre-commit trial (`NONE` or `OLD`, `/run/trial` present/unreadable) ---
         # If `/run/trial` is absent and disk is NOT pending/blocked/rejected (clean R0),
@@ -1745,8 +1734,7 @@ def _enforce_trial_teardown(board, unit, trial_bundle, dead_pid, dead_start_time
         # Step 4b + 4c: Acquire PREPARE_LOCK (bounded 30 s) BEFORE quiesced stop!
         pfd = _acquire_prepare_lock(prep_p)
         if pfd is None:
-            if CLEANUP_BACKOFF_S > 0:
-                time.sleep(CLEANUP_BACKOFF_S)
+            post_unlock_backoff = "fixed"
             return 1
         try:
             if not _stop_and_deactivate(v2_unit):
@@ -1795,8 +1783,7 @@ def _enforce_trial_teardown(board, unit, trial_bundle, dead_pid, dead_start_time
                     commit_cursor=c_rb,
                 )
                 if not _latch_amp_fault_marker(trial_path, kind=fault_kind) or not disk_ok:
-                    if CLEANUP_BACKOFF_S > 0:
-                        time.sleep(CLEANUP_BACKOFF_S)
+                    post_unlock_backoff = "fixed"
                     return 1
                 return 0
 
@@ -1831,8 +1818,7 @@ def _enforce_trial_teardown(board, unit, trial_bundle, dead_pid, dead_start_time
                 except OSError as e:
                     log(f"Step 4e: could not write ROLLING_BACK({b_old}): {e}; latching unchecked")
                     if not _latch_amp_fault_marker(trial_path, kind="unchecked"):
-                        if CLEANUP_BACKOFF_S > 0:
-                            time.sleep(CLEANUP_BACKOFF_S)
+                        post_unlock_backoff = "fixed"
                         return 1
                     return 0
                 go_step5 = True
@@ -1846,12 +1832,15 @@ def _enforce_trial_teardown(board, unit, trial_bundle, dead_pid, dead_start_time
             _release_prepare_lock(pfd)
 
         if go_step5:
-            return _step5_verified_start(
+            rc = _step5_verified_start(
                 board, unit,
                 setting=setting, trial_path=trial_path, admit_path=admit_p,
                 prep_lock_path=prep_p, state=state, v2_unit=v2_unit,
                 lock_path=lock_path, conf_path=conf_path, dt=dt, card=card,
             )
+            if rc != 0:
+                post_unlock_backoff = "fixed"
+            return rc
         log(f"trial owner pid={dead_pid} exited without committing {trial_bundle}: restarting {v2_unit} onto pre-existing verified tuning")
         return 0 if _bounded_restart_verified(v2_unit) else 1
     finally:
@@ -1860,6 +1849,10 @@ def _enforce_trial_teardown(board, unit, trial_bundle, dead_pid, dead_start_time
                 fcntl.flock(lock_fd, fcntl.LOCK_UN)
             finally:
                 os.close(lock_fd)
+        if post_unlock_backoff == "exp" and not already_locked:
+            _cleanup_backoff_sleep(trial_path)
+        elif post_unlock_backoff == "fixed" and not already_locked and CLEANUP_BACKOFF_S > 0:
+            time.sleep(CLEANUP_BACKOFF_S)
 
 
 def _spawn_trial_watch(args, board, unit, trial, v2_unit, kernel_iface="", *,
