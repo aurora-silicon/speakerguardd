@@ -204,6 +204,10 @@ class Paths:
         self.published = os.path.join(self.run_dir, "params.bin")
         self.graph = r("/run/speakerguardd-graph")
         self.graph_state = os.path.join(self.graph, "state")
+        # aurora-speaker-upgrade's muted-speaker notices, cleared once the
+        # speaker graph activates in this boot.
+        self.desktop_notice = r("/run/aurora-speaker-notice")
+        self.motd_notice = r("/run/motd.d/50-aurora-speakers.motd")
         # The raw-PCM rules, linked for every user from session start
         self.raw = os.path.join(self.graph, "raw")
         # The self-check deferred its switch test until after login
@@ -1806,6 +1810,11 @@ def _cmd_activate(args, p):
             log(f"{p.conf} no longer names a seat user")
             return 1
         changed_us = activate_state(p, conf, old, before, digest)
+    for notice_path in (p.desktop_notice, p.motd_notice):
+        try:
+            os.unlink(notice_path)
+        except OSError:
+            pass
     if os.path.exists(p.deferred):
         # The switch test passed (the record is current) and its streams are
         # closed: it is no longer pending. Clear the marker before starting

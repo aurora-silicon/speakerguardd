@@ -822,7 +822,7 @@ class BootRefusalRecord(unittest.TestCase):
         self.key = "k1"
         up.refusal_key = lambda identity, *_: test.key
         up.Store.ensure = lambda self: os.makedirs(self.root, mode=0o700, exist_ok=True)
-        up.v2_owns_speakers = lambda _m, _c: False
+        up.v2_owns_speakers = lambda _m, _c, **_kw: False
         self.a = lambda boot: types.SimpleNamespace(
             store=self.dir, adt=None, at_boot=boot, seat_pending=os.path.join(self.dir, "seat-pending"),
             notice=os.path.join(self.dir, "notice"),
@@ -1037,7 +1037,7 @@ class FirstBootNoSeatRetry(unittest.TestCase):
                 (up, "selfcheck", fake_selfcheck),
                 (up, "systemctl", lambda *args: subprocess.CompletedProcess(args, 0, "", "")),
                 (up, "wait_v2", fake_wait_v2),
-                (up, "v2_owns_speakers", lambda _m, _c: v2_owns),
+                (up, "v2_owns_speakers", lambda _m, _c, **_kw: v2_owns),
                 (up, "back_to_floor", spy_back),
                 (up, "mark_seat_pending", spy_mark),
                 (up, "seat0_user", fake_seat0_user),
@@ -1482,6 +1482,47 @@ class FirstBootNoSeatRetry(unittest.TestCase):
         self.assertIsInstance(res_active["exc"], up.Refused)
         self.assertIsNone(res_active["desktop_notice"])
         self.assertIsNone(res_active["notice"])
+
+    def test_v2_only_floor_notice_suppressed_while_v2_activating_or_queued(self):
+        import subprocess
+        import tempfile
+        import types
+        from unittest import mock
+        from aurora_speaker_upgrade import upgrade as up
+
+        cases = [
+            # (label, show_stdout, list_jobs_stdout, want_suppressed)
+            ("activating", "ActiveState=activating\nJob=101\n", "", True),
+            ("reloading", "ActiveState=reloading\nJob=\n", "", True),
+            ("queued-start", "ActiveState=inactive\nJob=202\n", "202 speakerguardd-v2.service start waiting\n", True),
+            ("queued-restart", "ActiveState=inactive\nJob=203\n", "203 speakerguardd-v2.service restart waiting\n", True),
+            ("queued-stop", "ActiveState=inactive\nJob=204\n", "204 speakerguardd-v2.service stop waiting\n", False),
+            ("inactive-no-job", "ActiveState=inactive\nJob=\n", "", False),
+            ("failed-no-job", "ActiveState=failed\nJob=\n", "", False),
+        ]
+        for label, show_out, jobs_out, suppressed in cases:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as d:
+                motd = os.path.join(d, "motd")
+                desktop = os.path.join(d, "desktop")
+
+                def fake_systemctl(*args):
+                    if args[:2] == ("is-active", "-q"):
+                        return subprocess.CompletedProcess(args, 3, "", "")
+                    if args[:1] == ("show",):
+                        return subprocess.CompletedProcess(args, 0, show_out, "")
+                    if args[:1] == ("list-jobs",):
+                        return subprocess.CompletedProcess(args, 0, jobs_out, "")
+                    return subprocess.CompletedProcess(args, 1, "", "")
+
+                a = types.SimpleNamespace(at_boot=True, notice=motd, desktop_notice=desktop)
+                with mock.patch.object(up, "v2_unit", return_value="speakerguardd-v2.service"), \
+                        mock.patch.object(up, "systemctl", side_effect=fake_systemctl):
+                    # Strict default (manual `sudo aurora-speaker-upgrade`) still requires ActiveState=active.
+                    self.assertFalse(up.v2_owns_speakers("v2-only", None))
+                    self.assertEqual(up.v2_owns_speakers("v2-only", None, include_activating=True), suppressed)
+                    up.floor_notice(a, "v2-only", "why", "next", desktop="One plain sentence.", always=True)
+                self.assertEqual(os.path.exists(motd), not suppressed)
+                self.assertEqual(os.path.exists(desktop), not suppressed)
 
     def test_desktop_reason_all_cases_are_one_plain_sentence(self):
         from aurora_speaker_upgrade import upgrade as up

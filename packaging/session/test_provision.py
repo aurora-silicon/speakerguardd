@@ -1881,14 +1881,20 @@ class Graph(Base):
         t = self.targets()
         self.pending(t)  # the run after login rewrote it with what it binds
         self.bound(t)
+        prov.write_atomic(self.p.desktop_notice, "stale desktop notice\n")
+        os.makedirs(os.path.dirname(self.p.motd_notice), exist_ok=True)
+        prov.write_atomic(self.p.motd_notice, "stale motd notice\n")
         from unittest import mock
         with mock.patch.object(prov, "generate_graph") as gen_fn,                 mock.patch.object(prov.subprocess, "run") as sub_run:
             self.assertEqual(prov.cmd_activate(self.args("activate"), self.p), 0)
         gen_fn.assert_called_once_with(self.p)
         sub_run.assert_not_called()
         self.assertEqual(prov.read_kv(self.p.graph_state)["result"], "pass")
-        # The passing activate ends the pending state itself.
+        # The passing activate ends the pending state itself and clears any
+        # stale muted-speaker notices left earlier in the boot.
         self.assertFalse(os.path.exists(self.p.deferred))
+        self.assertFalse(os.path.exists(self.p.desktop_notice))
+        self.assertFalse(os.path.exists(self.p.motd_notice))
         # A failed test: no pass, the graph stays down; the session starts
         # with the raw rules alone, and the helper does not start.
         prov.write_atomic(self.p.deferred, "kernel=k\n")

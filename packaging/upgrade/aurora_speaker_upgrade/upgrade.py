@@ -953,7 +953,7 @@ def floor_notice(a, mode, why, next_step, desktop=None, *, always=False):
         return
     if not always and mode != "dual":
         return
-    if always and mode == "v2-only" and v2_owns_speakers(mode, None):
+    if always and mode == "v2-only" and v2_owns_speakers(mode, None, include_activating=True):
         return
     write_notice(f"Built-in speakers are muted: {why}\n  {next_step}\n"
                  "  Details: sudo aurora-speaker-upgrade status; journalctl -b -u aurora-speaker-upgrade",
@@ -2310,11 +2310,42 @@ def cmd_run(a):
     return code
 
 
-def v2_owns_speakers(mode, card):
-    """In this boot: the v2 supervisor runs and, on a dual kernel, the
-    kernel's interface is v2's (the speakers are not left at the floor)."""
-    if systemctl("is-active", "-q", v2_unit()).returncode != 0:
+def v2_activating(unit=None):
+    """Whether the v2 supervisor unit is active, activating/reloading, or has
+    a pending start/restart job in this boot (e.g. waiting behind
+    speakerguardd-selfcheck, speakerguardd-switchtest or
+    systemd-user-sessions on a v2-only kernel)."""
+    try:
+        u = unit or v2_unit()
+        r = systemctl("show", "-p", "ActiveState", "-p", "Job", u)
+        if r.returncode != 0:
+            return False
+        props = dict(line.split("=", 1) for line in r.stdout.splitlines() if "=" in line)
+        if props.get("ActiveState") in ("active", "activating", "reloading"):
+            return True
+        if not props.get("Job"):
+            return False
+        j = systemctl("list-jobs", "--no-legend", u)
+        if j.returncode != 0:
+            return False
+        for line in j.stdout.splitlines():
+            parts = line.split()
+            if len(parts) >= 3 and parts[1] == u and parts[2] in ("start", "restart", "reload-or-restart"):
+                return True
+    except OSError:
         return False
+    return False
+
+
+def v2_owns_speakers(mode, card, *, include_activating=False):
+    """In this boot: the v2 supervisor runs (or, with
+    `include_activating=True`, is activating or queued to start) and, on a
+    dual kernel, the kernel's interface is v2's (the speakers are not left at
+    the floor)."""
+    unit = v2_unit()
+    if systemctl("is-active", "-q", unit).returncode != 0:
+        if not (include_activating and v2_activating(unit)):
+            return False
     return mode != "dual" or interface_get(card) == IF_V2
 
 
