@@ -1904,6 +1904,108 @@ class BootMigrationNeedsPlaybackRows(unittest.TestCase):
         self.assertTrue(up.playback_proof(49, paths=paths))
         self.assertEqual(up.playback_proof(50, paths=paths), [])
 
+    def test_board_denied_reason(self):
+        up = self.up
+        def write_gate(doc):
+            p = os.path.join(self.dir, "board_gate.json")
+            with open(p, "w") as f:
+                f.write(doc if isinstance(doc, str) else json.dumps(doc))
+            return (p,)
+
+        # Denied board (e.g. k116c sharing AID50 with k116s) is refused; sibling allowed.
+        paths = write_gate({"denied_boards": ["k116c"], "board_overrides": {}})
+        self.assertEqual(up.board_denied_reason("k116c", paths=paths), "k116c is denied by board policy")
+        self.assertIsNone(up.board_denied_reason("k116s", paths=paths))
+        self.assertIsNone(up.board_denied_reason(None, paths=paths))
+        # board_overrides deny wins, and denied_boards beats board_overrides allow.
+        self.assertEqual(
+            up.board_denied_reason("j999", paths=write_gate({"denied_boards": [], "board_overrides": {"j999": "deny"}})),
+            "j999 is denied by board policy",
+        )
+        self.assertEqual(
+            up.board_denied_reason("k116c", paths=write_gate({"denied_boards": ["k116c"], "board_overrides": {"k116c": "allow"}})),
+            "k116c is denied by board policy",
+        )
+        self.assertIsNone(
+            up.board_denied_reason("k116s", paths=write_gate({"denied_boards": [], "board_overrides": {"k116s": "allow"}}))
+        )
+        # Invalid override or malformed/corrupt gate fails closed.
+        self.assertEqual(
+            up.board_denied_reason("k116c", paths=write_gate({"denied_boards": [], "board_overrides": {"k116c": "maybe"}})),
+            "invalid board override for k116c",
+        )
+        for bad in ({"denied_boards": "k116c"}, {"denied_boards": [123]}, {"board_overrides": []}, []):
+            self.assertEqual(up.board_denied_reason("k116c", paths=write_gate(bad)), "malformed board qualification policy")
+        self.assertEqual(up.board_denied_reason("k116c", paths=write_gate("{not json")), "cannot read board qualification policy")
+        self.assertIsNone(up.board_denied_reason("k116c", paths=(os.path.join(self.dir, "missing.json"),)))
+
+    def test_denied_board_skips_fetch_at_boot_run_check_and_status(self):
+        import contextlib, io
+        from unittest import mock
+        up, types = self.up, self.types
+        gpath = os.path.join(self.dir, "k116c_gate.json")
+        with open(gpath, "w") as f:
+            json.dump({
+                "playback_covers": ["loud-step", "thermal-ramp"],
+                "playback_rows": {"AID50": [{"evidence": "pr534", "covers": ["loud-step", "thermal-ramp"]}]},
+                "denied_boards": ["k116c"],
+                "board_overrides": {},
+            }, f)
+        ident = types.SimpleNamespace(unit="U1", board="k116c", acoustic=50, matches_dt=lambda: True)
+        store = types.SimpleNamespace(state=lambda: {"switched": False}, interface="/x/interface", read_bundle=lambda: None)
+        acquired = []
+        notice_path = os.path.join(self.dir, "motd")
+        desktop_path = os.path.join(self.dir, "desktop")
+
+        def fail_acquire(*_a, **_kw):
+            acquired.append(1)
+            raise AssertionError("denied board must not fetch a tuning")
+
+        with mock.patch.object(up, "gate_paths", return_value=(gpath,)), \
+                mock.patch.object(up, "Store", return_value=store), \
+                mock.patch.object(up.collect, "Identity", return_value=ident), \
+                mock.patch.object(up, "interface_mode", return_value=("dual", "0")), \
+                mock.patch.object(up, "acquire", side_effect=fail_acquire), \
+                mock.patch.object(up, "acquire_waiting", side_effect=fail_acquire), \
+                mock.patch.object(up, "DESKTOP_NOTICE", desktop_path):
+            # 1) --at-boot exits cleanly without fetching, logs the policy reason, writes notice on dual.
+            err = io.StringIO()
+            a_boot = types.SimpleNamespace(store="/x", adt=None, at_boot=True, notice=notice_path)
+            with contextlib.redirect_stderr(err):
+                rc = up._cmd_run(a_boot)
+            self.assertEqual(rc, up.EXIT_OK)
+            self.assertEqual(acquired, [])
+            self.assertIn("k116c is denied by board policy", err.getvalue())
+            self.assertNotIn("could not compile", err.getvalue())
+            with open(notice_path) as f:
+                self.assertIn("k116c is denied by board policy", f.read())
+            with open(desktop_path) as f:
+                self.assertIn("held back by speaker policy", f.read())
+
+            # 2) run by hand refuses with the policy reason without fetching.
+            a_hand = types.SimpleNamespace(store="/x", adt=None, at_boot=False)
+            with self.assertRaises(up.Refused) as ctx:
+                up._cmd_run(a_hand)
+            self.assertIn("k116c is denied by board policy", str(ctx.exception))
+            self.assertEqual(acquired, [])
+
+            # 3) --check refuses at the policy step without fetching.
+            check_json = os.path.join(self.dir, "check.json")
+            a_check = types.SimpleNamespace(adt=None, json=check_json, scratch=self.dir)
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                rc = up.cmd_check(a_check)
+            self.assertEqual(rc, up.EXIT_REFUSED)
+            self.assertEqual(acquired, [])
+            with open(check_json) as f:
+                cj = json.load(f)
+            self.assertEqual(cj["result"], "refused")
+            self.assertEqual(cj["reason"], "k116c is denied by board policy")
+            self.assertEqual(cj["steps"][-1]["name"], "policy")
+
+            # 4) status boot_migration reports held back instead of playback rows on record.
+            self.assertEqual(up.boot_migration(a_boot), "held back (k116c is denied by board policy)")
+
 
 class DeadAddress(unittest.TestCase):
     """J473, NixOS: IPv6 was up but dead; the first boot's fetch took longer
