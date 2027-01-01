@@ -70,10 +70,13 @@ boot starts it again wherever the gate qualifies the board.
    (`UNREAD_RECORDS` in `collect.py`; none today) is stored without that
    record and its file, and the tool says so: the tuning reader refuses any
    manifest key it does not know.
-2. **Storage.** The bundle goes to `/var/lib/aurora-speaker-upgrade/bundle`
-   (0700, root). It is never packaged or sent anywhere.
-   `/etc/speakerguardd/provision.conf` points provisioning at it
-   (`SGV2_BUNDLE`).
+2. **Storage.** Each fetched bundle is staged into its own content-addressed
+   directory under `/var/lib/aurora-speaker-upgrade/bundles/<digest>` (0700,
+   root), never touching an older verified bundle. It is never packaged or sent
+   anywhere. Once committed, `/var/lib/aurora-speaker-upgrade/interface` names
+   the active `bundle=` directory directly (any manual `SGV2_BUNDLE` entry in
+   `/etc/speakerguardd/provision.conf` is ignored once a Mac has been switched
+   by `aurora-speaker-upgrade`).
 3. **Compile and self-check.** speakerguardd v2 compiles the bundle. Its
    self-check (`speakerguardd-selfcheck verify`) then proves the result
    silently. Exit 0 lets the switch go ahead, 1 refuses it, 2 means retry

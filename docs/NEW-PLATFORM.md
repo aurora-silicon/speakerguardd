@@ -123,7 +123,11 @@ self-check and the supervisor, which both require it.
 4. **Configure.** It writes `/etc/speakerguardd/speakerguardd.conf` (the
    machine, the seat user's name and uid, the supervisor's arguments with
    the speaker card and its PCM, and the self-check's). The file is
-   generated; overrides go in `provision.conf`.
+   generated; overrides go in `provision.conf` (note: once
+   `aurora-speaker-upgrade` has switched a Mac and committed a `bundle=`
+   pointer in `/var/lib/aurora-speaker-upgrade/interface`, a manual
+   `SGV2_BUNDLE` entry in `provision.conf` is ignored in favor of that
+   committed pointer).
 5. **Graph.** After the self-check passes, `speakerguardd-provision activate`
    generates the machine's PipeWire and WirePlumber files from the record
    into `/run/speakerguardd-graph`. On a boot without a kernel or tuning

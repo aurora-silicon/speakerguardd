@@ -4461,3 +4461,96 @@ class TrialCrashAndBindingSafety(unittest.TestCase):
                 self.assertFalse(os.path.exists(st4.interface))
                 self.assertFalse(os.path.exists(a.trial_setting))
                 self.assertEqual(len(rollback_calls), 1)
+
+    def test_amp_fault_on_v2_only_stays_silent_until_next_start(self):
+        """After an amplifier fault during the check, speakers stay stopped
+        and muted until the next start on v2-only too, even on an already-
+        verified Mac (no immediate restart onto old tuning)."""
+        import contextlib
+        import json
+        import tempfile
+        import types
+        from unittest import mock
+        from aurora_speaker_upgrade import upgrade as up
+
+        board, unit_id = "j773g", "c" * 64
+        old_b = {
+            up.audio_tuning.MANIFEST: json.dumps({"board": board, "unit_id": unit_id, "aid": "AID36", "tag": "OLD"}).encode(),
+            "tuning.bin": b"old-verified",
+        }
+        new_b = {
+            up.audio_tuning.MANIFEST: json.dumps({"board": board, "unit_id": unit_id, "aid": "AID36", "tag": "NEW"}).encode(),
+            "tuning.bin": b"new-candidate",
+        }
+        with tempfile.TemporaryDirectory() as root:
+            st = up.Store(os.path.join(root, "store"))
+            old_dir = st.ensure_bundle(old_b)
+            up.write_interface(st.interface, board, unit_id, bundle_path=old_dir)
+            st.save({"switched": True, "bundle": old_dir, "digest": up.digest(old_b)})
+
+            class FakeId:
+                def __init__(self, adt=None): pass
+                def matches_dt(self): return True
+            FakeId.board, FakeId.unit, FakeId.acoustic = board, unit_id, 36
+
+            a = types.SimpleNamespace(
+                store=st.root, adt=None, at_boot=False, force=True, no_switch=False,
+                ipsw=None, scratch=os.path.join(root, "scratch"), chosen="", installer_dirs=[],
+                seat_pending=os.path.join(root, "seat-pending"),
+                trial_setting=os.path.join(root, "trial"),
+                prepare_lock=os.path.join(root, "prepare.lock"),
+                notice=os.path.join(root, "motd"), desktop_notice=os.path.join(root, "dn"),
+            )
+            sc_calls = []
+            deact = []
+
+            def fake_sc(*cmd):
+                sc_calls.append(cmd)
+                return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+            patches = {
+                "LOCK": os.path.join(root, "run.lock"),
+                "STATE_V2": os.path.join(root, "sgv2"),
+                "PROVISION_CONF": os.path.join(root, "provision.conf"),
+                "V2_CONF": os.path.join(root, "v2.conf"),
+                "wait_interface_mode": lambda x: ("v2-only", "0"),
+                "interface_mode": lambda: ("v2-only", "0"),
+                "card_identity": lambda c: "AppleJ773g",
+                "collect_key": lambda i, a: "ck",
+                "stored_tuning": lambda *x: None,
+                "acquire_waiting": lambda i, a, x: (new_b, {"source": "ipsw", "macos_build": "26B200", "aid": "AID36"}),
+                "same_speaker_card": lambda *x: None,
+                "provision": lambda s, a: None,
+                "selfcheck": lambda a, m, **k: True,
+                "selfcheck_live": lambda a: (_ for _ in ()).throw(up.Refused("live pilots refused")),
+                "systemctl": fake_sc,
+                "starts_at_boot": lambda u: True,
+                "v2_unit": lambda: "speakerguardd-v2.service",
+                "v2_log": lambda u: "amp fault, protection withdrawn until restart",
+                "wait_v2": lambda p: True,
+                "graph_deactivate": lambda: deact.append(True),
+                "say": lambda m: None,
+                "boot_allowed": lambda x: True,
+                "seat0_session": lambda: ("1", "alice", "user"),
+                "seat0_host": lambda: "alice",
+                "graph_dir_of": lambda a: os.path.join(root, "graph"),
+                "run_dir_of": lambda a: os.path.join(root, "r"),
+                "switch_failed": lambda *x: None,
+            }
+            with contextlib.ExitStack() as es:
+                for k, v in patches.items():
+                    es.enter_context(mock.patch.object(up, k, v))
+                es.enter_context(mock.patch.object(up.collect, "Identity", FakeId))
+                with up.locked():
+                    with self.assertRaises(up.AmpFault):
+                        up._cmd_run(a)
+            # Only the trial-start restart ran; after AmpFault, v2 was STOPPED and
+            # graph deactivated, with NO post-fault restart!
+            restarts = [c for c in sc_calls if c and c[0] == "restart"]
+            stops = [c for c in sc_calls if c and c[0] == "stop"]
+            self.assertEqual(len(restarts), 1, sc_calls)
+            self.assertEqual(stops, [("stop", "speakerguardd-v2.service")], sc_calls)
+            self.assertEqual(deact, [True])
+            self.assertFalse(os.path.exists(a.trial_setting))
+            # Old verified interface & bundle remain intact for the next boot.
+            self.assertIn(old_dir, open(st.interface).read())

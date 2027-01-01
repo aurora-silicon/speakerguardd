@@ -516,7 +516,6 @@ def _spawn_trial_watch(args, board, unit, trial, v2_unit, kernel_iface=""):
         f"--unit={unit_name}",
         "--description=Watch speakerguardd trial owner process",
         "--collect",
-        "--no-block",
         "--",
         sys.executable, "-I", gate_exec,
         "trial-watch",

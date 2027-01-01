@@ -2989,6 +2989,7 @@ def _cmd_run(a):
                         store, state, mode, card, restart_v2=False,
                         trial_path=trial_path,
                         keep_verified=was_verified and not isinstance(e, AmpFault),
+                        amp_fault=isinstance(e, AmpFault),
                     )
                     if retrying_seat:
                         say("seat0 changed during the switch; repeating immediately in the new session")
@@ -3051,6 +3052,7 @@ def _cmd_run(a):
                         store, state, mode, card, restart_v2=False,
                         trial_path=trial_path,
                         keep_verified=was_verified and not isinstance(e, AmpFault),
+                        amp_fault=isinstance(e, AmpFault),
                     )
                 if retrying_seat:
                     say("seat0 changed during the live check; repeating immediately in the new session")
@@ -3269,15 +3271,19 @@ def v2_owns_speakers(mode, card, *, include_activating=False):
     return mode != "dual" or interface_get(card) == IF_V2
 
 
-def back_to_floor(store, state, mode, card, *, restart_v2=True, trial_path=None, keep_verified=False):
+def back_to_floor(store, state, mode, card, *, restart_v2=True, trial_path=None, keep_verified=False, amp_fault=False):
     """A trial that did not pass: remove only the ephemeral `/run` trial file
     (persistent `store.interface`, `provision.conf`, `store.bundle`, and
     `state.json` were never touched during the trial). No older speaker daemon
     ever starts and the volume lock is never written.
 
-    When `keep_verified=True` (an interrupted or failed re-run on a Mac that
-    was already verified working before), restarts `v2` so it reloads the
-    untouched verified tuning.
+    When `amp_fault=True` (a hardware amplifier fault during the check), the
+    speakers stay stopped and muted until the next start on BOTH dual and
+    v2-only kernels, even on a Mac that was already verified before.
+
+    When `keep_verified=True` (an interrupted or failed non-amp-fault re-run
+    on a Mac that was already verified working before), restarts `v2` so it
+    reloads the untouched verified tuning.
 
     On a v2-only kernel, restarting v2 synchronously while holding prepare.lock
     deadlocks against speakerguardd-v2-provision.service. Callers inside
@@ -3285,6 +3291,17 @@ def back_to_floor(store, state, mode, card, *, restart_v2=True, trial_path=None,
     lock (returning True when a restart is needed)."""
     if trial_path is not None:
         clear_trial(path=trial_path)
+    if amp_fault:
+        if mode == "dual":
+            with contextlib.suppress(Refused):
+                session_stop()
+            systemctl("stop", v2_unit())
+            graph_deactivate()
+            session_start()
+        elif mode == "v2-only":
+            systemctl("stop", v2_unit())
+            graph_deactivate()
+        return False
     if keep_verified:
         if mode in ("dual", "v2-only") and starts_at_boot(v2_unit()):
             if not restart_v2:
