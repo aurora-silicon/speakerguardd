@@ -1105,6 +1105,31 @@ def read_binding(path):
         return dict(line.strip().split("=", 1) for line in f if "=" in line)
 
 
+def prior_v2_running(state, board, unit):
+    """True when this Mac (same board and unit) already passed both
+    provisioning and the silent wiring self-check on disk before (e.g. an
+    existing v2-only install running from the installer's bundle before
+    boot_allow_aids was enforced in gate/provision). Never matches a fresh
+    install, a different Mac's disk, a failed self-check, or an in-progress
+    manual aurora-speaker-upgrade run whose consent was not committed."""
+    if not board or not re.fullmatch(r"[0-9a-f]{64}", unit or ""):
+        return False
+    try:
+        pb = read_binding(os.path.join(state, "provision.bind"))
+        sb = read_binding(os.path.join(state, "selfcheck.bind"))
+    except OSError:
+        return False
+    if pb.get("consent") == "upgrade":
+        return False
+    if pb.get("board") != board or pb.get("unit") != unit:
+        return False
+    if pb.get("result") not in ("pass", "deferred"):
+        return False
+    if sb.get("result") != "pass" or sb.get("board") != board:
+        return False
+    return True
+
+
 # ------------------------------------------------------- kernel interface
 
 # A dual kernel (linux integration/aurora 98cb6a86 and later) serves both

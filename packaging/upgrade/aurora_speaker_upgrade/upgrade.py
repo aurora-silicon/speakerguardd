@@ -941,25 +941,66 @@ def desktop_reason(reason):
     return "Built-in speakers stay muted because speaker protection could not verify this Mac."
 
 
-def floor_notice(a, mode, why, next_step, desktop=None, *, always=False):
+NOTICE_V2_WAIT_S = 120.0
+NOTICE_V2_POLL_S = 1.0
+
+
+@contextlib.contextmanager
+def _notice_lock(a):
+    """Serialize notice writes with speakerguardd-provision activate via the
+    shared prepare lock when writable (root); never fail a notice if the lock
+    path cannot be opened (e.g. unprivileged unit tests)."""
+    cm = prepare_locked(a)
+    try:
+        cm.__enter__()
+    except OSError:
+        yield
+        return
+    try:
+        yield
+    finally:
+        cm.__exit__(None, None, None)
+
+
+def floor_notice(a, mode, why, next_step, desktop=None, *, always=False,
+                 wait_s=NOTICE_V2_WAIT_S, poll_s=NOTICE_V2_POLL_S,
+                 sleep=time.sleep, clock=time.monotonic):
     """The login notice for a boot run that leaves the speakers at the floor.
     Transient boot skips (offline, busy graph) write a notice only on a dual
     kernel: on a v2-only kernel v2's own gate may still run the speakers from
     the installer's bundle. Permanent refusals and missing speaker cards pass
     `always=True`, which writes on every kernel unless speakerguardd v2 is
-    already active on the speakers. `desktop`: one plain sentence for the
-    desktop notification."""
+    active on the speakers. On a v2-only kernel, while v2 is queued or
+    activating, wait up to `wait_s` for it to settle so neither a spurious
+    notice is written during normal startup nor a needed notice is dropped if
+    v2's gate or service refuses moments later. Serialized with
+    `speakerguardd-provision activate` via `_notice_lock` so a concurrent
+    activation cannot be overwritten by a stale notice. `desktop`: one plain
+    sentence for the desktop notification."""
     if not getattr(a, "at_boot", False):
         return
     if not always and mode != "dual":
         return
-    if always and mode == "v2-only" and v2_owns_speakers(mode, None, include_activating=True):
-        return
-    write_notice(f"Built-in speakers are muted: {why}\n  {next_step}\n"
-                 "  Details: sudo aurora-speaker-upgrade status; journalctl -b -u aurora-speaker-upgrade",
-                 _path_or_default(getattr(a, "notice", None), None))
-    if desktop:
-        write_notice(desktop, desktop_notice_path(a))
+    check_v2 = always and mode == "v2-only"
+    deadline = clock() + wait_s if check_v2 else 0.0
+    while True:
+        if check_v2:
+            while not v2_owns_speakers(mode, None) and v2_activating() and clock() < deadline:
+                sleep(poll_s)
+            if v2_owns_speakers(mode, None):
+                return
+        with _notice_lock(a):
+            if check_v2:
+                if v2_owns_speakers(mode, None):
+                    return
+                if v2_activating() and clock() < deadline:
+                    continue
+            write_notice(f"Built-in speakers are muted: {why}\n  {next_step}\n"
+                         "  Details: sudo aurora-speaker-upgrade status; journalctl -b -u aurora-speaker-upgrade",
+                         _path_or_default(getattr(a, "notice", None), None))
+            if desktop:
+                write_notice(desktop, desktop_notice_path(a))
+            return
 
 
 def boot_mode():
@@ -1215,11 +1256,22 @@ def _provision_reason(stderr):
     return real[0] if real else (reasons[0] if reasons else None)
 
 
+def _provision_supports_allow_unlisted(p):
+    try:
+        r = run([p, "--help"], timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return "--allow-unlisted" in ((r.stdout or "") + (r.stderr or ""))
+
+
 def provision(store, a):
     p = tool("speakerguardd-provision")
     if not p:
         raise Refused("speakerguardd v2 is not installed (no speakerguardd-provision)")
-    r = run_v2([p, "run"] + (["--force"] if a.force else []))
+    argv = [p, "run"] + (["--force"] if a.force else [])
+    if not getattr(a, "at_boot", False) and _provision_supports_allow_unlisted(p):
+        argv.append("--allow-unlisted")
+    r = run_v2(argv)
     sys.stderr.write(r.stderr[-2000:])
     if r.returncode == EXIT_NO_SEAT or (r.returncode == 1 and _only_no_seat_reason(r.stderr)):
         raise NoSeatUser(
@@ -1821,7 +1873,10 @@ def cmd_check(a):
             return finish("cannot-run", EXIT_RETRY, "speakerguardd v2 is not installed: only the bundle was checked")
         root = os.path.join(work, "root")
         live_sound_into(root)
-        r = run([prov_tool, "run", "--force", "--bundle", bdir, "--root", root])
+        prov_argv = [prov_tool, "run", "--force", "--bundle", bdir, "--root", root]
+        if _provision_supports_allow_unlisted(prov_tool):
+            prov_argv.append("--allow-unlisted")
+        r = run(prov_argv)
         params = os.path.join(root, PARAMS.lstrip("/"))
         if r.returncode != 0 or not os.path.isfile(params):
             step("compile", "refused", r.stderr.strip()[-800:])
@@ -2310,6 +2365,11 @@ def cmd_run(a):
     return code
 
 
+ACTIVATING_JOB_TYPES = frozenset({
+    "start", "restart", "reload-or-start", "reload-or-restart", "try-restart", "try-reload-or-restart",
+})
+
+
 def v2_activating(unit=None):
     """Whether the v2 supervisor unit is active, activating/reloading, or has
     a pending start/restart job in this boot (e.g. waiting behind
@@ -2330,7 +2390,7 @@ def v2_activating(unit=None):
             return False
         for line in j.stdout.splitlines():
             parts = line.split()
-            if len(parts) >= 3 and parts[1] == u and parts[2] in ("start", "restart", "reload-or-restart"):
+            if len(parts) >= 3 and parts[1] == u and parts[2] in ACTIVATING_JOB_TYPES:
                 return True
     except OSError:
         return False

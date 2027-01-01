@@ -137,6 +137,23 @@ def playback_policy(aid, units, gate=None):
                              "is on record for this speaker yet, so it stays muted")
 
 
+def boot_allow_aids(gate=None):
+    """Speaker identities (AID<n>) admitted at boot alongside playback_rows."""
+    gate = load_gate() if gate is None else gate
+    allow = gate.get("boot_allow_aids", [])
+    if not isinstance(allow, list) or not all(isinstance(k, str) and SPEAKER_KEY.fullmatch(k) for k in allow):
+        raise wiring.Refused("malformed boot_allow_aids policy")
+    return set(allow)
+
+
+def boot_allowed(aid, gate=None):
+    """True when `aid` has recorded protected playback rows or is listed in
+    gate.json's boot_allow_aids. Always validates boot_allow_aids."""
+    gate = load_gate() if gate is None else gate
+    allowed = boot_allow_aids(gate)
+    return bool(playback_rows(aid, gate)) or (isinstance(aid, str) and aid in allowed)
+
+
 def voicing_enabled(board, gate=None):
     """Per-board deployment gate. Missing keys/boards keep the interim graph.
     Values must be literal JSON booleans; strings never enable a board.

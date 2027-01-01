@@ -360,11 +360,19 @@ def _decide(args):
             missing_tuning = True
             raise
         gen.qualification_policy(board, units, gate)
+        aid = tuning_aid(args.tuning_cli)
         if gen.held_for_playback_rows(units, gate):
-            gen.playback_policy(tuning_aid(args.tuning_cli), units, gate)
+            gen.playback_policy(aid, units, gate)
+        setting = upgrade_setting(getattr(args, "setting", None))
+        state = getattr(args, "state", "/var/lib/speakerguardd")
+        unit = wiring.unit_id(args.dt)
+        if not gen.boot_allowed(aid, gate) and setting != "v2" and not wiring.prior_v2_running(state, board, unit):
+            raise wiring.Refused(
+                f"{aid} is not in playback_rows or boot_allow_aids and has no user consent yet "
+                "(run sudo aurora-speaker-upgrade to run the silent safety check and turn speakers on)"
+            )
         if getattr(args, "cmd", "v2") != "prepare":
-            wiring.qualification(getattr(args, "state", "/var/lib/speakerguardd"), board,
-                                 os.uname().release, unit=wiring.unit_id(args.dt), units=units)
+            wiring.qualification(state, board, os.uname().release, unit=unit, units=units)
     except (wiring.Refused, OSError, ValueError, TypeError, AttributeError, subprocess.TimeoutExpired) as e:
         why_not = f"{board} is unqualified: {e}"
     iface, card = kernel_interface(args.wait, dt=getattr(args, "dt", DT))

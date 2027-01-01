@@ -34,7 +34,7 @@
   "units_need_playback_rows": [
     "lsid"
   ],
-  "_boot_allow_aids_doc": "Additional speaker identities (AID<n>) that aurora-speaker-upgrade's boot unit switches automatically at first boot alongside playback_rows: types on which Aurora has already run the speakers on a real Mac, even where a formal 420 s loud-step + thermal-ramp row is not yet in this branch's playback_rows. Listing a speaker here never bypasses compilation, macos-parity, provenance, units_need_playback_rows (LSID), or the silent/live self-checks. Speakers not in playback_rows or boot_allow_aids stay muted at boot with a plain desktop notice and one command (`sudo aurora-speaker-upgrade`) that runs the silent safety check and switches them on. To hold off a specific board by update, add it to denied_boards.",
+  "_boot_allow_aids_doc": "Additional speaker identities (AID<n>) admitted at boot alongside playback_rows in aurora-speaker-upgrade, speakerguardd-gate, and speakerguardd-provision: types on which Aurora has already run the speakers on a real Mac, even where a formal 420 s loud-step + thermal-ramp row is not yet in this branch's playback_rows. Listing a speaker here never bypasses compilation, macos-parity, provenance, units_need_playback_rows (LSID), or the silent/live self-checks. Speakers not in playback_rows or boot_allow_aids stay muted at boot on both dual and v2-only kernels with a plain desktop notice and one command (`sudo aurora-speaker-upgrade`) that runs the silent safety check and turns them on (pre-existing Macs that already passed provisioning and self-check stay active). To hold off a specific board by update, add it to denied_boards.",
   "boot_allow_aids": [
     "AID8",
     "AID14",

@@ -105,7 +105,7 @@ elif cmd == "dump":
 '''
 
 # Parity belongs to the build, never a per-board list.
-GATE = {"units_at_parity": ["spp3"], "denied_boards": [], "board_overrides": {}}
+GATE = {"units_at_parity": ["spp3"], "denied_boards": [], "board_overrides": {}, "boot_allow_aids": ["AID9"]}
 
 
 def write_dt(root, board):
@@ -1033,8 +1033,10 @@ class Handover(Base):
         person = types.SimpleNamespace(pw_uid=1000, pw_shell="/bin/bash")
         self.patch(pwd, "getpwuid", lambda uid: person)
         self.patch(prov, "regular", lambda pw, rng: pw.pw_uid >= 1000)
+        self.patch(prov.shutil, "which", lambda name: "/nix/store/systemd-257/bin/busctl" if name == "busctl" else None)
         prov.start_notice()
         self.assertEqual(calls[0][0], "systemd-run")
+        self.assertIn("--setenv=SGV2_BUSCTL=/nix/store/systemd-257/bin/busctl", calls[0])
         self.assertEqual(calls[0][-2:], [os.path.join(prov.HERE, "speakerguardd-session"), "notice"])
         person.pw_uid = 120  # a login screen
         prov.start_notice()
@@ -3386,7 +3388,106 @@ class Gate(Base):
             f.write("SGV2_BUNDLE='/var/lib/speakerguardd-tuning/audio-tuning'\n")
         self.decide(cmd="prepare")
         with open(os.path.join(os.path.dirname(self.cli), "calls")) as f:
-            self.assertEqual(f.read().splitlines()[-1], "dump --json /var/lib/speakerguardd-tuning/audio-tuning")
+            self.assertEqual(
+                f.read().splitlines()[-2:],
+                [
+                    "dump --json /var/lib/speakerguardd-tuning/audio-tuning",
+                    "identify --json /var/lib/speakerguardd-tuning/audio-tuning",
+                ],
+            )
+
+    def test_v2_only_boot_allow_aids_and_consent_policy(self):
+        import gen
+        shipped = gen.load_gate()
+        # 1. Held type (AID36, J773g Mac mini M4) + installer bundle + no consent:
+        #    gate prepare, gate v2, and direct provision run all refuse closed.
+        self.board("j773g")
+        self.ctl({"board": "j773g", "unit": "atsp", "aid": "AID36"})
+        self.assertFalse(self.decide(iface="v2", gate_data=shipped, cmd="prepare"))
+        self.assertIn("AID36", self.why)
+        self.assertIn("sudo aurora-speaker-upgrade", self.why)
+        self.assertFalse(self.decide(iface="v2", gate_data=shipped, cmd="v2"))
+        self.assertEqual(self.run_(), 1)
+        self.assertFalse(os.path.exists(self.p.params))
+        self.assertIn("AID36", " ".join(self.record()["reasons"]))
+
+        # 2. Listed types (boot_allow_aids AID14 and playback_rows AID49) +
+        #    installer bundle + no consent: allowed at boot on v2-only.
+        for board, unit_kind, lsid, aid in (
+            ("j414s", "spp3", False, "AID14"),
+            ("k114s", "lsm2", True, "AID49"),
+        ):
+            with self.subTest(listed=aid):
+                self.board(board)
+                self.ctl({"board": board, "unit": unit_kind, "lsid": lsid, "aid": aid})
+                self.assertTrue(self.decide(iface="v2", gate_data=shipped, cmd="prepare"))
+                self.assertEqual(self.run_(), 0)
+                self.checked()
+                self.assertTrue(self.decide(iface="v2", gate_data=shipped, cmd="v2"))
+
+        # 3. Held type (AID36) with --allow-unlisted (manual aurora-speaker-upgrade):
+        #    provisions with consent=upgrade, so if interface=v2 is NOT committed
+        #    (aborted/failed live check), prior_v2_running stays False and gate refuses;
+        #    once interface=v2 IS committed, gate admits across reboots.
+        self.board("j773g")
+        self.ctl({"board": "j773g", "unit": "atsp", "aid": "AID36"})
+        setting = os.path.join(self.t, "upgrade-interface")
+        self.assertEqual(self.run_(allow_unlisted=True), 0)
+        self.assertEqual(prov.read_kv(self.p.bind).get("consent"), "upgrade")
+        self.checked()
+        # No interface=v2 written yet -> still refused!
+        self.assertFalse(self.decide(iface="v2", gate_data=shipped, cmd="prepare"))
+        self.assertFalse(self.decide(iface="v2", gate_data=shipped, cmd="v2"))
+        # Commit interface=v2 -> admitted!
+        with open(setting, "w") as f:
+            f.write("v2\n")
+        os.makedirs(os.path.dirname(self.p.upgrade_interface), exist_ok=True)
+        with open(self.p.upgrade_interface, "w") as f:
+            f.write("v2\n")
+        self.assertTrue(self.decide(iface="v2", gate_data=shipped, cmd="prepare"))
+        self.assertTrue(self.decide(iface="v2", gate_data=shipped, cmd="v2"))
+        self.assertEqual(self.run_(), 0)
+        os.unlink(setting)
+        os.unlink(self.p.upgrade_interface)
+
+        # 4. Existing running Mac (AID36 upgraded from public aada1a356c87 without
+        #    aurora-speaker-upgrade): root-owned passing provision.bind (no consent=upgrade)
+        #    + passing selfcheck.bind (even from an older kernel) keeps it running!
+        b = prov.read_kv(self.p.bind)
+        b.pop("consent", None)
+        b["kernel"] = "7.4.0-aurora29"
+        prov.write_atomic(self.p.bind, "".join(f"{k}={v}\n" for k, v in b.items()))
+        self.checked(kernel="7.4.0-aurora29")
+        self.assertTrue(self.decide(iface="v2", gate_data=shipped, cmd="prepare"))
+        # Supervisor still requires current-kernel qualification until re-checked.
+        self.assertFalse(self.decide(iface="v2", gate_data=shipped, cmd="v2"))
+        self.assertEqual(self.run_(), 0)
+        self.assertNotIn("consent", prov.read_kv(self.p.bind))
+        self.checked()
+        self.assertTrue(self.decide(iface="v2", gate_data=shipped, cmd="v2"))
+
+        # 5. Cloned disk (wrong unit) or failed selfcheck.bind never grants prior_v2_running.
+        b_wrong = dict(prov.read_kv(self.p.bind), unit="0" * 64)
+        prov.write_atomic(self.p.bind, "".join(f"{k}={v}\n" for k, v in b_wrong.items()))
+        self.assertFalse(self.decide(iface="v2", gate_data=shipped, cmd="prepare"))
+        prov.write_atomic(self.p.bind, "".join(f"{k}={v}\n" for k, v in b.items()))
+        self.checked(result="fail")
+        self.assertFalse(self.decide(iface="v2", gate_data=shipped, cmd="prepare"))
+
+        # 6. LSID held type (AID50) stays refused even with --allow-unlisted and interface=v2.
+        self.board("k116s")
+        self.ctl({"board": "k116s", "unit": "lsm2", "lsid": True, "aid": "AID50"})
+        with open(setting, "w") as f:
+            f.write("v2\n")
+        self.assertFalse(self.decide(iface="v2", gate_data=shipped, cmd="prepare"))
+        self.assertEqual(self.run_(allow_unlisted=True), 1)
+        os.unlink(setting)
+
+        # 7. Malformed boot_allow_aids fails closed even for a playback_rows speaker.
+        self.board("k114s")
+        self.ctl({"board": "k114s", "unit": "lsm2", "lsid": True, "aid": "AID49"})
+        bad_gate = dict(shipped, boot_allow_aids="AID49")
+        self.assertFalse(self.decide(iface="v2", gate_data=bad_gate, cmd="prepare"))
 
     def test_shipped_data(self):
         with open(os.path.join(HERE, "gate.json")) as f:

@@ -915,6 +915,15 @@ def run_speakers(args, p):
         units = wiring.protection_units(wiring.tuning_dump(sargs, cli, strict=True))
         gen.qualification_policy(rec["board"], units)
         gen.playback_policy(ident.get("aid"), units)
+        consent_upgrade = False
+        if not gen.boot_allowed(ident.get("aid")):
+            if _read_upgrade_interface(p) != "v2" and not wiring.prior_v2_running(p.state, rec["board"], rec["unit"]):
+                if not getattr(args, "allow_unlisted", False):
+                    raise Failed(
+                        f"{ident.get('aid')}: not in playback_rows or boot_allow_aids and has no user consent yet "
+                        "(run sudo aurora-speaker-upgrade to run the silent safety check and turn speakers on)"
+                    )
+                consent_upgrade = True
         rec.update(protection_units=",".join(units), compile_refusals=0, provenance="own-macos")
         rec.update(bundle_digest=ident["digest"], macos_build=ident.get("macos_build") or "-", aid=ident.get("aid", "-"),
                    source=ident.get("source", src), compiler=f"{ident.get('reader')}:{sha256_file(cli)[:16]}")
@@ -975,7 +984,10 @@ def run_speakers(args, p):
         # provenance. Only root reads them (the gate, provisioning, the self-check's generate);
         # a session reads speakerguardd.conf, graph_state and selfcheck.json instead.
         write_atomic(p.report, json.dumps(rec, indent=1) + "\n", mode=0o600)
-        write_atomic(p.bind, "".join(f"{k}={rec[k]}\n" for k in ["result", *BIND_KEYS]), mode=0o600)
+        bind_lines = [f"{k}={rec[k]}\n" for k in ["result", *BIND_KEYS]]
+        if rec["result"] == "pass" and consent_upgrade:
+            bind_lines.append("consent=upgrade\n")
+        write_atomic(p.bind, "".join(bind_lines), mode=0o600)
     except OSError as e:
         log(f"writing the record: {e}")
         return 1
@@ -2264,9 +2276,12 @@ def start_notice():
     try:
         if not regular(pwd.getpwuid(os.getuid()), uid_range()):
             return  # a login screen or the first-run wizard
-        subprocess.run(["systemd-run", "--user", "--quiet", "--collect", "--no-block", "--unit=speakerguardd-notice",
-                        os.path.join(HERE, "speakerguardd-session"), "notice"],
-                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+        cmd = ["systemd-run", "--user", "--quiet", "--collect", "--no-block", "--unit=speakerguardd-notice"]
+        busctl = shutil.which("busctl")
+        if busctl:
+            cmd.append(f"--setenv=SGV2_BUSCTL={busctl}")
+        cmd.extend([os.path.join(HERE, "speakerguardd-session"), "notice"])
+        subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
     except (KeyError, OSError, subprocess.TimeoutExpired) as e:
         log(f"cannot start the speaker notice: {e}")
 
@@ -3166,6 +3181,8 @@ def main():
     ap.add_argument("--timeout", type=float, default=PREPARING_WAIT_S, help="wait-ready: max seconds to wait for first-boot speaker setup")
     ap.add_argument("--bundle", help="the tuning source (default: the installer's bundle)")
     ap.add_argument("--force", action="store_true", help="compile even if the blob is bound")
+    ap.add_argument("--allow-unlisted", action="store_true",
+                    help="run: permit a speaker not in playback_rows or boot_allow_aids (explicit user consent or dry run)")
     ap.add_argument("--unit", default="speakerguardd.service", help="the supervisor's unit (seat, sleep, wake)")
     ap.add_argument("--upgrade-unit", default=UPGRADE_UNIT, help="seat: the boot upgrade unit to retry when waiting for a seat user")
     ap.add_argument("--seat-pending", default=SEAT_PENDING, help="seat: marker written by aurora-speaker-upgrade while waiting for seat0")

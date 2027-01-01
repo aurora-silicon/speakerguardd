@@ -1483,29 +1483,28 @@ class FirstBootNoSeatRetry(unittest.TestCase):
         self.assertIsNone(res_active["desktop_notice"])
         self.assertIsNone(res_active["notice"])
 
-    def test_v2_only_floor_notice_suppressed_while_v2_activating_or_queued(self):
+    def test_v2_only_floor_notice_waits_for_v2_and_closes_races(self):
+        import contextlib
         import subprocess
         import tempfile
         import types
         from unittest import mock
         from aurora_speaker_upgrade import upgrade as up
 
+        # 1. v2_activating() job-type classification (incl. reload-or-start).
         cases = [
-            # (label, show_stdout, list_jobs_stdout, want_suppressed)
             ("activating", "ActiveState=activating\nJob=101\n", "", True),
             ("reloading", "ActiveState=reloading\nJob=\n", "", True),
             ("queued-start", "ActiveState=inactive\nJob=202\n", "202 speakerguardd-v2.service start waiting\n", True),
             ("queued-restart", "ActiveState=inactive\nJob=203\n", "203 speakerguardd-v2.service restart waiting\n", True),
+            ("queued-reload-or-start", "ActiveState=inactive\nJob=205\n", "205 speakerguardd-v2.service reload-or-start waiting\n", True),
             ("queued-stop", "ActiveState=inactive\nJob=204\n", "204 speakerguardd-v2.service stop waiting\n", False),
             ("inactive-no-job", "ActiveState=inactive\nJob=\n", "", False),
             ("failed-no-job", "ActiveState=failed\nJob=\n", "", False),
         ]
-        for label, show_out, jobs_out, suppressed in cases:
-            with self.subTest(label=label), tempfile.TemporaryDirectory() as d:
-                motd = os.path.join(d, "motd")
-                desktop = os.path.join(d, "desktop")
-
-                def fake_systemctl(*args):
+        for label, show_out, jobs_out, activating in cases:
+            with self.subTest(activating_case=label):
+                def fake_sc(*args):
                     if args[:2] == ("is-active", "-q"):
                         return subprocess.CompletedProcess(args, 3, "", "")
                     if args[:1] == ("show",):
@@ -1514,15 +1513,105 @@ class FirstBootNoSeatRetry(unittest.TestCase):
                         return subprocess.CompletedProcess(args, 0, jobs_out, "")
                     return subprocess.CompletedProcess(args, 1, "", "")
 
-                a = types.SimpleNamespace(at_boot=True, notice=motd, desktop_notice=desktop)
                 with mock.patch.object(up, "v2_unit", return_value="speakerguardd-v2.service"), \
-                        mock.patch.object(up, "systemctl", side_effect=fake_systemctl):
-                    # Strict default (manual `sudo aurora-speaker-upgrade`) still requires ActiveState=active.
+                        mock.patch.object(up, "systemctl", side_effect=fake_sc):
                     self.assertFalse(up.v2_owns_speakers("v2-only", None))
-                    self.assertEqual(up.v2_owns_speakers("v2-only", None, include_activating=True), suppressed)
-                    up.floor_notice(a, "v2-only", "why", "next", desktop="One plain sentence.", always=True)
-                self.assertEqual(os.path.exists(motd), not suppressed)
-                self.assertEqual(os.path.exists(desktop), not suppressed)
+                    self.assertEqual(up.v2_activating("speakerguardd-v2.service"), activating)
+
+        # 2. floor_notice() waits while v2 is queued/activating:
+        #    - queued -> refused/inactive => notice MUST be written
+        #    - queued -> active => NO notice written
+        #    - queued -> timeout limit reached => notice MUST be written
+        for label, transitions, want_notice in (
+            ("queued-then-refused", [("queued", 3), ("activating", 2), ("inactive", 1)], True),
+            ("queued-then-active", [("queued", 3), ("activating", 2), ("active", 1)], False),
+            ("queued-reload-or-start-then-active", [("reload-or-start", 2), ("active", 1)], False),
+            ("queued-timeout-limit", [("queued", 20)], True),
+        ):
+            with self.subTest(wait_case=label), tempfile.TemporaryDirectory() as d:
+                motd = os.path.join(d, "motd")
+                desktop = os.path.join(d, "desktop")
+                plock = os.path.join(d, "prepare.lock")
+                now = [0.0]
+                seq = [st for st, n in transitions for _ in range(n)]
+
+                def cur_state():
+                    idx = min(int(now[0]), len(seq) - 1)
+                    return seq[idx]
+
+                def fake_sc(*args):
+                    st = cur_state()
+                    if args[:2] == ("is-active", "-q"):
+                        return subprocess.CompletedProcess(args, 0 if st == "active" else 3, "", "")
+                    if args[:1] == ("show",):
+                        if st == "active":
+                            return subprocess.CompletedProcess(args, 0, "ActiveState=active\nJob=\n", "")
+                        if st == "activating":
+                            return subprocess.CompletedProcess(args, 0, "ActiveState=activating\nJob=101\n", "")
+                        if st in ("queued", "reload-or-start"):
+                            return subprocess.CompletedProcess(args, 0, "ActiveState=inactive\nJob=202\n", "")
+                        return subprocess.CompletedProcess(args, 0, "ActiveState=inactive\nJob=\n", "")
+                    if args[:1] == ("list-jobs",):
+                        if st == "queued":
+                            return subprocess.CompletedProcess(args, 0, "202 speakerguardd-v2.service start waiting\n", "")
+                        if st == "reload-or-start":
+                            return subprocess.CompletedProcess(args, 0, "202 speakerguardd-v2.service reload-or-start waiting\n", "")
+                        return subprocess.CompletedProcess(args, 0, "", "")
+                    return subprocess.CompletedProcess(args, 1, "", "")
+
+                a = types.SimpleNamespace(at_boot=True, notice=motd, desktop_notice=desktop, prepare_lock=plock)
+                with mock.patch.object(up, "v2_unit", return_value="speakerguardd-v2.service"), \
+                        mock.patch.object(up, "systemctl", side_effect=fake_sc):
+                    up.floor_notice(
+                        a, "v2-only", "why", "next", desktop="One plain sentence.", always=True,
+                        wait_s=10.0, poll_s=1.0, sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0],
+                    )
+                self.assertEqual(os.path.exists(motd), want_notice)
+                self.assertEqual(os.path.exists(desktop), want_notice)
+
+        # 3. Race (check-false, activate, write): v2 becomes active while floor_notice
+        #    acquires _notice_lock after its pre-lock check returned False => no stale notice.
+        with tempfile.TemporaryDirectory() as d:
+            motd = os.path.join(d, "motd")
+            desktop = os.path.join(d, "desktop")
+            plock = os.path.join(d, "prepare.lock")
+            active = [False]
+            a = types.SimpleNamespace(at_boot=True, notice=motd, desktop_notice=desktop, prepare_lock=plock)
+
+            @contextlib.contextmanager
+            def racing_lock(_a):
+                # Simulates speakerguardd-provision activate + v2 start landing between check and lock.
+                active[0] = True
+                yield
+
+            with mock.patch.object(up, "v2_owns_speakers", side_effect=lambda *_, **__: active[0]), \
+                    mock.patch.object(up, "v2_activating", return_value=False), \
+                    mock.patch.object(up, "_notice_lock", side_effect=racing_lock):
+                up.floor_notice(a, "v2-only", "why", "next", desktop="One plain sentence.", always=True)
+            self.assertFalse(os.path.exists(motd))
+            self.assertFalse(os.path.exists(desktop))
+
+    def test_provision_passes_allow_unlisted_only_on_manual_run(self):
+        import subprocess
+        import types
+        from unittest import mock
+        from aurora_speaker_upgrade import upgrade as up
+
+        seen = []
+
+        def fake_run(argv, **kw):
+            if argv[1:] == ["--help"]:
+                return subprocess.CompletedProcess(argv, 0, "usage: --allow-unlisted\n", "")
+            seen.append(argv)
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        with mock.patch.object(up, "tool", return_value="/usr/libexec/speakerguardd/speakerguardd-provision"), \
+                mock.patch.object(up, "run", side_effect=fake_run), \
+                mock.patch.object(up, "run_v2", side_effect=fake_run):
+            up.provision(None, types.SimpleNamespace(at_boot=True, force=False))
+            up.provision(None, types.SimpleNamespace(at_boot=False, force=False))
+        self.assertNotIn("--allow-unlisted", seen[0])
+        self.assertIn("--allow-unlisted", seen[1])
 
     def test_desktop_reason_all_cases_are_one_plain_sentence(self):
         from aurora_speaker_upgrade import upgrade as up

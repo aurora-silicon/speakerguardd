@@ -2151,6 +2151,14 @@ class Notice(unittest.TestCase):
         self.assertEqual(self.calls, [])
         self.assertFalse(os.path.exists(self.done))
 
+    def test_uses_sgv2_busctl_full_path_when_provided(self):
+        from unittest import mock
+        self.write()
+        with mock.patch.dict(os.environ, {"SGV2_BUSCTL": "/nix/store/systemd-257/bin/busctl"}):
+            self.run_notice()
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.calls[0][0], "/nix/store/systemd-257/bin/busctl")
+
 
 class MicJackFollow(unittest.TestCase):
     """The built-in microphone's watcher (speakerguardd-session mic): the

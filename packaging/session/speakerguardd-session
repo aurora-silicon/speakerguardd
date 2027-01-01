@@ -1829,10 +1829,11 @@ class DesktopMessage:
     """Shows a status file's text as a desktop notification, once per unique
     message. Retries while the desktop notification daemon starts up."""
 
-    def __init__(self, path, popen=subprocess.Popen, title=NOTICE_TITLE):
+    def __init__(self, path, popen=subprocess.Popen, title=NOTICE_TITLE, busctl=None):
         self.path = path
         self.popen = popen
         self.title = title
+        self.busctl = busctl or os.environ.get("SGV2_BUSCTL") or "busctl"
         self.shown = set()
         self.proc = None
         self.why = None
@@ -1841,7 +1842,7 @@ class DesktopMessage:
 
     def argv(self):
         return [
-            "busctl", "--user", "--timeout=5", "--", "call", "org.freedesktop.Notifications",
+            self.busctl, "--user", "--timeout=5", "--", "call", "org.freedesktop.Notifications",
             "/org/freedesktop/Notifications", "org.freedesktop.Notifications", "Notify", "susssasa{sv}i",
             "speakerguardd", "0", "audio-speakers", self.title,
             self.why, "0", "1", "urgency", "y", "2", "-1",
@@ -1880,13 +1881,14 @@ class DesktopMessage:
             self.shown.add(why)
 
 
-def notice_main(path=NOTICE_PATH, done=None, popen=subprocess.Popen, sleep=time.sleep, clock=time.monotonic):
+def notice_main(path=NOTICE_PATH, done=None, popen=subprocess.Popen, sleep=time.sleep, clock=time.monotonic,
+                busctl=None):
     """`notice` (started by speakerguardd-provision graph-user): show the
     upgrade's text in this login, once. The boot unit can write it after the
     login, and the desktop can come up later still, so look for both for
     NOTICE_TRIES * NOTICE_RETRY_S."""
     done = done or f"/run/user/{os.getuid()}/speakerguardd-notice"
-    message = DesktopMessage(path, popen=popen, title=NOTICE_TITLE)
+    message = DesktopMessage(path, popen=popen, title=NOTICE_TITLE, busctl=busctl)
     end = clock() + NOTICE_TRIES * NOTICE_RETRY_S
     while not os.path.exists(done) and clock() < end:
         message.step(clock())
