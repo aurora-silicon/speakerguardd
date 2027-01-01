@@ -3537,9 +3537,11 @@ class Gate(Base):
         released = "warning[lsid-static-release] compile: the LSID estimator is not run"
         # Keyed by the speaker identity the bundle names, not the board: the
         # same board compiles for a proven speaker and fails for one without
-        # rows. A graph without LSID needs no row for provisioning (AID21).
+        # rows (AID99 is no real speaker). A graph without LSID needs no row for
+        # provisioning (AID21).
         for aid, lsid, ok in (("AID37", True, True), ("AID42", True, True), ("AID49", True, True),
-                              ("AID50", True, False), ("AID44", True, True), ("AID21", False, True)):
+                              ("AID50", True, True), ("AID99", True, False), ("AID44", True, True),
+                              ("AID21", False, True)):
             with self.subTest(aid=aid):
                 self.board("j713")
                 self.ctl({"board": "j713", "unit": "lsm2", "lsid": lsid, "aid": aid, "warnings": [released] if lsid else []})
@@ -3604,7 +3606,7 @@ class Gate(Base):
         self.assertEqual(g["units_at_parity"], ["spp3", "lsm2", "atsp", "lsid"])
         self.assertNotIn("qualified", g)
         self.assertNotIn("require_qualified_board", g)
-        self.assertEqual(g["denied_boards"], [])
+        self.assertEqual(g["denied_boards"], ["k116c"])
         self.assertEqual(g["board_overrides"], {})
         self.assertEqual(g["voicing_pre"], {"j316s": True, "j413": True, "j616s": True, "j700": True})
         self.assertFalse(os.path.exists(os.path.join(HERE, "machines.json")))
@@ -3620,14 +3622,14 @@ class Gate(Base):
                 self.assertLessEqual(set(r["covers"]), set(g["playback_covers"]), aid)
             self.assertTrue(gen.playback_rows(aid, g), aid)
         # AID12 (J473, atsp), AID21 (J615, spp3), AID37 (J713, LSID),
-        # AID42 (J813, LSID) and AID49 (K114s, LSID) have their
-        # loud/thermal-ramp rows; AID50 has none yet.
+        # AID42 (J813, LSID), AID49 (K114s, LSID) and AID50 (K116s, LSID)
+        # have their loud/thermal-ramp rows.
         self.assertIn("AID12", g["playback_rows"])
         self.assertIn("AID21", g["playback_rows"])
         self.assertIn("AID37", g["playback_rows"])
         self.assertIn("AID42", g["playback_rows"])
         self.assertIn("AID49", g["playback_rows"])
-        self.assertNotIn("AID50", g["playback_rows"])
+        self.assertIn("AID50", g["playback_rows"])
 
 
 JACK = b"apple,j616-macaudio-jack\0apple,macaudio\0"

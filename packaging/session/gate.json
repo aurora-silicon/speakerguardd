@@ -26,7 +26,7 @@
     "atsp",
     "lsid"
   ],
-  "_playback_rows_doc": "Protected playback rows on record, by the tuning bundle's speaker identity (AID<n>, as identify names it). A row is sound played through speakerguardd v2's protection on that speaker and measured with V/I sense and the Mac's own microphone. covers: 'loud-step' = a step to full volume (slider 1.0); 'thermal-ramp' = a sustained hold long enough for the thermal model to climb (minutes), with the protection's temperatures and gain recorded. A speaker is proven when its rows (each with evidence) cover playback_covers; a silent self-check pass is not a playback row. Two users: provisioning refuses a graph with a protection type in units_need_playback_rows on a speaker that is not proven (LSID's static release, which runs the J713/J813/K114/K116 tunings open loop on their LSM2 model, so unproven speakers like AID50 stay muted until rows exist), and aurora-speaker-upgrade's boot unit switches no unproven speaker to v2 (by hand, `run` still can). A speaker with no rows (AID50) is not proven. Add a row only with its evidence.",
+  "_playback_rows_doc": "Protected playback rows on record, by the tuning bundle's speaker identity (AID<n>, as identify names it). A row is sound played through speakerguardd v2's protection on that speaker and measured with V/I sense and the Mac's own microphone. covers: 'loud-step' = a step to full volume (slider 1.0); 'thermal-ramp' = a sustained hold long enough for the thermal model to climb (minutes), with the protection's temperatures and gain recorded. A speaker is proven when its rows (each with evidence) cover playback_covers; a silent self-check pass is not a playback row. Two users: provisioning refuses a graph with a protection type in units_need_playback_rows on a speaker that is not proven (LSID's static release, which runs the J713/J813/K114/K116 tunings open loop on their LSM2 model, so an unproven speaker stays muted until rows exist), and aurora-speaker-upgrade's boot unit switches no unproven speaker to v2 (by hand, `run` still can). A speaker with no rows is not proven. Add a row only with its evidence.",
   "playback_covers": [
     "loud-step",
     "thermal-ramp"
@@ -238,8 +238,22 @@
         ],
         "evidence": "k114s ladder 2026-12-08 14:39 UTC: 39,720 engine records (512-frame quantum), lost=0, health_or=0x0, 0 xruns on sgv2.voicing.k114.out (2.0 ms, B/Q 0.19) and sgv2.protect.k114.out (1.5 ms, B/Q 0.14), 0 amp/TDM/DART faults (0,0,0 across all 6 sn012776 amps before/during/after), 0 SELinux AVC denials (Enforcing); woofer open-loop coil max 130.21 / 129.68 / 130.21 / 129.68 C (tmg 94.75 / 94.29 / 94.75 / 94.29 C, modeled power max 1.576 / 1.561 / 1.576 / 1.561 W), tweeter open-loop coil max 80.69 / 80.78 C (tmg 61.65 / 61.65 C, modeled power max 0.367 / 0.366 W), LSM2 thermal limiter engaged at ~120.0 C (t=205.8 s) holding -0.857 dB max across all 6 channels; built-in mic RMS -28.36 / -16.54 / -6.40 dBFS at 0.3 / 0.6 / 1.0 (-6.92 dBFS post-kill); kill -9 at 270.5 s withdrew protection in 0.026 s (owner gone), restored saved thermal state (1 s ago; woofer coils 123.2/121.2 -> 116.5/114.5 C), and re-granted lease in 1.390 s (0 starts refused); idle released cleanly to Speaker Protection=0, 0 failed units"
       }
+    ],
+    "AID50": [
+      {
+        "date": "2027-01-01",
+        "board": "k116s",
+        "what": "slider 0.3 / 0.6 / 1.0 ladder for 60 / 60 / 300 s (-8.1 dBFS RMS stereo pink noise) through sgv2.voicing.k116 -> 6ch-vi (lsm2 static release), built-in mic capture (sgv2.mic.k116) over the whole run, supervisor kill -9 at 270.0 s (+150 s of 1.0 hold); speakerguardd-v2 1.0.0alpha.2-48 (2be6c183) on 7.4.0-aurora27 (macOS 27.2 26B8125 AID50 tuning via aurora-speaker-upgrade 0.1-0.63)",
+        "covers": [
+          "loud-step",
+          "thermal-ramp"
+        ],
+        "evidence": "k116s ladder 2027-01-01 00:04 UTC (speakerguardd#534): 39,278 engine records (512-frame quantum), lost=0, gaps=0, health_or=0x0, 0 xruns on sgv2.voicing.k116.out (0.20-3.2 ms, B/Q 0.02-0.30) and sgv2.protect.k116.out (130-520 us, B/Q 0.01-0.05), 0 amp faults (0,0,0 across all 6 amps before/during/after, 812 in-run checks); woofer open-loop coil max 123.16 / 122.79 / 123.16 / 122.79 C (tmg 91.33 / 91.42 / 91.33 / 91.42 C, modeled power max 1.605 / 1.595 / 1.605 / 1.595 W), tweeter open-loop coil max 75.81 / 76.12 C (tmg 61.18 / 61.32 C, modeled power max 0.287 / 0.291 W), LSM2 thermal limiter engaged at 120.0 C (t=306.9 s) holding -0.47 dB max across all 6 channels; built-in mic RMS -43.2 / -32.1 / -22.0 dBFS at 0.3 / 0.6 / 1.0 (-21.8 dBFS pre-kill, -22.2 dBFS post-kill) with the mic source at -7.0 dB; kill -9 at 270.0 s withdrew protection in 0.014 s (owner gone), restored saved thermal state (0 s ago), enabled 12/12 V/I sense switches, and re-granted lease in 0.843 s; idle released cleanly to Speaker Protection=0 and Speaker Volume=0 on all 6 amps, 0 kernel audio/TDM/DART errors, 0 failed units"
+      }
     ]
   },
-  "denied_boards": [],
+  "denied_boards": [
+    "k116c"
+  ],
   "board_overrides": {}
 }
