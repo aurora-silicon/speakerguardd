@@ -294,16 +294,26 @@ class LeaseInterface(unittest.TestCase):
     def test_active_trial_requires_held_upgrade_lock(self):
         import fcntl
         bid = sgsc.wiring.boot_id()
+        pid = os.getpid()
+        st = sgsc.wiring.proc_start_time(pid)
+        self.assertIsNotNone(st)
         with open(self.trial, "w") as f:
-            f.write(f"interface=v2\nboard=j416s\nunit={self.unit}\nboot_id={bid}\n")
+            f.write(f"interface=v2\nboard=j416s\nunit={self.unit}\nboot_id={bid}\npid={pid}\nstart_time={st}\n")
         # No lock held (e.g. upgrade process killed with SIGKILL) -> refused.
         with self.assertRaises(sgsc.wiring.Refused):
             sgsc.lease_interface(0, dt=self.dt, state=self.state)
         self.assertEqual(self.sets, [])
-        # With exclusive flock held -> admitted.
+        # With exclusive flock held by this exact pid+start_time -> admitted.
         fd = os.open(self.lock, os.O_RDWR | os.O_CREAT, 0o600)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
+            # Wrong start_time must still refuse even while lock is held.
+            with open(self.trial, "w") as f:
+                f.write(f"interface=v2\nboard=j416s\nunit={self.unit}\nboot_id={bid}\npid={pid}\nstart_time=99999999999\n")
+            with self.assertRaises(sgsc.wiring.Refused):
+                sgsc.lease_interface(0, dt=self.dt, state=self.state)
+            with open(self.trial, "w") as f:
+                f.write(f"interface=v2\nboard=j416s\nunit={self.unit}\nboot_id={bid}\npid={pid}\nstart_time={st}\n")
             self.assertEqual(sgsc.lease_interface(0, dt=self.dt, state=self.state), "dual")
             self.assertEqual(self.sets, ["Speaker Protection"])
         finally:

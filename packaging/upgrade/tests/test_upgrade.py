@@ -341,7 +341,9 @@ class DualKernelRun(unittest.TestCase):
     def test_order_and_setting(self):
         calls, rc, iface = self.dual_run()
         self.assertEqual(rc, "ok")
-        self.assertEqual(iface, f"v2\nboard=j316s\nunit={'u' * 64}\n")
+        self.assertIsNotNone(iface)
+        self.assertTrue(iface.startswith(f"v2\nboard=j316s\nunit={'u' * 64}\nbundle="), iface)
+        self.assertTrue(iface.strip().endswith("/store/bundles/dg"), iface)
         names = self.names(calls)
         i = names.index
         # the session stops before the lease and starts on the new graph before verify
@@ -364,7 +366,10 @@ class DualKernelRun(unittest.TestCase):
 
     def test_without_a_user_session_a_running_v2_is_enough(self):
         calls, rc, iface = self.dual_run(granted=False, pilots=False)
-        self.assertEqual((rc, iface), ("ok", f"v2\nboard=j316s\nunit={'u' * 64}\n"))
+        self.assertEqual(rc, "ok")
+        self.assertIsNotNone(iface)
+        self.assertTrue(iface.startswith(f"v2\nboard=j316s\nunit={'u' * 64}\nbundle="), iface)
+        self.assertTrue(iface.strip().endswith("/store/bundles/dg"), iface)
         self.assertNotIn(("wait_v2", True), calls)
 
     def test_a_running_v2_that_fails_goes_back_to_the_floor(self):
@@ -699,7 +704,9 @@ class V2OnlyKernelRun(unittest.TestCase):
     def test_first_try_runs_selfcheck_activates_graph_and_verifies(self):
         calls, rc, exc, switched, pconf_text = self.v2_only_run(check_rc=1)
         self.assertEqual((rc, exc, switched), ("ok", None, True))
-        self.assertIsNotNone(pconf_text)
+        # Tuning path is committed atomically inside store.interface, never
+        # mutating /etc/speakerguardd/provision.conf.
+        self.assertIsNone(pconf_text)
         names = self.names(calls)
         i = names.index
         self.assertNotIn("older_stop", names)
@@ -3275,12 +3282,10 @@ class TrialCrashAndBindingSafety(unittest.TestCase):
     and rejection of interface=v2 copied from another Mac."""
 
     WRITE_POINTS = (
-        "put_bundle",
-        "save_trial_state",
-        "provision_conf",
+        "ensure_bundle",
+        "write_trial",
         "provision_run",
         "selfcheck_before",
-        "write_trial",
         "restart_v2",
         "selfcheck_live",
     )
@@ -3374,26 +3379,14 @@ class TrialCrashAndBindingSafety(unittest.TestCase):
                 "    'aid': f\"AID{cfg['aid']}\", 'macos_build': '26B123',\n"
                 "}).encode()}\n"
                 "prov_meta = {'source': 'ipsw', 'macos_build': '26B123', 'aid': f\"AID{cfg['aid']}\"}\n"
-                "orig_put = up.Store.put_bundle\n"
-                "def wrap_put(self, b):\n"
-                "    r = orig_put(self, b)\n"
-                "    pause_if('put_bundle')\n"
-                "    return r\n"
-                "orig_save = up.Store.save\n"
-                "def wrap_save(self, st):\n"
-                "    r = orig_save(self, st)\n"
-                "    if st.get('trial_pending'):\n"
-                "        pause_if('save_trial_state')\n"
-                "    return r\n"
-                "orig_write_file = up.write_file\n"
-                "def wrap_write_file(path, text, mode=0o644):\n"
-                "    r = orig_write_file(path, text, mode)\n"
-                "    if path == prov_conf:\n"
-                "        pause_if('provision_conf')\n"
+                "orig_ensure = up.Store.ensure_bundle\n"
+                "def wrap_ensure(self, b):\n"
+                "    r = orig_ensure(self, b)\n"
+                "    pause_if('ensure_bundle')\n"
                 "    return r\n"
                 "orig_write_trial = up.write_trial\n"
-                "def wrap_write_trial(a, b, u):\n"
-                "    r = orig_write_trial(a, b, u)\n"
+                "def wrap_write_trial(a, b, u, bundle_path=None):\n"
+                "    r = orig_write_trial(a, b, u, bundle_path=bundle_path)\n"
                 "    pause_if('write_trial')\n"
                 "    return r\n"
                 "def fake_provision(store, a):\n"
@@ -3449,9 +3442,7 @@ class TrialCrashAndBindingSafety(unittest.TestCase):
                 "    mock.patch.object(up, 'PROVISION_CONF', prov_conf),\n"
                 "    mock.patch.object(up, 'V2_CONF', v2_conf),\n"
                 "    mock.patch.object(up.collect, 'Identity', FakeId),\n"
-                "    mock.patch.object(up.Store, 'put_bundle', wrap_put),\n"
-                "    mock.patch.object(up.Store, 'save', wrap_save),\n"
-                "    mock.patch.object(up, 'write_file', wrap_write_file),\n"
+                "    mock.patch.object(up.Store, 'ensure_bundle', wrap_ensure),\n"
                 "    mock.patch.object(up, 'write_trial', wrap_write_trial),\n"
                 "    mock.patch.object(up, 'wait_interface_mode', lambda w: (cfg['mode'], '0')),\n"
                 "    mock.patch.object(up, 'interface_mode', lambda: (cfg['mode'], '0')),\n"
@@ -3631,12 +3622,12 @@ class TrialCrashAndBindingSafety(unittest.TestCase):
                     self.assertEqual(rc, up.EXIT_OK)
                     self.assertFalse(os.path.exists(iface_path))
                     self.assertFalse(os.path.exists(trial_path))
-                    self.assertFalse(os.path.exists(prov_conf), f"provision.conf not rolled back after {stop_at}")
+                    self.assertFalse(os.path.exists(prov_conf), f"provision.conf must never be touched ({stop_at})")
                     st = up.Store(store_dir).state()
                     self.assertFalse(st.get("switched"))
                     self.assertNotIn("trial_pending", st)
-                    if stop_at in ("save_trial_state", "provision_conf", "provision_run",
-                                   "selfcheck_before", "write_trial", "restart_v2", "selfcheck_live"):
+                    if stop_at in ("write_trial", "provision_run", "selfcheck_before",
+                                   "restart_v2", "selfcheck_live"):
                         self.assertTrue(stopped_v2, f"v2 not stopped on cleanup after {stop_at}")
                         self.assertTrue(deactivated, f"graph not deactivated on cleanup after {stop_at}")
                     if has_session:
@@ -3648,8 +3639,9 @@ class TrialCrashAndBindingSafety(unittest.TestCase):
     def test_sigkill_during_trial_preserves_already_verified_macs(self):
         """Requirement (3): a Mac that was already verified working before
         (either pre-existing v2-only AID36 without interface=v2, or a dual Mac
-        with legacy bare 'v2\\n' or bound interface=v2) stays on even when a
-        re-run trial is killed with SIGKILL at any write point."""
+        with legacy bare 'v2\\n' or bound interface=v2) stays on with its old
+        tuning untouched even when a re-run trial is killed with SIGKILL at
+        any write point."""
         import hashlib
         import json
         import tempfile
@@ -3663,7 +3655,7 @@ class TrialCrashAndBindingSafety(unittest.TestCase):
         # (a) Pre-existing v2-only J773g (AID36, upgraded from aada1a35, no interface=v2)
         serial_a = "C02EXISTJ773G"
         unit_a = hashlib.sha256(b"aurora-speaker-unit-v1\0" + serial_a.encode()).hexdigest()
-        for stop_at in ("save_trial_state", "provision_conf", "write_trial", "selfcheck_live"):
+        for stop_at in ("ensure_bundle", "write_trial", "selfcheck_live"):
             with self.subTest(kind="pre-existing-v2only", stop_at=stop_at), tempfile.TemporaryDirectory() as root:
                 state_v2 = os.path.join(root, "var_lib_sgv2")
                 os.makedirs(state_v2, exist_ok=True)
@@ -3695,8 +3687,9 @@ class TrialCrashAndBindingSafety(unittest.TestCase):
                     root, board="j773g", aid=36, mode="v2-only",
                     serial=serial_a, unit_id=unit_a, stop_at=stop_at, force=True,
                 )
-                # existing-v2.bind was persisted BEFORE any mutation, so gate stays GREEN!
+                # existing-v2.bind was persisted BEFORE any mutation, provision.conf untouched!
                 self.assertTrue(os.path.exists(os.path.join(state_v2, "existing-v2.bind")))
+                self.assertFalse(os.path.exists(os.path.join(root, "etc", "provision.conf")))
                 if has_session:
                     dt = self._make_fake_dt(root, "j773g", serial_a)
                     g = self._gate_decide(
@@ -3709,7 +3702,7 @@ class TrialCrashAndBindingSafety(unittest.TestCase):
                     self.assertTrue(g["prepare"][0], g["prepare"])
                     self.assertTrue(g["v2"][0], g["v2"])
 
-                # Next boot cleans up unfinished trial, restores provision.conf, and keeps Mac ON.
+                # Next run in same boot cleans stale trial and restarts v2 onto installer tuning.
                 class FakeId:
                     board, acoustic, unit = "j773g", 36, unit_a
                     def __init__(self, adt=None): pass
@@ -3729,7 +3722,7 @@ class TrialCrashAndBindingSafety(unittest.TestCase):
                 def fake_sc(*args):
                     if args[:2] == ("restart", "speakerguardd-v2.service"):
                         restarted.append(args)
-                    return types.SimpleNamespace(returncode=1 if args[:1] == ("is-active",) else 0, stdout="", stderr="")
+                    return types.SimpleNamespace(returncode=0, stdout="", stderr="")
                 with mock.patch.object(up, "STATE_V2", state_v2), \
                         mock.patch.object(up, "PROVISION_CONF", prov_conf), \
                         mock.patch.object(up.collect, "Identity", FakeId), \
@@ -3744,12 +3737,13 @@ class TrialCrashAndBindingSafety(unittest.TestCase):
                     up._cmd_run(a)
                 self.assertFalse(os.path.exists(trial_path))
                 self.assertFalse(os.path.exists(prov_conf))
-                self.assertTrue(restarted)
+                if stop_at in ("write_trial", "selfcheck_live"):
+                    self.assertTrue(restarted)
 
-        # (b) Previously-switched dual J416s (AID15, legacy bare 'v2\n' upgraded on start)
+        # (b) Previously-switched dual J416s (AID15, legacy bare 'v2\n' untouched before commit)
         serial_b = "C02EXISTJ416S"
         unit_b = hashlib.sha256(b"aurora-speaker-unit-v1\0" + serial_b.encode()).hexdigest()
-        for stop_at in ("save_trial_state", "write_trial", "selfcheck_live"):
+        for stop_at in ("ensure_bundle", "write_trial", "selfcheck_live"):
             with self.subTest(kind="pre-switched-dual", stop_at=stop_at), tempfile.TemporaryDirectory() as root:
                 store_dir = os.path.join(root, "store")
                 state_v2 = os.path.join(root, "var_lib_sgv2")
@@ -3760,8 +3754,12 @@ class TrialCrashAndBindingSafety(unittest.TestCase):
                 orig_conf = f"SGV2_BUNDLE={os.path.join(store_dir, 'bundle')}\n"
                 with open(prov_conf, "w") as cf:
                     cf.write(orig_conf)
-                with open(os.path.join(store_dir, "bundle", "manifest.json"), "w") as mf:
-                    json.dump({"board": "j416s", "unit_id": unit_b, "aid": "AID15", "macos_build": "26B123"}, mf)
+                old_manifest_bytes = json.dumps(
+                    {"board": "j416s", "unit_id": unit_b, "aid": "AID15", "macos_build": "26B100-OLD"}
+                ).encode()
+                with open(os.path.join(store_dir, "bundle", "manifest.json"), "wb") as mf:
+                    mf.write(old_manifest_bytes)
+                old_sha = hashlib.sha256(old_manifest_bytes).hexdigest()
                 with open(os.path.join(store_dir, "state.json"), "w") as sf:
                     json.dump({"switched": True, "source": "ipsw"}, sf)
                 with open(os.path.join(store_dir, "interface"), "w") as inf:
@@ -3772,7 +3770,7 @@ class TrialCrashAndBindingSafety(unittest.TestCase):
                 digest = hashlib.sha256(b"SGV2BLOB").hexdigest()
                 prec = {
                     "version": 2, "result": "pass", "board": "j416s", "unit": unit_b,
-                    "kernel": os.uname().release, "bundle_digest": "bd", "macos_build": "26B123",
+                    "kernel": os.uname().release, "bundle_digest": "bd", "macos_build": "26B100-OLD",
                     "speaker_id": "-", "compiler": "c:1", "source": os.path.join(store_dir, "bundle"),
                     "params_sha256": digest, "voicing_pre": "false", "protection_units": "spp3",
                     "compile_refusals": 0, "provenance": "own-macos",
@@ -3795,9 +3793,11 @@ class TrialCrashAndBindingSafety(unittest.TestCase):
                     root, board="j416s", aid=15, mode="dual",
                     serial=serial_b, unit_id=unit_b, unit_kind="spp3", stop_at=stop_at, force=True,
                 )
-                # Verified interface MUST still exist (upgraded to bound format), and switched stays True!
-                iface_text = up.read_text(os.path.join(store_dir, "interface"))
-                self.assertEqual(iface_text, f"v2\nboard=j416s\nunit={unit_b}\n")
+                # Old interface, old bundle bytes, old provision.conf, and switched=True are ALL UNTOUCHED!
+                self.assertEqual(up.read_text(os.path.join(store_dir, "interface")), "v2\n")
+                self.assertEqual(up.read_text(prov_conf), orig_conf)
+                with open(os.path.join(store_dir, "bundle", "manifest.json"), "rb") as mf:
+                    self.assertEqual(hashlib.sha256(mf.read()).hexdigest(), old_sha)
                 self.assertTrue(up.Store(store_dir).state().get("switched"))
                 if has_session:
                     dt = self._make_fake_dt(root, "j416s", serial_b)
@@ -3810,6 +3810,424 @@ class TrialCrashAndBindingSafety(unittest.TestCase):
                     )
                     self.assertTrue(g["prepare"][0], g["prepare"])
                     self.assertTrue(g["v2"][0], g["v2"])
+
+    def test_failed_live_check_on_working_mac_leaves_old_tuning_bytes_unchanged(self):
+        """ORCH5-DEPUTY 22:10 / REVIEW10 blocker 1: on an already-switched Mac,
+        a failed live check leaves the old verified tuning directory byte-for-byte
+        unchanged (same SHA-256), provision.conf and store.interface untouched,
+        switched=True, and restarts v2 onto the old verified tuning."""
+        import hashlib
+        import json
+        import tempfile
+        import types
+        from unittest import mock
+        from aurora_speaker_upgrade import upgrade as up
+
+        has_session = os.path.isdir(self._session_dir())
+        wiring = self._load_session_module("sgv2_wiring_livefail", "wiring.py") if has_session else None
+        unit_id = "c" * 64
+        board = "j416s"
+        old_bundle = {
+            up.audio_tuning.MANIFEST: json.dumps({
+                "unit_id": unit_id, "board": board, "aid": "AID15", "macos_build": "OLD-26B100",
+            }).encode(),
+        }
+        new_bundle = {
+            up.audio_tuning.MANIFEST: json.dumps({
+                "unit_id": unit_id, "board": board, "aid": "AID15", "macos_build": "NEW-26B999",
+            }).encode(),
+        }
+        for kind in ("switched-legacy", "switched-bare", "switched-atomic"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as root:
+                store_dir = os.path.join(root, "store")
+                state_v2 = os.path.join(root, "sgv2")
+                prov_conf = os.path.join(root, "etc", "provision.conf")
+                os.makedirs(state_v2, exist_ok=True)
+                os.makedirs(os.path.dirname(prov_conf), exist_ok=True)
+                st = up.Store(store_dir)
+                st.ensure()
+                if kind == "switched-atomic":
+                    old_dir = st.ensure_bundle(old_bundle)
+                    up.write_interface(st.interface, board, unit_id, bundle_path=old_dir)
+                    st.save({"switched": True, "bundle": old_dir, "digest": up.digest(old_bundle)})
+                    orig_conf = None
+                else:
+                    st.put_bundle(old_bundle)
+                    old_dir = st.bundle
+                    st.save({"switched": True, "digest": up.digest(old_bundle)})
+                    orig_conf = up.provision_conf_with(None, st.bundle)
+                    up.write_file(prov_conf, orig_conf)
+                    up.write_atomic_root(
+                        st.interface,
+                        "v2\n" if kind == "switched-bare" else up.format_interface(board, unit_id),
+                    )
+                old_manifest_path = os.path.join(old_dir, up.audio_tuning.MANIFEST)
+                with open(old_manifest_path, "rb") as _f:
+                    old_sha_before = hashlib.sha256(_f.read()).hexdigest()
+                iface_before = up.read_text(st.interface)
+
+                class FakeId:
+                    def __init__(self, adt=None): pass
+                    def matches_dt(self): return True
+                FakeId.board, FakeId.unit, FakeId.acoustic = board, unit_id, 15
+
+                restarted = []
+                a = types.SimpleNamespace(
+                    store=store_dir, adt=None, at_boot=False, force=True, no_switch=False,
+                    ipsw=None, scratch=os.path.join(root, "scratch"), chosen="", installer_dirs=[],
+                    seat_pending=os.path.join(root, "run", "seat-pending"),
+                    trial_setting=os.path.join(root, "run", "trial"),
+                    prepare_lock=os.path.join(root, "run", "prepare.lock"),
+                    notice=os.path.join(root, "run", "motd"),
+                    desktop_notice=os.path.join(root, "run", "dn"),
+                )
+                def fake_sc(*args):
+                    if args[:2] == ("restart", "speakerguardd-v2.service"):
+                        restarted.append(args)
+                    return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+                with contextlib.ExitStack() as es:
+                    for k, v in dict(
+                        LOCK=os.path.join(root, "run", "lock"), STATE_V2=state_v2, PROVISION_CONF=prov_conf,
+                        wait_interface_mode=lambda w: ("dual", "0"), interface_mode=lambda: ("dual", "0"),
+                        card_identity=lambda c: "AppleTest", collect_key=lambda i, a: "ck",
+                        acquire_waiting=lambda i, a, w: (new_bundle, {"source": "ipsw", "macos_build": "NEW-26B999", "aid": "AID15"}),
+                        same_speaker_card=lambda *x: None, older_stop=lambda: None,
+                        session_stop=lambda: None, session_start=lambda: None, graph_deactivate=lambda: None,
+                        interface_set=lambda *x: None, seat0_session=lambda: ("1", "alice", "user"),
+                        seat0_host=lambda: "alice", provision=lambda store, a: None,
+                        selfcheck=lambda a, m, **k: True,
+                        selfcheck_live=mock.Mock(side_effect=up.Refused("live check failed")),
+                        systemctl=fake_sc, starts_at_boot=lambda u: True,
+                        v2_unit=lambda: "speakerguardd-v2.service", v2_log=lambda u: "",
+                        wait_v2=lambda p: True, say=lambda m: None,
+                    ).items():
+                        es.enter_context(mock.patch.object(up, k, v))
+                    es.enter_context(mock.patch.object(up.collect, "Identity", FakeId))
+                    with up.locked(), self.assertRaises(up.Refused):
+                        up._cmd_run(a)
+
+                # Old tuning bytes checksum is 100% UNCHANGED, interface/conf/state untouched, trial cleared!
+                with open(old_manifest_path, "rb") as _f:
+                    old_sha_after = hashlib.sha256(_f.read()).hexdigest()
+                self.assertEqual(old_sha_after, old_sha_before)
+                self.assertEqual(up.read_text(st.interface), iface_before)
+                self.assertEqual(up.read_text(prov_conf), orig_conf)
+                self.assertTrue(st.state().get("switched"))
+                self.assertFalse(os.path.exists(a.trial_setting))
+                self.assertGreaterEqual(len(restarted), 2)  # 1 for trial, 1 to reload OLD
+                if has_session:
+                    self.assertEqual(wiring.persistent_interface_setting(st.interface, board, unit_id, state_dir=state_v2), "v2")
+                    b_ovr = wiring.upgrade_bundle_override(st.interface, board, unit_id, state_dir=state_v2, allow_trial=False)
+                    if kind == "switched-atomic":
+                        self.assertEqual(b_ovr, old_dir)
+                    else:
+                        self.assertIsNone(b_ovr)
+
+    def test_kill_in_second_try_and_atomic_commit_across_every_rename(self):
+        """ORCH5-DEPUTY 22:10 / REVIEW10 blockers 1-3: real SIGKILL before and
+        after EVERY rename/replace/unlink (including the second attempt after
+        SeatMoved), checked with the real wiring resolver: NEVER NEW before
+        commit, NEVER MISSING, NEVER off on a working Mac, and atomic flip to
+        ON NEW at the single interface replace."""
+        import contextlib
+        import json
+        import shutil
+        import signal
+        import tempfile
+        import types
+        from unittest import mock
+        from aurora_speaker_upgrade import upgrade as up
+
+        if not os.path.isdir(self._session_dir()):
+            self.skipTest("session directory not present")
+        wiring = self._load_session_module("sgv2_wiring_atomic_kill", "wiring.py")
+        unit_id, board = "a" * 64, "j773g"
+        man = up.audio_tuning.MANIFEST
+
+        def mk_bundle(tag):
+            return {man: json.dumps({"unit_id": unit_id, "board": board, "aid": "AID36", "macos_build": tag}).encode()}
+
+        def next_boot_state(root):
+            shutil.rmtree(os.path.join(root, "run"), ignore_errors=True)
+            st = up.Store(os.path.join(root, "store"))
+            on = (
+                wiring.persistent_interface_setting(st.interface, board, unit_id, state_dir=os.path.join(root, "sgv2")) == "v2"
+                or wiring.prior_v2_running(os.path.join(root, "sgv2"), board, unit_id, store_dir=st.root)
+            )
+            bdir = wiring.upgrade_bundle_override(
+                st.interface, board, unit_id, state_dir=os.path.join(root, "sgv2"), allow_trial=False,
+            )
+            if bdir is None:
+                conf = up.read_text(os.path.join(root, "etc", "provision.conf")) or ""
+                for line in conf.splitlines():
+                    if line.startswith("SGV2_BUNDLE="):
+                        bdir = line.split("=", 1)[1].strip()
+            if not bdir:
+                tun = "installer's"
+            else:
+                mf = os.path.join(bdir, man)
+                if os.path.isfile(mf):
+                    with open(mf, "rb") as _f:
+                        tun = json.loads(_f.read())["macos_build"]
+                else:
+                    tun = "MISSING"
+            return on, tun
+
+        def seed(root, kind):
+            st = up.Store(os.path.join(root, "store"))
+            st.ensure()
+            os.makedirs(os.path.join(root, "run"), exist_ok=True)
+            os.makedirs(os.path.join(root, "etc"), exist_ok=True)
+            os.makedirs(os.path.join(root, "sgv2"), exist_ok=True)
+            if kind in ("switched", "switched-bare"):
+                st.put_bundle(mk_bundle("OLD"))
+                st.save({"switched": True, "digest": up.digest(mk_bundle("OLD"))})
+                up.write_file(os.path.join(root, "etc", "provision.conf"), up.provision_conf_with(None, st.bundle))
+                up.write_atomic_root(st.interface, "v2\n" if kind == "switched-bare" else up.format_interface(board, unit_id))
+                with open(os.path.join(root, "sgv2", "provision.bind"), "w") as f:
+                    f.write(f"result=pass\nboard={board}\nunit={unit_id}\nconsent=upgrade\n")
+                with open(os.path.join(root, "sgv2", "selfcheck.bind"), "w") as f:
+                    f.write(f"result=pass\nboard={board}\nwiring=w1\n")
+            elif kind == "existing":
+                with open(os.path.join(root, "sgv2", "provision.bind"), "w") as f:
+                    f.write(f"result=pass\nboard={board}\nunit={unit_id}\n")
+                with open(os.path.join(root, "sgv2", "selfcheck.bind"), "w") as f:
+                    f.write(f"result=pass\nboard={board}\nwiring=w1\n")
+
+        def run_child(root, mode, at_boot, fail_first, kill_at, count_file=None):
+            pid = os.fork()
+            if pid == 0:
+                rc = 0
+                try:
+                    n = [0]
+                    def wrap(fn):
+                        def g(*a, **k):
+                            if not str(a[0]).startswith(root):
+                                return fn(*a, **k)
+                            n[0] += 1
+                            if n[0] == kill_at:
+                                os.kill(os.getpid(), signal.SIGKILL)
+                            r = fn(*a, **k)
+                            n[0] += 1
+                            if n[0] == kill_at:
+                                os.kill(os.getpid(), signal.SIGKILL)
+                            return r
+                        return g
+
+                    class Id:
+                        def __init__(self, adt=None): pass
+                        def matches_dt(self): return True
+                    Id.board, Id.unit, Id.acoustic = board, unit_id, 36
+
+                    tries = [0]
+                    def live(a, **k):
+                        tries[0] += 1
+                        if fail_first and tries[0] == 1:
+                            raise up.SeatMoved("seat moved")
+                        return True
+
+                    a = types.SimpleNamespace(
+                        store=os.path.join(root, "store"), adt=None, at_boot=at_boot, force=True, no_switch=False,
+                        ipsw=None, scratch=os.path.join(root, "scratch"), chosen="", installer_dirs=[],
+                        seat_pending=os.path.join(root, "run", "seat-pending"),
+                        trial_setting=os.path.join(root, "run", "trial"),
+                        prepare_lock=os.path.join(root, "run", "prepare.lock"),
+                        notice=os.path.join(root, "run", "motd"), desktop_notice=os.path.join(root, "run", "dn"),
+                    )
+                    ok = types.SimpleNamespace(returncode=0, stdout="", stderr="")
+                    with contextlib.ExitStack() as es:
+                        for k, v in dict(
+                            LOCK=os.path.join(root, "run", "lock"), STATE_V2=os.path.join(root, "sgv2"),
+                            PROVISION_CONF=os.path.join(root, "etc", "provision.conf"),
+                            V2_CONF=os.path.join(root, "etc", "v2.conf"),
+                            wait_interface_mode=lambda x: (mode, "0"), interface_mode=lambda: (mode, "0"),
+                            card_identity=lambda c: "AppleTest", collect_key=lambda i, a: "ck",
+                            stored_tuning=lambda *x: None,
+                            acquire_waiting=lambda i, a, x: (mk_bundle("NEW"), {"source": "ipsw", "macos_build": "NEW", "aid": "AID36"}),
+                            same_speaker_card=lambda *x: None, older_stop=lambda: None,
+                            session_stop=lambda: None, session_start=lambda: None, graph_deactivate=lambda: None,
+                            interface_set=lambda *x: None, seat0_session=lambda: ("1", "alice", "user"),
+                            seat0_host=lambda: "alice", provision=lambda store, a: None,
+                            selfcheck=lambda a, m, **k: True, selfcheck_live=live,
+                            systemctl=lambda *x: ok, starts_at_boot=lambda u: True, v2_unit=lambda: "v2.service",
+                            v2_log=lambda u: "", wait_v2=lambda p: True, say=lambda m: None,
+                            boot_allowed=lambda x: True, graph_dir_of=lambda a: os.path.join(root, "run", "graph"),
+                            run_dir_of=lambda a: os.path.join(root, "run", "r"),
+                            read_v2_user=lambda: None, read_v2_uid=lambda: None, boot_id=lambda p=None: "boot1",
+                        ).items():
+                            es.enter_context(mock.patch.object(up, k, v))
+                        es.enter_context(mock.patch.object(up.collect, "Identity", Id))
+                        def _read_at(_self, path):
+                            mf_p = os.path.join(path, man) if path else ""
+                            if not mf_p or not os.path.isfile(mf_p):
+                                return None
+                            with open(mf_p, "rb") as _f:
+                                return {man: _f.read()}
+                        es.enter_context(mock.patch.object(up.Store, "read_bundle_at", _read_at))
+                        for fn_name in ("rename", "replace", "unlink"):
+                            es.enter_context(mock.patch.object(os, fn_name, wrap(getattr(os, fn_name))))
+                        with up.locked():
+                            up._cmd_run(a)
+                    if count_file:
+                        with open(count_file, "w") as cf:
+                            cf.write(str(n[0]))
+                except BaseException:
+                    rc = 3
+                os._exit(rc)
+            return os.waitpid(pid, 0)[1]
+
+        cases = (
+            ("held-new", "v2-only", False, False, (False, "installer's")),
+            ("held-new", "dual", False, False, (False, "installer's")),
+            ("existing", "v2-only", False, False, (True, "installer's")),
+            ("existing", "v2-only", True, True, (True, "installer's")),
+            ("switched", "dual", False, False, (True, "OLD")),
+            ("switched-bare", "dual", False, False, (True, "OLD")),
+            ("switched", "v2-only", False, False, (True, "OLD")),
+        )
+        with tempfile.TemporaryDirectory() as base:
+            idx = 0
+            for kind, mode, at_boot, ff, pre_state in cases:
+                idx += 1
+                r0 = os.path.join(base, f"c{idx}")
+                os.makedirs(r0)
+                seed(r0, kind)
+                cfile = os.path.join(r0, "count")
+                st = run_child(r0, mode, at_boot, ff, -1, cfile)
+                self.assertEqual(st, 0, (kind, mode, st))
+                with open(cfile) as _f:
+                    total = int(_f.read())
+                self.assertEqual(next_boot_state(r0), (True, "NEW"), (kind, mode))
+                flipped = False
+                for pt in range(1, total + 1):
+                    idx += 1
+                    r = os.path.join(base, f"k{idx}")
+                    os.makedirs(r)
+                    seed(r, kind)
+                    st = run_child(r, mode, at_boot, ff, pt)
+                    self.assertTrue(os.WIFSIGNALED(st), (kind, pt, st))
+                    got = next_boot_state(r)
+                    self.assertNotEqual(got[1], "MISSING", (kind, pt, got))
+                    if not flipped:
+                        if got == (True, "NEW"):
+                            flipped = True
+                        else:
+                            self.assertEqual(got, pre_state, (kind, mode, ff, pt, got))
+                    else:
+                        self.assertEqual(got, (True, "NEW"), (kind, mode, ff, pt, got))
+                self.assertTrue(flipped, (kind, mode))
+
+    def test_new_upgrade_in_same_boot_with_leftover_trial_and_old_bundle_pruning(self):
+        """ORCH5-DEPUTY 22:10 (1)-(2):
+        - Process B holding LOCK in the same boot with a leftover /run/trial
+          written by dead Process A is rejected by wiring.active_trial even
+          before deletion, and the new upgrade deletes /run/trial first.
+        - Old bundle folder stays intact after commit and is pruned only at the
+          next clean start."""
+        import fcntl
+        import json
+        import signal
+        import subprocess
+        import tempfile
+        import types
+        from unittest import mock
+        from aurora_speaker_upgrade import upgrade as up
+
+        if not os.path.isdir(self._session_dir()):
+            self.skipTest("session directory not present")
+        wiring = self._load_session_module("sgv2_wiring_sameboot", "wiring.py")
+        unit_id, board = "d" * 64, "j773g"
+        bid = wiring.boot_id()
+
+        with tempfile.TemporaryDirectory() as root:
+            lock_path = os.path.join(root, "run", "lock")
+            trial_path = os.path.join(root, "run", "trial")
+            store_dir = os.path.join(root, "store")
+            state_v2 = os.path.join(root, "sgv2")
+            os.makedirs(os.path.dirname(lock_path), exist_ok=True)
+            os.makedirs(state_v2, exist_ok=True)
+
+            # Spawn dead process A to get a real past pid + start_time, then kill it.
+            p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+            a_pid = p.pid
+            a_st = wiring.proc_start_time(a_pid)
+            self.assertIsNotNone(a_st)
+            os.kill(a_pid, signal.SIGKILL)
+            p.wait(timeout=5)
+            up.write_atomic_root(
+                trial_path,
+                f"interface=v2\nboard={board}\nunit={unit_id}\nboot_id={bid}\npid={a_pid}\nstart_time={a_st}\n",
+            )
+
+            # New upgrade (this process) acquires LOCK_EX: even BEFORE deleting
+            # trial_path, active_trial MUST be False (owner PID mismatch / dead).
+            with mock.patch.object(up, "LOCK", lock_path), up.locked():
+                self.assertTrue(os.path.exists(trial_path))
+                self.assertFalse(wiring.active_trial(board, unit_id, trial_path=trial_path, lock_path=lock_path))
+
+                # Also test a live process (parent) NOT holding lock while child holds LOCK_EX:
+                my_pid = os.getpid()
+                my_st = wiring.proc_start_time(my_pid)
+                # Write trial claiming PID 1 (alive, doesn't hold lock) while WE hold LOCK_EX:
+                p1_st = wiring.proc_start_time(1)
+                if p1_st:
+                    up.write_atomic_root(
+                        trial_path,
+                        f"interface=v2\nboard={board}\nunit={unit_id}\nboot_id={bid}\npid=1\nstart_time={p1_st}\n",
+                    )
+                    self.assertFalse(wiring.active_trial(board, unit_id, trial_path=trial_path, lock_path=lock_path))
+
+                # Restore dead-process trial; entering _cmd_run deletes it BEFORE wait_interface_mode!
+                up.write_atomic_root(
+                    trial_path,
+                    f"interface=v2\nboard={board}\nunit={unit_id}\nboot_id={bid}\npid={a_pid}\nstart_time={a_st}\n",
+                )
+                seen_trial_during_wait = []
+                def wait_spy(_w):
+                    seen_trial_during_wait.append(os.path.exists(trial_path))
+                    raise up.Retry("stop early")
+
+                class FakeId:
+                    def __init__(self, adt=None): pass
+                    def matches_dt(self): return True
+                FakeId.board, FakeId.unit, FakeId.acoustic = board, unit_id, 36
+
+                a = types.SimpleNamespace(
+                    store=store_dir, adt=None, at_boot=False, force=False, no_switch=False,
+                    trial_setting=trial_path, seat_pending=os.path.join(root, "run", "sp"),
+                    prepare_lock=os.path.join(root, "run", "prep.lock"),
+                )
+                with mock.patch.object(up, "STATE_V2", state_v2), \
+                        mock.patch.object(up.collect, "Identity", FakeId), \
+                        mock.patch.object(up, "wait_interface_mode", wait_spy), \
+                        mock.patch.object(up, "say", lambda m: None), \
+                        self.assertRaises(up.Retry):
+                    up._cmd_run(a)
+                self.assertEqual(seen_trial_during_wait, [False])
+                self.assertFalse(os.path.exists(trial_path))
+
+            # Old bundle folder stays intact after commit, pruned only at next clean start.
+            st = up.Store(store_dir)
+            st.ensure()
+            old_b = {up.audio_tuning.MANIFEST: json.dumps({"unit_id": unit_id, "board": board, "aid": "AID36", "macos_build": "OLD"}).encode()}
+            new_b = {up.audio_tuning.MANIFEST: json.dumps({"unit_id": unit_id, "board": board, "aid": "AID36", "macos_build": "NEW"}).encode()}
+            old_dir = st.ensure_bundle(old_b)
+            new_dir = st.ensure_bundle(new_b)
+            up.write_interface(st.interface, board, unit_id, bundle_path=new_dir)
+            st.save({"switched": True, "bundle": new_dir, "digest": up.digest(new_b)})
+            self.assertTrue(os.path.isdir(old_dir))
+            self.assertTrue(os.path.isdir(new_dir))
+            # Next clean start prunes old_dir, keeps new_dir.
+            a_clean = types.SimpleNamespace(
+                store=store_dir, trial_setting=trial_path,
+                prepare_lock=os.path.join(root, "run", "prep.lock"),
+            )
+            with mock.patch.object(up, "STATE_V2", state_v2), \
+                    mock.patch.object(up, "PROVISION_CONF", os.path.join(root, "etc", "provision.conf")), \
+                    mock.patch.object(up, "say", lambda m: None):
+                up.cleanup_unfinished_trial(st, a_clean, types.SimpleNamespace(board=board, unit=unit_id), mode="v2-only")
+            self.assertFalse(os.path.exists(old_dir))
+            self.assertTrue(os.path.isdir(new_dir))
 
     def test_copied_interface_from_another_mac_is_rejected_everywhere(self):
         """Requirement (4): interface=v2 copied from another Mac (wrong unit,

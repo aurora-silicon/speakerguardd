@@ -187,11 +187,55 @@ def say(msg):
 
 # --- the store -------------------------------------------------------------
 
+def _fsync_dir(path):
+    """Best-effort fsync of a directory for rename/unlink crash durability."""
+    if not path:
+        return
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_CLOEXEC)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def _fsync_tree(root):
+    """Fsync every file and directory under `root` before publishing it."""
+    for dirpath, _dirnames, filenames in os.walk(root, topdown=False):
+        for fname in filenames:
+            fpath = os.path.join(dirpath, fname)
+            try:
+                fd = os.open(fpath, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+            except OSError:
+                continue
+            try:
+                os.fsync(fd)
+            except OSError:
+                pass
+            finally:
+                os.close(fd)
+        _fsync_dir(dirpath)
+
+
+def _file_sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 16), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 class Store:
     def __init__(self, root=STORE):
         self.root = root
         self.bundle = os.path.join(root, "bundle")
+        self.bundles_dir = os.path.join(root, "bundles")
         self.state_path = os.path.join(root, "state.json")
+        self.staged_path = os.path.join(root, "staged.json")
         self.interface = os.path.join(root, "interface")
 
     def ensure(self):
@@ -217,6 +261,63 @@ class Store:
             f.flush()
             os.fsync(f.fileno())
         os.rename(tmp, self.state_path)
+        _fsync_dir(self.root)
+
+    def staged(self):
+        try:
+            with open(self.staged_path) as f:
+                v = json.load(f)
+            return v if isinstance(v, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def save_staged(self, data):
+        write_atomic_root(self.staged_path, json.dumps(data, indent=2, sort_keys=True) + "\n",
+                          mode=0o600, dir_mode=0o700)
+
+    def clear_staged(self):
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(self.staged_path)
+
+    def ensure_bundle(self, bundle):
+        """Write `bundle` into its own content-addressed directory
+        `<store>/bundles/<digest>` without touching any existing committed
+        bundle or legacy `<store>/bundle`. Returns the target directory path."""
+        self.ensure()
+        d = digest(bundle)
+        if not d or "/" in d or d in (".", ".."):
+            raise Refused(f"invalid bundle digest {d!r}")
+        os.makedirs(self.bundles_dir, mode=0o700, exist_ok=True)
+        os.chmod(self.bundles_dir, 0o700)
+        target = os.path.join(self.bundles_dir, d)
+        if os.path.lexists(target):
+            try:
+                st = os.lstat(target)
+                if stat.S_ISDIR(st.st_mode) and st.st_uid in (0, os.geteuid()):
+                    if audio_tuning.MANIFEST not in bundle:
+                        return target
+                    mf = os.path.join(target, audio_tuning.MANIFEST)
+                    if os.path.isfile(mf) and _file_sha256(mf) == d:
+                        return target
+            except OSError:
+                pass
+        tmp = os.path.join(self.bundles_dir, f".{d}.{os.getpid()}.new")
+        collect.rmtree(tmp)
+        try:
+            collect.write_bundle(bundle, tmp)
+            _fsync_tree(tmp)
+            try:
+                os.rename(tmp, target)
+            except OSError:
+                if os.path.isdir(target) and not os.path.islink(target):
+                    collect.rmtree(tmp)
+                    return target
+                raise
+            _fsync_dir(self.bundles_dir)
+        except BaseException:
+            collect.rmtree(tmp)
+            raise
+        return target
 
     def put_bundle(self, bundle):
         new = self.bundle + ".new"
@@ -235,16 +336,51 @@ class Store:
             raise
         collect.rmtree(old)
 
-    def read_bundle(self):
-        if not os.path.isfile(os.path.join(self.bundle, audio_tuning.MANIFEST)):
+    def active_bundle_path(self):
+        """Committed bundle directory named by `self.interface`, else legacy
+        `self.bundle`."""
+        bpath = committed_bundle_path(self.interface)
+        if bpath:
+            return bpath
+        return self.bundle
+
+    def read_bundle_at(self, path):
+        if not path or not os.path.isfile(os.path.join(path, audio_tuning.MANIFEST)):
             return None
         c = audio_tuning.AudioTuningFWCollection.__new__(audio_tuning.AudioTuningFWCollection)
         c.fwfiles, c.bundle = [], {}
         try:
-            c.update(self.bundle)
+            c.update(path)
         except Exception:
             return None
         return c.bundle or None
+
+    def read_bundle(self):
+        return self.read_bundle_at(self.active_bundle_path())
+
+    def prune_old_bundles(self, keep_paths, *, prune_legacy=False):
+        """Remove obsolete bundle directories not in `keep_paths`. Called only
+        at a clean start (never during a trial or in the committing run)."""
+        keep = set()
+        for p in keep_paths:
+            if p and os.path.lexists(p):
+                with contextlib.suppress(OSError):
+                    keep.add(os.path.realpath(p))
+        if os.path.isdir(self.bundles_dir):
+            try:
+                entries = os.listdir(self.bundles_dir)
+            except OSError:
+                entries = []
+            for name in entries:
+                full = os.path.join(self.bundles_dir, name)
+                with contextlib.suppress(OSError):
+                    if os.path.realpath(full) in keep:
+                        continue
+                collect.rmtree(full)
+        if prune_legacy and os.path.lexists(self.bundle):
+            with contextlib.suppress(OSError):
+                if os.path.realpath(self.bundle) not in keep:
+                    collect.rmtree(self.bundle)
 
 
 def digest(bundle):
@@ -415,6 +551,28 @@ def stored_tuning(identity, a, state, have, key):
     if json.loads(have[audio_tuning.MANIFEST]).get("unit_id") != identity.unit:
         return None
     return have, {k: state[k] for k in PROVENANCE if k in state}
+
+
+def staged_tuning(identity, a, store, key):
+    """(bundle, provenance) from a boot run's staged bundle (`staged.json` in
+    `store`) when an earlier boot run fetched the bundle before deferring on
+    NoSeatUser without touching `state.json`."""
+    if getattr(a, "force", False) or getattr(a, "ipsw", None):
+        return None
+    staged_fn = getattr(store, "staged", None)
+    if not callable(staged_fn):
+        return None
+    staged = staged_fn()
+    bpath = staged.get("bundle")
+    if staged.get("collect_key") != key or not isinstance(bpath, str):
+        return None
+    read_at = getattr(store, "read_bundle_at", None)
+    sb = read_at(bpath) if callable(read_at) else None
+    if not sb or staged.get("digest") != digest(sb):
+        return None
+    if json.loads(sb[audio_tuning.MANIFEST]).get("unit_id") != identity.unit:
+        return None
+    return sb, {k: staged[k] for k in PROVENANCE if k in staged}
 
 
 # --- speakerguardd v2 --------------------------------------------------------
@@ -687,8 +845,33 @@ def trial_setting_path(a=None):
     return TRIAL_SETTING
 
 
+def proc_start_time(pid=None, proc_root="/proc"):
+    """Kernel start time (field 22 of /proc/<pid>/stat) of live non-zombie
+    process `pid` (default: current process) as a decimal string, or None."""
+    p = os.getpid() if pid is None else pid
+    try:
+        p = int(p)
+    except (TypeError, ValueError):
+        return None
+    if p <= 0:
+        return None
+    try:
+        with open(os.path.join(proc_root, str(p), "stat")) as f:
+            text = f.read()
+    except OSError:
+        return None
+    pos = text.rfind(")")
+    if pos < 0:
+        return None
+    rest = text[pos + 1:].split()
+    if len(rest) <= 19 or rest[0] in ("Z", "X"):
+        return None
+    st = rest[19]
+    return st if st.isdigit() else None
+
+
 def write_atomic_root(path, text, mode=0o600, dir_mode=0o700):
-    """Write a root-only file atomically with O_NOFOLLOW and fsync."""
+    """Write a root-only file atomically with O_NOFOLLOW, fsync, and dir fsync."""
     d = os.path.dirname(path)
     if d and not os.path.isdir(d):
         os.makedirs(d, mode=dir_mode, exist_ok=True)
@@ -712,43 +895,103 @@ def write_atomic_root(path, text, mode=0o600, dir_mode=0o700):
         raise
     os.close(fd)
     os.replace(tmp, path)
+    _fsync_dir(d)
 
 
-def format_interface(board, unit_id):
-    return f"v2\nboard={board}\nunit={unit_id}\n"
+def format_interface(board, unit_id, bundle_path=None):
+    lines = ["v2", f"board={board}", f"unit={unit_id}"]
+    if bundle_path:
+        lines.append(f"bundle={bundle_path}")
+    return "\n".join(lines) + "\n"
 
 
-def write_interface(path, board, unit_id):
+def write_interface(path, board, unit_id, bundle_path=None):
     if not board or not unit_id:
         raise Refused("cannot persist speaker interface setting without board and unit identity")
-    write_atomic_root(path, format_interface(board, unit_id), mode=0o600, dir_mode=0o700)
+    write_atomic_root(path, format_interface(board, unit_id, bundle_path=bundle_path), mode=0o600, dir_mode=0o700)
 
 
-def write_trial(a, board, unit_id):
+def write_trial(a, board, unit_id, bundle_path=None):
     if not board or not unit_id:
         raise Refused("cannot start speaker trial without board and unit identity")
     bid = boot_id()
     if not bid:
         raise Retry("cannot read kernel boot_id for speaker trial")
+    pid = os.getpid()
+    st = proc_start_time(pid)
+    if not st:
+        raise Retry("cannot read process start_time for speaker trial")
     path = trial_setting_path(a)
-    write_atomic_root(
-        path,
-        f"interface=v2\nboard={board}\nunit={unit_id}\nboot_id={bid}\n",
-        mode=0o600,
-        dir_mode=0o700,
-    )
+    lines = [
+        "interface=v2",
+        f"board={board}",
+        f"unit={unit_id}",
+        f"boot_id={bid}",
+        f"pid={pid}",
+        f"start_time={st}",
+    ]
+    if bundle_path:
+        lines.append(f"bundle={bundle_path}")
+    write_atomic_root(path, "\n".join(lines) + "\n", mode=0o600, dir_mode=0o700)
     return path
 
 
 def clear_trial(a=None, path=None):
+    """Unlink the ephemeral /run trial file if present. Returns True if a file
+    was removed, False if it did not exist."""
     target = path or trial_setting_path(a)
-    with contextlib.suppress(OSError):
+    try:
         os.unlink(target)
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return False
+
+
+def _valid_store_bundle_dir(bpath, store_dir):
+    if not isinstance(bpath, str) or not bpath or not os.path.isabs(bpath):
+        return False
+    if ".." in bpath.split(os.sep):
+        return False
+    try:
+        st = os.lstat(bpath)
+    except OSError:
+        return False
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid not in (0, os.geteuid()):
+        return False
+    if store_dir:
+        try:
+            base = os.path.realpath(store_dir)
+            real = os.path.realpath(bpath)
+        except OSError:
+            return False
+        if not real.startswith(base + os.sep):
+            return False
+    return True
+
+
+def committed_bundle_path(interface_path):
+    """Return the validated `bundle=` directory from persistent
+    `interface_path` if present, else None."""
+    if not interface_path or not os.path.lexists(interface_path):
+        return None
+    try:
+        st = os.lstat(interface_path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode) or st.st_uid not in (0, os.geteuid()):
+        return None
+    kind, kv = parse_interface_text(read_text(interface_path))
+    if kind != "bound" or not kv.get("bundle"):
+        return None
+    bpath = kv["bundle"]
+    return bpath if _valid_store_bundle_dir(bpath, os.path.dirname(interface_path)) else None
 
 
 def parse_interface_text(text):
     """Parse persistent interface setting text.
-    Returns ('bare', {}) for legacy 'v2\\n', ('bound', {'board': ..., 'unit': ...})
+    Returns ('bare', {}) for legacy 'v2\\n', ('bound', {'board': ..., 'unit': ..., ...})
     for bound settings, or (None, {}) otherwise."""
     if not isinstance(text, str):
         return None, {}
@@ -792,10 +1035,12 @@ def _read_root_binding(path):
         return None
 
 
-def prior_v2_running(state_dir, board, unit_id, *, record=False):
+def prior_v2_running(state_dir, board, unit_id, *, record=False, store_dir=None):
     """Mirror of wiring.prior_v2_running: True when this Mac (board + 64-hex
-    unit) already ran v2 before boot_allow_aids enforcement. With record=True,
-    atomically persists root-only existing-v2.bind before any trial writes."""
+    unit) already ran v2 before boot_allow_aids enforcement. Refuses when
+    store state.json explicitly records switched=False without existing-v2.bind.
+    With record=True, atomically persists root-only existing-v2.bind before
+    any trial writes."""
     if not state_dir or not board or not re.fullmatch(r"[0-9a-f]{64}", unit_id or ""):
         return False
     marker = os.path.join(state_dir, EXISTING_V2_BIND)
@@ -817,6 +1062,20 @@ def prior_v2_running(state_dir, board, unit_id, *, record=False):
     wiring_id = (sb.get("wiring") or "").strip()
     if not wiring_id or wiring_id == "-":
         return False
+    sdir = store_dir
+    if sdir is None and state_dir == STATE_V2:
+        sdir = STORE
+    if sdir:
+        st_path = os.path.join(sdir, "state.json")
+        try:
+            fst = os.lstat(st_path)
+            if stat.S_ISREG(fst.st_mode) and fst.st_uid in (0, os.geteuid()):
+                with open(st_path) as f:
+                    st_data = json.load(f)
+                if isinstance(st_data, dict) and st_data.get("switched") is False:
+                    return False
+        except (OSError, ValueError):
+            pass
     if record:
         with contextlib.suppress(OSError):
             write_atomic_root(marker, f"board={board}\nunit={unit_id}\n", mode=0o600, dir_mode=0o755)
@@ -834,15 +1093,21 @@ def _store_corroborates(store, board, unit_id):
     if have:
         with contextlib.suppress(KeyError, ValueError, TypeError):
             m = json.loads(have[audio_tuning.MANIFEST])
-    if m is None and getattr(store, "bundle", None):
-        mf_path = os.path.join(store.bundle, audio_tuning.MANIFEST)
-        try:
-            fst = os.lstat(mf_path)
-            if stat.S_ISREG(fst.st_mode) and fst.st_uid in (0, os.geteuid()):
-                with open(mf_path) as f:
-                    m = json.load(f)
-        except (OSError, ValueError):
-            return False
+    if m is None:
+        candidates = []
+        if isinstance(st.get("bundle"), str) and _valid_store_bundle_dir(st["bundle"], getattr(store, "root", None)):
+            candidates.append(os.path.join(st["bundle"], audio_tuning.MANIFEST))
+        if getattr(store, "bundle", None):
+            candidates.append(os.path.join(store.bundle, audio_tuning.MANIFEST))
+        for mf_path in candidates:
+            try:
+                fst = os.lstat(mf_path)
+                if stat.S_ISREG(fst.st_mode) and fst.st_uid in (0, os.geteuid()):
+                    with open(mf_path) as f:
+                        m = json.load(f)
+                    break
+            except (OSError, ValueError):
+                continue
     if not isinstance(m, dict) or m.get("unit_id") != unit_id:
         return False
     if board and m.get("board") is not None and m.get("board") != board:
@@ -852,9 +1117,11 @@ def _store_corroborates(store, board, unit_id):
 
 def interface_enabled(path, board, unit_id, *, state_dir=None, store=None, switched_hint=False):
     """True when `path` is a valid persistent v2 setting for THIS (board, unit).
-    Bound files must match both board and unit. Legacy bare 'v2\\n' files from
-    older releases are accepted only when corroborated by this Mac's own local
-    verified records (never when copied onto another Mac)."""
+    Bound files must match both board and unit (and any named `bundle=` dir
+    must exist inside the store). Legacy bare 'v2\\n' files from older releases
+    are accepted only when corroborated by store state.json switched=True and
+    this Mac's bundle manifest (never when switched=False or copied onto
+    another Mac)."""
     if path and os.path.lexists(path):
         try:
             st = os.lstat(path)
@@ -865,11 +1132,13 @@ def interface_enabled(path, board, unit_id, *, state_dir=None, store=None, switc
     text = read_text(path)
     kind, kv = parse_interface_text(text)
     if kind == "bound":
-        return bool(board and unit_id and kv.get("board") == board and kv.get("unit") == unit_id)
+        if not (board and unit_id and kv.get("board") == board and kv.get("unit") == unit_id):
+            return False
+        if "bundle" in kv and not _valid_store_bundle_dir(kv["bundle"], os.path.dirname(path)):
+            return False
+        return True
     if kind == "bare":
         if switched_hint:
-            return True
-        if state_dir and prior_v2_running(state_dir, board, unit_id, record=False):
             return True
         return _store_corroborates(store, board, unit_id)
     return False
@@ -2005,7 +2274,7 @@ LOCK_RETRY_DELAY_S = 0.01
 
 
 @contextlib.contextmanager
-def locked(retries=LOCK_RETRIES, delay=LOCK_RETRY_DELAY_S, sleep=time.sleep):
+def locked(retries=LOCK_RETRIES, delay=LOCK_RETRY_DELAY_S, sleep=time.sleep, trial_path=None):
     global _upgrade_lock_depth
     make_parents(LOCK, mode=0o755)
     fd = os.open(LOCK, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
@@ -2018,6 +2287,15 @@ def locked(retries=LOCK_RETRIES, delay=LOCK_RETRY_DELAY_S, sleep=time.sleep):
                 os.close(fd)
                 raise Retry("another aurora-speaker-upgrade is running") from None
             sleep(delay)
+    with contextlib.suppress(OSError):
+        pid = os.getpid()
+        st = proc_start_time(pid) or ""
+        bid = boot_id() or ""
+        os.ftruncate(fd, 0)
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.write(fd, f"pid={pid}\nstart_time={st}\nboot_id={bid}\n".encode("utf-8"))
+    if trial_path:
+        clear_trial(path=trial_path)
     _upgrade_lock_depth += 1
     try:
         yield
@@ -2253,17 +2531,50 @@ def _clear_trial_state_keys(state):
         state.pop(k, None)
 
 
-def cleanup_unfinished_trial(store, a, identity, mode=None, card=None):
-    """At the start of a run, fail-closed take back any unfinished trial left
-    by a kill -9 or power cut. A Mac that was already verified working before
-    the interrupted trial stays on (preserving its persistent interface or
-    existing-v2 binding and restoring its pre-trial provision.conf)."""
-    state = store.state()
+def _strip_legacy_upgrade_provision_conf(legacy_bundle_path):
+    """If PROVISION_CONF still carries our legacy `# aurora-speaker-upgrade:`
+    SGV2_BUNDLE=<legacy_bundle_path> pointer after a newer commit moved the
+    active bundle into store.interface, remove only those lines (preserving
+    any user settings such as SGV2_SEAT_USER)."""
+    text = read_text(PROVISION_CONF)
+    if not text or MARK not in text:
+        return
+    lines = text.splitlines()
+    out = []
+    removed = False
+    for line in lines:
+        if line == MARK:
+            removed = True
+            continue
+        if line.strip() == f"SGV2_BUNDLE={legacy_bundle_path}":
+            removed = True
+            continue
+        out.append(line)
+    if not removed:
+        return
+    if any(l.strip() for l in out):
+        write_file(PROVISION_CONF, "\n".join(out) + "\n")
+    else:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(PROVISION_CONF)
+
+
+def cleanup_unfinished_trial(store, a, identity, mode=None, card=None, *, had_stale_trial=False):
+    """At the start of a run:
+    1. Immediately remove any stale `/run/aurora-speaker-upgrade/trial` left by
+       a killed upgrade in this boot (before anything else).
+    2. If a stale trial was present in this boot (or a legacy `trial_pending`
+       marker from an older interrupted release exists), restore the live
+       service to its verified state: restart `v2` on the untouched verified
+       tuning for an already-verified Mac, or stop `v2` fail-closed on an
+       unverified Mac.
+    3. On a clean start after a committed switch, reconcile `state.json` (if
+       the committing run was killed between atomic `interface` replace and
+       `state.json` save) and prune obsolete old bundle directories."""
     trial_path = trial_setting_path(a)
-    has_trial = os.path.lexists(trial_path)
-    trial_pending = bool(state.get("trial_pending"))
-    if not trial_pending and not has_trial:
-        return state
+    found_trial = clear_trial(path=trial_path) or bool(had_stale_trial)
+    state = store.state()
+    legacy_pending = bool(state.get("trial_pending"))
     board = getattr(identity, "board", None)
     unit_id = getattr(identity, "unit", None)
     have = store.read_bundle()
@@ -2272,35 +2583,76 @@ def cleanup_unfinished_trial(store, a, identity, mode=None, card=None):
     had_valid_interface = interface_enabled(
         store.interface, board, unit_id, state_dir=STATE_V2, store=store, switched_hint=switched_hint
     )
-    existing_v2 = bool(board and unit_id and prior_v2_running(STATE_V2, board, unit_id, record=False))
-    trial_was_verified = bool(state.get("trial_was_verified"))
-    if trial_was_verified or existing_v2:
-        say("cleaning up interrupted speaker re-check on already-verified Mac")
+    existing_v2 = bool(board and unit_id and prior_v2_running(
+        STATE_V2, board, unit_id, record=False, store_dir=getattr(store, "root", None),
+    ))
+    committed_bundle = committed_bundle_path(store.interface) if had_valid_interface else None
+
+    staged_fn = getattr(store, "staged", None)
+    prune_fn = getattr(store, "prune_old_bundles", None)
+    bundles_dir = getattr(store, "bundles_dir", None)
+    legacy_bundle = getattr(store, "bundle", None)
+
+    if committed_bundle:
+        # Reconcile state.json if a previous run was killed right after the
+        # single atomic interface commit and before saving state.json.
+        read_at = getattr(store, "read_bundle_at", None)
+        cb_have = read_at(committed_bundle) if callable(read_at) else None
+        cb_digest = digest(cb_have) if cb_have else os.path.basename(committed_bundle)
+        if not state.get("switched") or state.get("bundle") != committed_bundle or legacy_pending:
+            staged = staged_fn() if callable(staged_fn) else {}
+            if staged.get("bundle") == committed_bundle:
+                for k in (*PROVENANCE, "collect_key", "collected"):
+                    if k in staged:
+                        state[k] = staged[k]
+            state["switched"] = True
+            state["bundle"] = committed_bundle
+            state["digest"] = cb_digest
+            _clear_trial_state_keys(state)
+            store.save(state)
+            if callable(getattr(store, "clear_staged", None)):
+                store.clear_staged()
+        # Next clean start after a committed switch: remove obsolete old
+        # bundle folders and any legacy provision.conf pointer.
+        if bundles_dir and os.path.dirname(os.path.realpath(committed_bundle)) == os.path.realpath(bundles_dir):
+            if legacy_bundle:
+                _strip_legacy_upgrade_provision_conf(legacy_bundle)
+            if callable(prune_fn):
+                prune_fn([committed_bundle], prune_legacy=True)
+        elif callable(prune_fn):
+            prune_fn([committed_bundle], prune_legacy=False)
+    elif callable(prune_fn):
+        keep = [legacy_bundle] if legacy_bundle else []
+        staged = staged_fn() if callable(staged_fn) else {}
+        if isinstance(staged.get("bundle"), str):
+            keep.append(staged["bundle"])
+        prune_fn(keep, prune_legacy=False)
+
+    if not found_trial and not legacy_pending:
+        return state
+
+    if had_valid_interface or existing_v2 or bool(state.get("trial_was_verified")):
+        say("cleaning up interrupted speaker trial on already-verified Mac")
         need_restart = False
         with prepare_locked(a):
-            clear_trial(path=trial_path)
-            if "trial_provision_conf_before" in state:
-                _restore_provision_conf(state, "trial_provision_conf_before")
-            _clear_trial_state_keys(state)
-            if trial_pending:
+            if legacy_pending:
+                if "trial_provision_conf_before" in state:
+                    _restore_provision_conf(state, "trial_provision_conf_before")
+                _clear_trial_state_keys(state)
                 store.save(state)
-            if mode in ("dual", "v2-only") and starts_at_boot(v2_unit()) \
-                    and systemctl("is-active", "-q", v2_unit()).returncode != 0:
-                need_restart = True
+            if mode in ("dual", "v2-only") and starts_at_boot(v2_unit()):
+                # Unconditionally restart v2 when a stale trial existed in this
+                # boot (or when v2 is inactive) so v2 reloads the untouched
+                # verified tuning rather than staying on a crashed trial's blob.
+                if found_trial or systemctl("is-active", "-q", v2_unit()).returncode != 0:
+                    need_restart = True
         if need_restart:
             systemctl("restart", v2_unit())
         return state
-    if had_valid_interface:
-        say("finishing committed speaker switch after interrupted state save")
-        clear_trial(path=trial_path)
-        state["switched"] = True
-        _clear_trial_state_keys(state)
-        store.save(state)
-        return state
+
     say("taking back unfinished speaker trial (fail-closed)")
     with prepare_locked(a):
-        clear_trial(path=trial_path)
-        if trial_pending:
+        if legacy_pending:
             _restore_provision_conf(state, "trial_provision_conf_before")
             state["switched"] = False
             _clear_trial_state_keys(state)
@@ -2318,6 +2670,8 @@ def cleanup_unfinished_trial(store, a, identity, mode=None, card=None):
 
 
 def _cmd_run(a):
+    # Delete any leftover trial file from a killed upgrade BEFORE anything else.
+    had_stale_trial = clear_trial(a)
     store = Store(a.store)
     identity = collect.Identity(a.adt)
     if not identity.matches_dt():
@@ -2325,7 +2679,7 @@ def _cmd_run(a):
     try:
         mode, card = wait_interface_mode(CARD_WAIT_S if getattr(a, "at_boot", False) else 0)
     except Retry as e:
-        cleanup_unfinished_trial(store, a, identity, mode="none")
+        cleanup_unfinished_trial(store, a, identity, mode="none", had_stale_trial=had_stale_trial)
         if getattr(a, "at_boot", False):
             msg = str(e)
             if "device tree describes no speaker card" in msg or unit.dt_speaker_card() is False:
@@ -2345,7 +2699,7 @@ def _cmd_run(a):
                     always=True,
                 )
         raise
-    state = cleanup_unfinished_trial(store, a, identity, mode=mode, card=card)
+    state = cleanup_unfinished_trial(store, a, identity, mode=mode, card=card, had_stale_trial=had_stale_trial)
     have = store.read_bundle()
     m = json.loads(have[audio_tuning.MANIFEST]) if have else {}
     board = getattr(identity, "board", None)
@@ -2390,7 +2744,8 @@ def _cmd_run(a):
     key = collect_key(identity, a)
     # A boot run that already stored the tuning but could not switch (no seat
     # user yet) goes on from the store: the first login needs no network.
-    stored = stored_tuning(identity, a, state, have, key) if getattr(a, "at_boot", False) else None
+    stored = (stored_tuning(identity, a, state, have, key) or staged_tuning(identity, a, store, key)) \
+        if getattr(a, "at_boot", False) else None
     # Only the first run of a boot waits for the network. A later one (the
     # retry timer, a login) tries once, so that it does not hold the lock
     # against a run by hand.
@@ -2429,36 +2784,42 @@ def _cmd_run(a):
         same_speaker_card(mode, card, ident)
         store.ensure()
         # Preserve an already-verified Mac's status BEFORE writing anything:
-        # persist existing-v2.bind for pre-existing v2-only installs and upgrade
-        # corroborated legacy bare 'v2\n' interface files to bound format.
-        existing_v2 = bool(board and unit_id and prior_v2_running(STATE_V2, board, unit_id, record=True))
+        # persist existing-v2.bind for pre-existing v2-only installs without
+        # touching store.interface, store.bundle, provision.conf, or state.json.
+        existing_v2 = bool(board and unit_id and prior_v2_running(
+            STATE_V2, board, unit_id, record=True, store_dir=store.root,
+        ))
         was_verified = bool(switched_here or had_valid_interface or existing_v2)
-        if had_valid_interface and board and unit_id and os.path.lexists(store.interface):
-            if parse_interface_text(read_text(store.interface))[0] == "bare":
-                with contextlib.suppress(OSError):
-                    write_interface(store.interface, board, unit_id)
-        if not have or digest(have) != digest(b):
-            store.put_bundle(b)
-            say(f"stored in {store.bundle} (root only)")
-        if "provision_conf_before" not in state:
-            state["provision_conf_before"] = read_text(PROVISION_CONF)
-        if not stored:
-            state["collected"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
-        state.update(prov, digest=digest(b), collect_key=key)
-        if not (switched_here or had_valid_interface):
-            state["switched"] = False
+        # Stage the new tuning into its own content-addressed directory
+        # (<store>/bundles/<digest>). Any existing verified tuning folder,
+        # provision.conf, store.interface, and state.json remain completely
+        # untouched until the live check passes.
+        trial_bundle = store.ensure_bundle(b)
+        say(f"staged in {trial_bundle} (root only)")
+        collected_ts = state.get("collected") if stored else time.strftime("%Y-%m-%dT%H:%M:%S%z")
+        new_digest = digest(b)
         if a.no_switch:
-            store.save(state)
+            if not was_verified:
+                state.update(prov, digest=new_digest, bundle=trial_bundle, collect_key=key,
+                             collected=collected_ts, switched=False)
+                store.save(state)
+            else:
+                store.save_staged({**prov, "digest": new_digest, "bundle": trial_bundle,
+                                   "collect_key": key, "collected": collected_ts})
             say("collected; --no-switch: nothing switched")
             return EXIT_OK
         if mode == "legacy-only":
-            store.save(state)
+            if not was_verified:
+                state.update(prov, digest=new_digest, bundle=trial_bundle, collect_key=key,
+                             collected=collected_ts, switched=False)
+                store.save(state)
             raise Refused("this kernel has no v2 speaker interface, so no switch is possible: no speaker daemon runs "
                           "and the kernel's own limit holds the speakers (the bundle is stored; run again on a newer kernel)")
-        state["trial_pending"] = True
-        state["trial_was_verified"] = was_verified
-        state["trial_provision_conf_before"] = read_text(PROVISION_CONF)
-        store.save(state)
+        if getattr(a, "at_boot", False):
+            # Cache staged bundle metadata outside state.json so a NoSeatUser
+            # retry on first login needs no network without touching verified state.
+            store.save_staged({**prov, "digest": new_digest, "bundle": trial_bundle,
+                               "collect_key": key, "collected": collected_ts})
         trial_path = trial_setting_path(a)
         for attempt in range(2):
             seat = seat0_session()
@@ -2470,7 +2831,12 @@ def _cmd_run(a):
             need_v2_restart = False
             with prepare_locked(a):
                 try:
-                    write_file(PROVISION_CONF, provision_conf_with(read_text(PROVISION_CONF), store.bundle))
+                    # Publish the ephemeral /run trial (bound to this process's
+                    # PID, start_time, boot_id, board, unit, and trial_bundle)
+                    # BEFORE calling provision: gate and provision follow
+                    # trial_bundle ONLY while this process holds LOCK. Neither
+                    # provision.conf nor the old tuning folder is touched.
+                    write_trial(a, board, unit_id, bundle_path=trial_bundle)
                     if mode == "dual":
                         older_stop()
                     provision(store, a)
@@ -2488,12 +2854,6 @@ def _cmd_run(a):
                     with _watching_seat(seat):
                         live_owed = (selfcheck(a, mode) if need_session_uid is None
                                      else selfcheck(a, mode, need_session_uid=need_session_uid))
-                    # Write ONLY an ephemeral /run trial setting tied to
-                    # (board, unit, boot_id), honored by gate/provision only
-                    # while this process holds LOCK. Permanent interface=v2 is
-                    # written only after v2 starts and selfcheck_live() passes:
-                    # power cut clears /run and kill -9 releases LOCK immediately.
-                    write_trial(a, board, unit_id)
                 except NoSeatUser as e:
                     need_v2_restart = back_to_floor(
                         store, state, mode, card, restart_v2=False,
@@ -2610,11 +2970,18 @@ def _cmd_run(a):
                 raise
             if retrying_loop:
                 continue
-        # Commit permanent board+unit-bound interface=v2 ONLY after v2 started
-        # and the live check passed.
-        write_interface(store.interface, board, unit_id)
+        # SINGLE ATOMIC COMMIT: one fsynced os.replace switches BOTH the
+        # board+unit-bound v2 interface setting AND the verified tuning bundle
+        # path together. Old bundle folders are kept intact until the next
+        # clean start.
+        write_interface(store.interface, board, unit_id, bundle_path=trial_bundle)
         clear_trial(path=trial_path)
-        state["switched"] = True
+        store.clear_staged()
+        if "provision_conf_before" not in state:
+            state["provision_conf_before"] = read_text(PROVISION_CONF)
+        if not stored or "collected" not in state:
+            state["collected"] = collected_ts
+        state.update(prov, digest=new_digest, bundle=trial_bundle, collect_key=key, switched=True)
         _clear_trial_state_keys(state)
         store.save(state)
         clear_seat_pending(getattr(a, "seat_pending", None))
@@ -2695,15 +3062,15 @@ def cmd_run(a):
     pin of restore images counts as new data). The record lives in the
     store and is keyed by refusal_key(); `run` by hand
     always tries again."""
+    # Delete any leftover trial file from a killed upgrade BEFORE anything else.
+    had_stale_trial = clear_trial(a)
     store = Store(a.store)
     identity = collect.Identity(a.adt)
     record = os.path.join(store.root, "refused.json")
-    key = refusal_key(identity, getattr(a, "installer_dirs", collect.INSTALLER_BUNDLES), store.bundle)
+    key = refusal_key(identity, getattr(a, "installer_dirs", collect.INSTALLER_BUNDLES), store.active_bundle_path())
+    if (had_stale_trial or store.state().get("trial_pending")) and getattr(identity, "matches_dt", lambda: False)():
+        cleanup_unfinished_trial(store, a, identity, mode=boot_mode(), had_stale_trial=had_stale_trial)
     if getattr(a, "at_boot", False):
-        if getattr(identity, "matches_dt", lambda: False)():
-            st_now = store.state()
-            if st_now.get("trial_pending") or os.path.lexists(trial_setting_path(a)):
-                cleanup_unfinished_trial(store, a, identity, mode=boot_mode())
         try:
             with open(record) as f:
                 old = json.load(f)
@@ -2788,16 +3155,14 @@ def v2_owns_speakers(mode, card, *, include_activating=False):
 
 
 def back_to_floor(store, state, mode, card, *, restart_v2=True, trial_path=None, keep_verified=False):
-    """A switch that did not go through: the trial setting and provisioning's
-    pointer to the bundle go, and on a dual kernel v2 lets the speakers go.
-    No speaker daemon takes over and the interface is not written: the
-    kernel returns to its volume lock by itself 30 s after the last lease
-    closes, at its own limit.
+    """A trial that did not pass: remove only the ephemeral `/run` trial file
+    (persistent `store.interface`, `provision.conf`, `store.bundle`, and
+    `state.json` were never touched during the trial). No older speaker daemon
+    ever starts and the volume lock is never written.
 
-    When `keep_verified=True` (an interrupted or transient re-run on a Mac
-    that was already verified working before), persistent `store.interface`
-    and `state["switched"]` are preserved and `PROVISION_CONF` is restored to
-    its pre-trial value.
+    When `keep_verified=True` (an interrupted or failed re-run on a Mac that
+    was already verified working before), restarts `v2` so it reloads the
+    untouched verified tuning.
 
     On a v2-only kernel, restarting v2 synchronously while holding prepare.lock
     deadlocks against speakerguardd-v2-provision.service. Callers inside
@@ -2805,13 +3170,6 @@ def back_to_floor(store, state, mode, card, *, restart_v2=True, trial_path=None,
     lock (returning True when a restart is needed)."""
     if trial_path is not None:
         clear_trial(path=trial_path)
-    if not keep_verified:
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(store.interface)
-        state["switched"] = False
-    _restore_provision_conf(state, "trial_provision_conf_before")
-    _clear_trial_state_keys(state)
-    store.save(state)
     if keep_verified:
         if mode in ("dual", "v2-only") and starts_at_boot(v2_unit()):
             if not restart_v2:

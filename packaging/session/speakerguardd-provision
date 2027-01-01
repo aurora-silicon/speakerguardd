@@ -690,8 +690,8 @@ def compile_blob(cli, source, out, voicing_pre=False):
 BIND_KEYS = ["version", "board", "unit", "kernel", "bundle_digest", "macos_build", "speaker_id", "compiler", "source", "params_sha256", "voicing_pre", "protection_units", "compile_refusals", "provenance"]
 
 
-def source_args(args, override):
-    src = args.bundle or override.get("SGV2_BUNDLE", "")
+def source_args(args, override, bundle=None):
+    src = args.bundle or bundle or override.get("SGV2_BUNDLE", "")
     if src and not SAFE.match(src):
         raise Failed(f"the bundle path {src!r} has characters the units' configuration cannot carry")
     if src and not os.path.exists(src):
@@ -803,23 +803,22 @@ def _read_upgrade_interface(p, board=None, unit=None):
     )
 
 
+def _read_upgrade_bundle(p, board=None, unit=None):
+    return wiring.upgrade_bundle_override(
+        p.upgrade_interface,
+        board,
+        unit,
+        state_dir=p.state,
+        trial_path=p.upgrade_trial,
+        lock_path=p.upgrade_lock,
+    )
+
+
 def _upgrade_lock_busy(lock_path):
-    """True when another process currently holds `lock_path` (flock LOCK_EX)."""
-    try:
-        fd = os.open(lock_path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
-    except OSError:
-        return False
-    try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return True
-        except OSError:
-            return False
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        return False
-    finally:
-        os.close(fd)
+    """True when another process currently holds `lock_path` (flock LOCK_EX).
+    Probes with LOCK_SH | LOCK_NB so concurrent readers never see each other as
+    an active upgrade."""
+    return wiring.upgrade_lock_held(lock_path)
 
 
 def wait_for_upgrade(p, lock_path=None, limit=UPGRADE_WAIT_S):
@@ -915,7 +914,8 @@ def run_speakers(args, p):
         key, want_card, hw = machine_of(args.dt)
         import gen
         rec["voicing_pre"] = str(gen.runtime_voicing_enabled(rec["board"])).lower()
-        src, sargs = source_args(args, override)
+        upgrade_bundle = _read_upgrade_bundle(p, rec["board"], rec["unit"])
+        src, sargs = source_args(args, override, bundle=upgrade_bundle)
         cli = tuning_cli(args)
         ident = identify(cli, sargs)
         if (ident.get("verified") is not True or ident.get("kind") != "Installer"
@@ -927,7 +927,10 @@ def run_speakers(args, p):
         gen.qualification_policy(rec["board"], units)
         gen.playback_policy(ident.get("aid"), units)
         if not gen.boot_allowed(ident.get("aid")):
-            existing = wiring.prior_v2_running(p.state, rec["board"], rec["unit"], record=True)
+            existing = wiring.prior_v2_running(
+                p.state, rec["board"], rec["unit"], record=True,
+                store_dir=os.path.dirname(p.upgrade_interface),
+            )
             if not existing:
                 iface_state = _read_upgrade_interface(p, rec["board"], rec["unit"])
                 if iface_state not in ("v2", "trial") and not getattr(args, "allow_unlisted", False):
@@ -1209,7 +1212,8 @@ def mic_step(args, p):
         ensure_dir(p.state, 0o755, live)
         override = read_kv(p.override)
         rec["board"] = board_of(args.dt)
-        src, sargs = source_args(args, override)
+        upgrade_bundle = _read_upgrade_bundle(p, rec["board"], rec["unit"])
+        src, sargs = source_args(args, override, bundle=upgrade_bundle)
         cli = tuning_cli(args)
         ident = identify(cli, sargs)
         if (ident.get("kind") != "Installer" or ident.get("board") != rec["board"] or ident.get("unit_bound") is not True
@@ -1391,7 +1395,8 @@ def spatial_step(args, p):
     rec = {"result": "refused", "board": board, "time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "detail": ""}
     try:
         override = read_kv(p.override)
-        _, sargs = source_args(args, override)
+        upgrade_bundle = _read_upgrade_bundle(p, board, unit_id(args.dt))
+        _, sargs = source_args(args, override, bundle=upgrade_bundle)
         cli = tuning_cli(args)
         ensure_dir(p.state, 0o755, live)
         tmp = p.spatial + ".new"

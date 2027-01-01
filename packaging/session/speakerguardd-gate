@@ -98,16 +98,16 @@ def bundle_override(path):
     return None
 
 
-def tuning_units(cli, conf=None):
+def tuning_units(cli, conf=None, bundle=None):
     """The complete protection type set from provisioning's own source."""
-    bundle = bundle_override(conf or PROVISION_CONF)
+    bundle = bundle or bundle_override(conf or PROVISION_CONF)
     return wiring.protection_units(wiring.tuning_dump([bundle] if bundle else [], cli, strict=True))
 
 
-def tuning_aid(cli, conf=None):
+def tuning_aid(cli, conf=None, bundle=None):
     """The speaker identity (AID<n>) of provisioning's own source, as the
     tuning reader's identify names it."""
-    bundle = bundle_override(conf or PROVISION_CONF)
+    bundle = bundle or bundle_override(conf or PROVISION_CONF)
     r = subprocess.run([cli, "identify", "--json", *([bundle] if bundle else [])], capture_output=True, text=True,
                        timeout=120)
     try:
@@ -359,6 +359,17 @@ def _setting_for(args, board, unit):
     )
 
 
+def _bundle_for(args, board, unit):
+    return wiring.upgrade_bundle_override(
+        getattr(args, "setting", None) or UPGRADE_SETTING,
+        board,
+        unit,
+        state_dir=getattr(args, "state", "/var/lib/speakerguardd"),
+        trial_path=getattr(args, "trial_setting", None) or TRIAL_SETTING,
+        lock_path=getattr(args, "upgrade_lock", None) or UPGRADE_LOCK,
+    )
+
+
 def decide(args):
     """(v2 runs, reason). Whenever v2 does not run, nothing does."""
     board = board_of(args.dt)
@@ -378,24 +389,28 @@ def _decide(args):
         return False, f"no Apple device tree: not an Apple Silicon Mac; {FLOOR}"
     unit = wiring.unit_id(args.dt)
     setting = _setting_for(args, board, unit)
+    upgrade_bundle = _bundle_for(args, board, unit)
     units = []
     why_not = None
     missing_tuning = False
     try:
         gen.board_policy(board, gate)
         try:
-            units = tuning_units(args.tuning_cli)
+            units = (tuning_units(args.tuning_cli, bundle=upgrade_bundle)
+                     if upgrade_bundle else tuning_units(args.tuning_cli))
         except (wiring.Refused, OSError, ValueError, TypeError, AttributeError, subprocess.TimeoutExpired):
             missing_tuning = True
             raise
         gen.qualification_policy(board, units, gate)
-        aid = tuning_aid(args.tuning_cli)
+        aid = (tuning_aid(args.tuning_cli, bundle=upgrade_bundle)
+               if upgrade_bundle else tuning_aid(args.tuning_cli))
         if gen.held_for_playback_rows(units, gate):
             gen.playback_policy(aid, units, gate)
         state = getattr(args, "state", "/var/lib/speakerguardd")
+        store_dir = os.path.dirname(getattr(args, "setting", None) or UPGRADE_SETTING)
         record_existing = getattr(args, "cmd", "v2") != "explain"
         if (not gen.boot_allowed(aid, gate) and setting not in ("v2", "trial")
-                and not wiring.prior_v2_running(state, board, unit, record=record_existing)):
+                and not wiring.prior_v2_running(state, board, unit, record=record_existing, store_dir=store_dir)):
             raise wiring.Refused(
                 f"{aid} is not in playback_rows or boot_allow_aids and has no user consent yet "
                 "(run sudo aurora-speaker-upgrade to run the silent safety check and turn speakers on)"

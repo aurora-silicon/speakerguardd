@@ -2794,14 +2794,14 @@ class Deactivate(Base):
 
 
 class Gate(Base):
-    def decide(self, iface="v2", gate_data=None, cmd="v2", card=None, seat_pending=None):
+    def decide(self, iface="v2", gate_data=None, cmd="v2", card=None, seat_pending=None, setting=None):
         g = os.path.join(self.t, "gate.json")
         with open(g, "w") as f:
             json.dump(GATE if gate_data is None else gate_data, f)
         self.patch(gate, "kernel_interface", lambda wait, **kw: (iface, "AppleX") if iface else (None, card))
         self.patch(gate, "PROVISION_CONF", os.path.join(self.t, "provision.conf"))
         a = types.SimpleNamespace(gate=g, dt=self.dt, tuning_cli=self.cli, wait=0, state=self.p.state, cmd=cmd,
-                                  setting=os.path.join(self.t, "upgrade-interface"),
+                                  setting=setting or os.path.join(self.t, "upgrade-interface"),
                                   seat_pending=seat_pending or os.path.join(self.t, "absent-seat-pending"))
         v2, why = gate.decide(a)
         self.why = why
@@ -2950,7 +2950,7 @@ class Gate(Base):
             f.write("legacy\n")
         self.assertEqual(self.decide("dual"), False)
         with open(setting, "w") as f:
-            f.write("v2\n")
+            f.write(f"v2\nboard=j999\nunit={prov.wiring.unit_id(self.dt)}\n")
         self.assertEqual(self.decide("dual"), True)
         # a failing proof on a dual kernel starts nothing (the volume lock holds)
         self.checked(result="fail")
@@ -2968,7 +2968,7 @@ class Gate(Base):
         self.ctl({"board": "j999"})
         self.assertEqual(self.run_(), 0)
         with open(setting, "w") as f:
-            f.write("v2\n")
+            f.write(f"v2\nboard=j999\nunit={prov.wiring.unit_id(self.dt)}\n")
         self.checked(kernel="another-kernel")
         self.assertEqual(self.decide("dual"), False)
         self.assertEqual(self.decide("dual", cmd="prepare"), True)
@@ -3000,7 +3000,7 @@ class Gate(Base):
         self.assertEqual(self.run_(), 0)
         self.checked()
         with open(setting, "w") as f:
-            f.write("v2\n")
+            f.write(f"v2\nboard=j999\nunit={prov.wiring.unit_id(self.dt)}\n")
         self.assertEqual(self.decide("dual"), True)
         real = gate.tuning_units
 
@@ -3571,14 +3571,20 @@ class Gate(Base):
         self.assertFalse(self.decide(iface="v2", gate_data=shipped, cmd="prepare"))
 
     def test_trial_setting_admits_only_while_upgrade_lock_held_and_matches_boot(self):
-        """An in-flight /run trial setting admits gate/provision ONLY while
-        aurora-speaker-upgrade holds its flock and board+unit+boot_id match.
-        Killing the upgrade process releases the lock and fails closed at once;
-        a new boot_id (power cut) or wrong board/unit also fails closed."""
+        """An in-flight /run trial setting admits gate/provision ONLY while the
+        exact upgrade process (pid + start_time + boot_id) holds its exclusive
+        flock and board+unit match. Killing the upgrade process releases the
+        lock and fails closed at once; a missing/wrong pid/start_time, another
+        process holding the lock, a new boot_id, or wrong board/unit all fail
+        closed. Also verifies that active trial's `bundle=` directs provision
+        without touching provision.conf."""
         import fcntl
         shipped = self._setup_aid36()
         unit = prov.wiring.unit_id(self.dt)
         bid = prov.wiring.boot_id()
+        pid = os.getpid()
+        st = prov.wiring.proc_start_time(pid)
+        self.assertIsNotNone(st)
         trial = os.path.join(self.t, "trial")
         lock = os.path.join(self.t, "upgrade.lock")
         self.patch(gate, "TRIAL_SETTING", trial)
@@ -3589,13 +3595,24 @@ class Gate(Base):
         self.assertEqual(self.run_(allow_unlisted=True), 0)
         self.checked()
 
-        # Write trial for this (board, unit, boot_id) WITHOUT holding the lock
-        # (simulates kill -9 of aurora-speaker-upgrade).
+        trial_bundle = os.path.join(self.t, "trial-bundle")
+        os.makedirs(trial_bundle, mode=0o700, exist_ok=True)
+        valid_trial = (
+            f"interface=v2\nboard=j773g\nunit={unit}\nboot_id={bid}\n"
+            f"pid={pid}\nstart_time={st}\nbundle={trial_bundle}\n"
+        )
+
+        # Write trial for this (board, unit, boot_id, pid, start_time) WITHOUT
+        # holding the lock (simulates kill -9 of aurora-speaker-upgrade).
         with open(trial, "w") as f:
-            f.write(f"interface=v2\nboard=j773g\nunit={unit}\nboot_id={bid}\n")
+            f.write(valid_trial)
         self.assertFalse(self.decide(iface="v2", gate_data=shipped, cmd="prepare"))
         self.assertFalse(self.decide(iface="v2", gate_data=shipped, cmd="v2"))
         self.assertEqual(self.run_(), 1)
+        self.assertIsNone(prov.wiring.upgrade_bundle_override(
+            self.p.upgrade_interface, "j773g", unit,
+            state_dir=self.p.state, trial_path=trial, lock_path=lock,
+        ))
 
         # Re-establish passing provision+selfcheck, then hold the lock: trial admitted!
         self.assertEqual(self.run_(allow_unlisted=True), 0)
@@ -3603,6 +3620,13 @@ class Gate(Base):
         fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
+            self.assertEqual(
+                prov.wiring.upgrade_bundle_override(
+                    self.p.upgrade_interface, "j773g", unit,
+                    state_dir=self.p.state, trial_path=trial, lock_path=lock,
+                ),
+                trial_bundle,
+            )
             self.assertTrue(self.decide(iface="v2", gate_data=shipped, cmd="prepare"))
             self.assertTrue(self.decide(iface="v2", gate_data=shipped, cmd="v2"))
             self.assertEqual(self.run_(), 0)
@@ -3611,11 +3635,17 @@ class Gate(Base):
             self.assertEqual(prov.read_kv(self.p.bind).get("consent"), "upgrade")
             self.assertFalse(os.path.exists(os.path.join(self.p.state, prov.wiring.EXISTING_V2_BIND)))
 
-            # Wrong boot_id (or wrong board/unit) must refuse even while lock is held.
+            # Missing/wrong pid, start_time, boot_id, board, unit, or bad bundle
+            # must refuse even while lock is held.
             for bad_trial in (
-                f"interface=v2\nboard=j773g\nunit={unit}\nboot_id=other-boot-id\n",
-                f"interface=v2\nboard=j416s\nunit={unit}\nboot_id={bid}\n",
-                f"interface=v2\nboard=j773g\nunit={'1' * 64}\nboot_id={bid}\n",
+                f"interface=v2\nboard=j773g\nunit={unit}\nboot_id={bid}\n",
+                f"interface=v2\nboard=j773g\nunit={unit}\nboot_id={bid}\npid={pid}\n",
+                f"interface=v2\nboard=j773g\nunit={unit}\nboot_id={bid}\npid={pid}\nstart_time=99999999999\n",
+                f"interface=v2\nboard=j773g\nunit={unit}\nboot_id={bid}\npid=1\nstart_time={st}\n",
+                f"interface=v2\nboard=j773g\nunit={unit}\nboot_id=other-boot-id\npid={pid}\nstart_time={st}\n",
+                f"interface=v2\nboard=j416s\nunit={unit}\nboot_id={bid}\npid={pid}\nstart_time={st}\n",
+                f"interface=v2\nboard=j773g\nunit={'1' * 64}\nboot_id={bid}\npid={pid}\nstart_time={st}\n",
+                f"interface=v2\nboard=j773g\nunit={unit}\nboot_id={bid}\npid={pid}\nstart_time={st}\nbundle=/nonexistent/nope\n",
             ):
                 with open(trial, "w") as f:
                     f.write(bad_trial)
@@ -3624,13 +3654,109 @@ class Gate(Base):
 
             # Restore valid trial, then release lock (simulates SIGKILL) -> refused at once!
             with open(trial, "w") as f:
-                f.write(f"interface=v2\nboard=j773g\nunit={unit}\nboot_id={bid}\n")
+                f.write(valid_trial)
             self.assertTrue(self.decide(iface="v2", gate_data=shipped, cmd="v2"))
         finally:
             os.close(fd)
         self.assertFalse(self.decide(iface="v2", gate_data=shipped, cmd="prepare"))
         self.assertFalse(self.decide(iface="v2", gate_data=shipped, cmd="v2"))
         self.assertEqual(self.run_(), 1)
+
+    def test_switched_false_leftover_rejected_on_both_dual_and_v2_only(self):
+        """ORCH5-DEPUTY 2027-01-01 22:10 (3) / REVIEW10 point 5: when store
+        state.json says switched=False (leftover of an interrupted run of the
+        public version: bare v2, no consent=upgrade, passing records), a held
+        type stays quiet in BOTH dual and v2-only kernels. Released types
+        (playback_rows / boot_allow_aids) are unaffected."""
+        shipped = self._setup_aid36()
+        self._seed_existing_aid36(shipped)
+        unit = prov.wiring.unit_id(self.dt)
+        store_dir = os.path.join(self.t, "store-leftover")
+        os.makedirs(os.path.join(store_dir, "bundle"), exist_ok=True)
+        setting = os.path.join(store_dir, "interface")
+        with open(setting, "w") as f:
+            f.write("v2\n")
+        with open(os.path.join(store_dir, "state.json"), "w") as f:
+            json.dump({"switched": False}, f)
+        with open(os.path.join(store_dir, "bundle", "manifest.json"), "w") as f:
+            json.dump({"board": "j773g", "unit_id": unit}, f)
+        self.patch(gate, "UPGRADE_SETTING", setting)
+        self.patch(self.p, "upgrade_interface", setting)
+
+        self.assertIsNone(prov.wiring.persistent_interface_setting(setting, "j773g", unit, state_dir=self.p.state))
+        self.assertFalse(prov.wiring.prior_v2_running(self.p.state, "j773g", unit, store_dir=store_dir))
+        # Held type (AID36) stays quiet in BOTH kernels (dual and v2-only).
+        self.assertFalse(self.decide(iface="dual", gate_data=shipped, cmd="prepare", setting=setting))
+        self.assertFalse(self.decide(iface="dual", gate_data=shipped, cmd="v2", setting=setting))
+        self.assertFalse(self.decide(iface="v2", gate_data=shipped, cmd="prepare", setting=setting))
+        self.assertFalse(self.decide(iface="v2", gate_data=shipped, cmd="v2", setting=setting))
+
+        # Released type (in boot_allow_aids) is unaffected on v2-only.
+        released = dict(shipped, boot_allow_aids=[*shipped.get("boot_allow_aids", []), "AID36"])
+        self.assertTrue(self.decide(iface="v2", gate_data=released, cmd="prepare", setting=setting))
+        self.assertTrue(self.decide(iface="v2", gate_data=released, cmd="v2", setting=setting))
+        # Provisioning on the held type (default shipped gate) still refuses fail-closed.
+        self.assertEqual(self.run_(), 1)
+
+    def test_concurrent_lock_probes_never_false_positive_with_lock_sh(self):
+        """REVIEW10 point 4 / ORCH5-DEPUTY (2): probing the upgrade lock uses
+        LOCK_SH | LOCK_NB so concurrent readers never mistake each other for an
+        active upgrade even with a stale trial carrying a live PID."""
+        import concurrent.futures
+        unit = prov.wiring.unit_id(self.dt)
+        bid = prov.wiring.boot_id()
+        pid = os.getpid()
+        st = prov.wiring.proc_start_time(pid)
+        lock = os.path.join(self.t, "lock-sh")
+        trial = os.path.join(self.t, "trial-sh")
+        with open(lock, "w") as f:
+            f.write("")
+        with open(trial, "w") as f:
+            f.write(f"interface=v2\nboard=j773g\nunit={unit}\nboot_id={bid}\npid={pid}\nstart_time={st}\n")
+
+        def hammer():
+            hits = 0
+            for _ in range(3000):
+                if prov.wiring.active_trial("j773g", unit, trial_path=trial, lock_path=lock):
+                    hits += 1
+                if prov._upgrade_lock_busy(lock):
+                    hits += 1
+            return hits
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+            futs = [ex.submit(hammer) for _ in range(4)]
+            self.assertEqual(sum(f.result() for f in futs), 0)
+
+    def test_atomic_interface_bundle_pointer_and_fail_closed(self):
+        """Committed `bundle=` in persistent interface is honored atomically
+        and fails closed if the target directory is missing, a symlink, or
+        escapes the store directory."""
+        unit = prov.wiring.unit_id(self.dt)
+        store_dir = os.path.join(self.t, "store-ptr")
+        bdir = os.path.join(store_dir, "bundles", "a" * 64)
+        os.makedirs(bdir, mode=0o700, exist_ok=True)
+        setting = os.path.join(store_dir, "interface")
+        with open(setting, "w") as f:
+            f.write(f"v2\nboard=j773g\nunit={unit}\nbundle={bdir}\n")
+        self.assertEqual(prov.wiring.persistent_interface_setting(setting, "j773g", unit), "v2")
+        self.assertEqual(prov.wiring.upgrade_bundle_override(setting, "j773g", unit, allow_trial=False), bdir)
+
+        # Missing bundle dir -> fails closed (setting refused too).
+        os.rmdir(bdir)
+        self.assertIsNone(prov.wiring.persistent_interface_setting(setting, "j773g", unit))
+        self.assertIsNone(prov.wiring.upgrade_bundle_override(setting, "j773g", unit, allow_trial=False))
+
+        # Symlink bundle dir -> fails closed.
+        outside = os.path.join(self.t, "outside-bundle")
+        os.makedirs(outside, mode=0o700, exist_ok=True)
+        os.symlink(outside, bdir)
+        self.assertIsNone(prov.wiring.persistent_interface_setting(setting, "j773g", unit))
+        os.unlink(bdir)
+
+        # Path outside store_dir -> fails closed.
+        with open(setting, "w") as f:
+            f.write(f"v2\nboard=j773g\nunit={unit}\nbundle={outside}\n")
+        self.assertIsNone(prov.wiring.persistent_interface_setting(setting, "j773g", unit))
 
     def test_copied_interface_file_rejected_and_legacy_corroborated_accepted(self):
         """Requirement (4): interface=v2 copied from another Mac is never

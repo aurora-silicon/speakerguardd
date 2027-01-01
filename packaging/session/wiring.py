@@ -1126,7 +1126,7 @@ def _write_existing_v2_bind(path, board, unit):
             pass
 
 
-def prior_v2_running(state, board, unit, *, record=False):
+def prior_v2_running(state, board, unit, *, record=False, store_dir=None):
     """True when this Mac (same board and unit) already ran v2 from the
     installer's bundle before boot_allow_aids was enforced in gate/provision.
 
@@ -1136,8 +1136,10 @@ def prior_v2_running(state, board, unit, *, record=False):
     working), `record=True` persists a root-only existing-v2.bind marker bound
     to (board, unit) so one transient provision or self-check failure never
     silences an existing working Mac permanently. Never matches a fresh
-    install, a different Mac's disk, an empty/'-' wiring record, or an
-    in-progress or rolled-back manual aurora-speaker-upgrade run."""
+    install, a different Mac's disk, an empty/'-' wiring record, an interrupted
+    upgrade whose store state.json says switched=False (no proof it was ever
+    verified), or an in-progress or rolled-back manual aurora-speaker-upgrade
+    run."""
     if not board or not re.fullmatch(r"[0-9a-f]{64}", unit or ""):
         return False
     marker = os.path.join(state, EXISTING_V2_BIND)
@@ -1163,6 +1165,18 @@ def prior_v2_running(state, board, unit, *, record=False):
     wiring_id = (sb.get("wiring") or "").strip()
     if not wiring_id or wiring_id == "-":
         return False
+    sdir = store_dir
+    if sdir is None and state == "/var/lib/speakerguardd":
+        sdir = os.path.dirname(UPGRADE_SETTING)
+    if sdir:
+        st_ok, st_text = _read_root_text(os.path.join(sdir, "state.json"))
+        if st_ok == "ok":
+            try:
+                st = json.loads(st_text)
+            except ValueError:
+                st = None
+            if isinstance(st, dict) and st.get("switched") is False:
+                return False
     if record:
         _write_existing_v2_bind(marker, board, unit)
     return True
@@ -1187,6 +1201,7 @@ TRIAL_SETTING = "/run/aurora-speaker-upgrade/trial"
 UPGRADE_LOCK = "/run/aurora-speaker-upgrade.lock"
 BOOT_ID_PATH = "/proc/sys/kernel/random/boot_id"
 DT = "/proc/device-tree"
+_SAFE_BUNDLE_PATH = re.compile(r"^[A-Za-z0-9_./:@+-]+$")
 
 
 def board_of_dt(dt=DT):
@@ -1208,24 +1223,145 @@ def boot_id(path=None):
         return ""
 
 
-def upgrade_lock_held(lock_path=None):
+def proc_start_time(pid, proc_root="/proc"):
+    """Kernel start time (field 22 of /proc/<pid>/stat) of live non-zombie
+    process `pid` as a decimal string, or None."""
+    try:
+        p = int(pid)
+    except (TypeError, ValueError):
+        return None
+    if p <= 0:
+        return None
+    try:
+        with open(os.path.join(proc_root, str(p), "stat")) as f:
+            text = f.read()
+    except OSError:
+        return None
+    pos = text.rfind(")")
+    if pos < 0:
+        return None
+    rest = text[pos + 1:].split()
+    if len(rest) <= 19 or rest[0] in ("Z", "X"):
+        return None
+    st = rest[19]
+    return st if st.isdigit() else None
+
+
+def _locks_held_by_pid(fd, expected_pid, proc_root="/proc"):
+    """Check /proc/locks for an active FLOCK WRITE lock held by `expected_pid`
+    on `fd`'s inode. Returns True if confirmed, False if /proc/locks was read
+    without a match, or None if /proc/locks could not be read."""
+    try:
+        st = os.fstat(fd)
+        with open(os.path.join(proc_root, "locks")) as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return None
+    want_pid = str(expected_pid)
+    want_ino = str(st.st_ino)
+    want_maj, want_min = os.major(st.st_dev), os.minor(st.st_dev)
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 6 or parts[1] != "FLOCK" or parts[3] != "WRITE" or parts[4] != want_pid:
+            continue
+        dev_ino = parts[5].split(":")
+        if len(dev_ino) != 3 or dev_ino[2] != want_ino:
+            continue
+        try:
+            maj, minor = int(dev_ino[0], 16), int(dev_ino[1], 16)
+        except ValueError:
+            continue
+        # On btrfs subvolumes, st_dev carries an anonymous major 00 while
+        # /proc/locks reports the superblock anonymous minor (also major 00).
+        if maj == 0 or (maj == want_maj and minor == want_min):
+            return True
+    return False
+
+
+def upgrade_lock_held(lock_path=None, *, expected_pid=None, expected_start_time=None, proc_root="/proc"):
     """True when a live process currently holds the exclusive flock on
-    aurora-speaker-upgrade's lock file."""
+    aurora-speaker-upgrade's lock file. Uses LOCK_SH | LOCK_NB for probing so
+    concurrent readers never see each other as an active upgrade. When
+    `expected_pid` and `expected_start_time` are given, verifies that exact
+    live process instance is the exclusive lock holder."""
     try:
         fd = os.open(lock_path or UPGRADE_LOCK, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
     except OSError:
         return False
     try:
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return True
+            st = os.fstat(fd)
         except OSError:
             return False
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        return False
+        if not stat.S_ISREG(st.st_mode) or st.st_uid not in (0, os.geteuid()):
+            return False
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            pass
+        except OSError:
+            return False
+        else:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            return False
+        if expected_pid is None:
+            return True
+        try:
+            pid = int(expected_pid)
+        except (TypeError, ValueError):
+            return False
+        st_str = str(expected_start_time or "")
+        if pid <= 0 or not st_str.isdigit():
+            return False
+        if proc_start_time(pid, proc_root) != st_str:
+            return False
+        kv = {}
+        try:
+            raw = os.pread(fd, 512, 0).decode("utf-8", errors="replace")
+        except OSError:
+            raw = ""
+        if raw.strip():
+            for line in raw.splitlines():
+                line = line.strip()
+                if not line or "=" not in line:
+                    return False
+                k, v = line.split("=", 1)
+                kv[k.strip()] = v.strip()
+            if kv.get("pid") != str(pid) or kv.get("start_time") != st_str:
+                return False
+        kernel_ok = _locks_held_by_pid(fd, pid, proc_root)
+        if kernel_ok is False:
+            return False
+        if kernel_ok is None and not kv:
+            return False
+        return True
     finally:
         os.close(fd)
+
+
+def _valid_bundle_dir(path, *, under_dir=None):
+    """Validate that `path` is a safe absolute path to an existing root-owned
+    (or current-euid in tests) directory, never a symlink. When `under_dir` is
+    given, requires `path` to lie inside `under_dir`."""
+    if not isinstance(path, str) or not path or not os.path.isabs(path):
+        return None
+    if not _SAFE_BUNDLE_PATH.match(path) or ".." in path.split(os.sep):
+        return None
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid not in (0, os.geteuid()):
+        return None
+    if under_dir is not None:
+        try:
+            base = os.path.realpath(under_dir)
+            real = os.path.realpath(path)
+        except OSError:
+            return None
+        if not real.startswith(base + os.sep):
+            return None
+    return path
 
 
 def _read_root_text(path):
@@ -1262,86 +1398,119 @@ def _read_root_text(path):
         return "invalid", None
 
 
-def active_trial(board, unit, *, trial_path=None, lock_path=None, boot_id_path=None):
-    """True only while aurora-speaker-upgrade is actively running an in-flight
-    live check trial for THIS (board, unit, boot_id) AND holding its lock.
-    A power cut clears /run (and changes boot_id); kill -9 immediately
-    releases the flock so the next gate or provision fails closed."""
+def active_trial_info(board, unit, *, trial_path=None, lock_path=None, boot_id_path=None, proc_root="/proc"):
+    """Return the parsed /run trial dict ONLY while the exact upgrade process
+    instance that wrote it (matching pid, start_time, and boot_id) is still
+    alive and holding the exclusive flock on aurora-speaker-upgrade.lock for
+    THIS (board, unit). Otherwise None."""
     if not board or not re.fullmatch(r"[0-9a-f]{64}", unit or ""):
-        return False
+        return None
     cur_boot = boot_id(boot_id_path)
     if not cur_boot:
-        return False
+        return None
     status, text = _read_root_text(trial_path or TRIAL_SETTING)
     if status != "ok":
-        return False
+        return None
     kv = {}
     for line in text.splitlines():
         line = line.strip()
         if not line:
             continue
         if "=" not in line:
-            return False
+            return None
         k, v = line.split("=", 1)
         kv[k.strip()] = v.strip()
     if (kv.get("interface") != "v2" or kv.get("board") != board
             or kv.get("unit") != unit or kv.get("boot_id") != cur_boot):
-        return False
-    return upgrade_lock_held(lock_path or UPGRADE_LOCK)
+        return None
+    pid_s = kv.get("pid", "")
+    st_s = kv.get("start_time", "")
+    if not pid_s.isdigit() or int(pid_s) <= 0 or not st_s.isdigit():
+        return None
+    if "bundle" in kv and _valid_bundle_dir(kv["bundle"]) is None:
+        return None
+    if not upgrade_lock_held(
+        lock_path or UPGRADE_LOCK,
+        expected_pid=int(pid_s),
+        expected_start_time=st_s,
+        proc_root=proc_root,
+    ):
+        return None
+    return kv
+
+
+def active_trial(board, unit, *, trial_path=None, lock_path=None, boot_id_path=None, proc_root="/proc"):
+    """True only while the exact aurora-speaker-upgrade process that wrote
+    /run/trial is actively running an in-flight live check for THIS
+    (board, unit, boot_id) AND holding its exclusive lock."""
+    return active_trial_info(
+        board, unit,
+        trial_path=trial_path, lock_path=lock_path,
+        boot_id_path=boot_id_path, proc_root=proc_root,
+    ) is not None
 
 
 def _legacy_interface_corroborated(setting_path, state_dir, board, unit):
     """Legacy bare 'v2\\n' (written before board+unit binding) is accepted only
-    when local root-owned records corroborate that THIS exact (board, unit)
-    was already verified working on this Mac — never when copied onto another
-    Mac or a fresh held install."""
-    if state_dir and prior_v2_running(state_dir, board, unit, record=False):
-        return True
+    when local root-owned store records prove THIS exact (board, unit) finished
+    verification (state.json has switched=True and the stored bundle manifest
+    matches board+unit). A state.json with switched=False is never accepted."""
     store_dir = os.path.dirname(setting_path)
     st_ok, st_text = _read_root_text(os.path.join(store_dir, "state.json"))
-    mf_ok, mf_text = _read_root_text(os.path.join(store_dir, "bundle", "manifest.json"))
-    if st_ok != "ok" or mf_ok != "ok":
+    if st_ok != "ok":
         return False
     try:
         st = json.loads(st_text)
-        mf = json.loads(mf_text)
     except ValueError:
         return False
-    if not isinstance(st, dict) or not isinstance(mf, dict):
+    if not isinstance(st, dict) or st.get("switched") is not True:
         return False
-    if st.get("switched") is not True:
-        return False
-    if mf.get("unit_id") != unit:
-        return False
-    if mf.get("board") is not None and mf.get("board") != board:
-        return False
-    return True
+    candidates = []
+    if isinstance(st.get("bundle"), str) and _valid_bundle_dir(st["bundle"], under_dir=store_dir):
+        candidates.append(os.path.join(st["bundle"], "manifest.json"))
+    candidates.append(os.path.join(store_dir, "bundle", "manifest.json"))
+    for mf_path in candidates:
+        mf_ok, mf_text = _read_root_text(mf_path)
+        if mf_ok != "ok":
+            continue
+        try:
+            mf = json.loads(mf_text)
+        except ValueError:
+            continue
+        if not isinstance(mf, dict):
+            continue
+        if mf.get("unit_id") != unit:
+            continue
+        if mf.get("board") is not None and mf.get("board") != board:
+            continue
+        return True
+    return False
 
 
-def persistent_interface_setting(path=None, board=None, unit=None, *, state_dir=None):
-    """Read the upgrade's persistent interface setting, bound to (board, unit).
-    Returns 'v2', 'unreadable', or None. A file copied from another Mac
-    (wrong board or unit, or bare 'v2' without local corroboration for this
-    Mac) returns None."""
+def persistent_interface_info(path=None, board=None, unit=None, *, state_dir=None):
+    """Read the upgrade's persistent interface setting, bound to (board, unit)
+    and optional committed `bundle=<dir>` path. Returns ('v2', info_dict),
+    ('unreadable', {}), or (None, {}). Fails closed if copied from another Mac
+    or if a named `bundle=` directory is missing or invalid."""
     path = path or UPGRADE_SETTING
     status, text = _read_root_text(path)
     if status == "unreadable":
-        return "unreadable"
+        return "unreadable", {}
     if status != "ok":
-        return None
+        return None, {}
     if not board or not re.fullmatch(r"[0-9a-f]{64}", unit or ""):
-        return None
+        return None, {}
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     if not lines:
-        return None
+        return None, {}
     if len(lines) == 1 and "=" not in lines[0]:
         if lines[0] != "v2":
-            return None
-        return "v2" if _legacy_interface_corroborated(path, state_dir, board, unit) else None
+            return None, {}
+        return ("v2", {}) if _legacy_interface_corroborated(path, state_dir, board, unit) else (None, {})
     kv = {}
     if "=" not in lines[0]:
         if lines[0] != "v2":
-            return None
+            return None, {}
         body = lines[1:]
         iface = "v2"
     else:
@@ -1349,19 +1518,51 @@ def persistent_interface_setting(path=None, board=None, unit=None, *, state_dir=
         iface = None
     for line in body:
         if "=" not in line:
-            return None
+            return None, {}
         k, v = line.split("=", 1)
         kv[k.strip()] = v.strip()
     if iface is None:
         iface = kv.get("interface")
     if iface != "v2" or kv.get("board") != board or kv.get("unit") != unit:
-        return None
-    return "v2"
+        return None, {}
+    if "bundle" in kv:
+        if _valid_bundle_dir(kv["bundle"], under_dir=os.path.dirname(path)) is None:
+            return None, {}
+    return "v2", kv
+
+
+def persistent_interface_setting(path=None, board=None, unit=None, *, state_dir=None):
+    """Read the upgrade's persistent interface setting, bound to (board, unit).
+    Returns 'v2', 'unreadable', or None."""
+    return persistent_interface_info(path, board, unit, state_dir=state_dir)[0]
+
+
+def upgrade_bundle_override(path=None, board=None, unit=None, *, state_dir=None,
+                            trial_path=None, lock_path=None, boot_id_path=None,
+                            allow_trial=True, proc_root="/proc"):
+    """Return the active tuning bundle directory for THIS (board, unit):
+    1. During an active in-flight trial (owned by the live lock holder), the
+       trial's `bundle=` directory (never touching persistent state).
+    2. Otherwise, the atomically committed `bundle=` directory named in the
+       persistent interface pointer file.
+    3. Otherwise None (callers fall back to provision.conf / installer)."""
+    if allow_trial:
+        t = active_trial_info(
+            board, unit,
+            trial_path=trial_path, lock_path=lock_path,
+            boot_id_path=boot_id_path, proc_root=proc_root,
+        )
+        if t and t.get("bundle"):
+            return t["bundle"]
+    status, kv = persistent_interface_info(path or UPGRADE_SETTING, board, unit, state_dir=state_dir)
+    if status == "v2" and kv.get("bundle"):
+        return kv["bundle"]
+    return None
 
 
 def upgrade_interface_state(path=None, board=None, unit=None, *, state_dir=None,
                             trial_path=None, lock_path=None, boot_id_path=None,
-                            allow_trial=True):
+                            allow_trial=True, proc_root="/proc"):
     """Return 'v2' (verified persistent setting for this board+unit), 'trial'
     (in-flight /run trial for this board+unit+boot_id with held upgrade lock),
     'unreadable', or None."""
@@ -1369,7 +1570,8 @@ def upgrade_interface_state(path=None, board=None, unit=None, *, state_dir=None,
     if res in ("v2", "unreadable"):
         return res
     if allow_trial and active_trial(board, unit, trial_path=trial_path,
-                                    lock_path=lock_path, boot_id_path=boot_id_path):
+                                    lock_path=lock_path, boot_id_path=boot_id_path,
+                                    proc_root=proc_root):
         return "trial"
     return None
 
