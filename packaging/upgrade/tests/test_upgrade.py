@@ -1456,9 +1456,11 @@ class FirstBootNoSeatRetry(unittest.TestCase):
         )
 
     def test_no_speaker_card_dt_writes_one_sentence_desktop_notice(self):
+        from unittest import mock
         from aurora_speaker_upgrade import upgrade as up
         dt_err = up.Retry("the device tree describes no speaker card (no enabled apple,macaudio node with a Speaker link)")
-        res = self.run_upgrade(at_boot=True, prov_rc=0, wait_exc=dt_err, rows=False, mode="none", acoustic=5)
+        with mock.patch.object(up.unit, "dt_speaker_card", return_value=False):
+            res = self.run_upgrade(at_boot=True, prov_rc=0, wait_exc=dt_err, rows=False, mode="none", acoustic=5)
         self.assertIsInstance(res["exc"], up.Retry)
         self.assertEqual(
             res["desktop_notice"].strip(),
@@ -1466,7 +1468,8 @@ class FirstBootNoSeatRetry(unittest.TestCase):
         )
 
         card_err = up.Retry("no speaker card yet (waited 120 s)")
-        res2 = self.run_upgrade(at_boot=True, prov_rc=0, wait_exc=card_err, rows=False, mode="none", acoustic=5)
+        with mock.patch.object(up.unit, "dt_speaker_card", return_value=True):
+            res2 = self.run_upgrade(at_boot=True, prov_rc=0, wait_exc=card_err, rows=False, mode="none", acoustic=5)
         self.assertIsInstance(res2["exc"], up.Retry)
         self.assertEqual(
             res2["desktop_notice"].strip(),
