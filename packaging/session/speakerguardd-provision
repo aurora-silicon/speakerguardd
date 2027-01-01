@@ -773,9 +773,14 @@ def prepare_lock(p):
     so two preparers never race on /etc/speakerguardd, /var/lib/speakerguardd,
     /run/speakerguardd-graph, or the seat user's audio session. Direct child
     subprocesses spawned by the lock holder re-enter without deadlocking."""
-    if _held_by_ancestor(PREPARE_LOCK_ENV):
-        yield
-        return
+    if os.environ.get(PREPARE_LOCK_ENV):
+        if _held_by_ancestor(PREPARE_LOCK_ENV):
+            yield
+            return
+        # Parent passed PREPARE_LOCK via pass_fds and died (SIGKILL), reparenting
+        # this child while its inherited fd still holds LOCK_EX; opening a second
+        # fd and flocking would self-deadlock. Abort immediately to release it.
+        raise Failed("parent upgrade process exited while holding PREPARE_LOCK")
     os.makedirs(p.graph, mode=0o755, exist_ok=True)
     fd = os.open(p.prepare_lock, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
     try:
@@ -792,7 +797,7 @@ def _seat_pending_path(args, p):
     return sp
 
 
-def _read_upgrade_interface(p, board=None, unit=None):
+def _read_upgrade_interface(p, board=None, unit=None, *, is_child_prepare=False):
     return wiring.upgrade_interface_state(
         p.upgrade_interface,
         board,
@@ -800,10 +805,11 @@ def _read_upgrade_interface(p, board=None, unit=None):
         state_dir=p.state,
         trial_path=p.upgrade_trial,
         lock_path=p.upgrade_lock,
+        is_child_prepare=is_child_prepare,
     )
 
 
-def _read_upgrade_bundle(p, board=None, unit=None):
+def _read_upgrade_bundle(p, board=None, unit=None, *, is_child_prepare=False):
     return wiring.upgrade_bundle_override(
         p.upgrade_interface,
         board,
@@ -811,6 +817,7 @@ def _read_upgrade_bundle(p, board=None, unit=None):
         state_dir=p.state,
         trial_path=p.upgrade_trial,
         lock_path=p.upgrade_lock,
+        is_child_prepare=is_child_prepare,
     )
 
 
@@ -846,7 +853,13 @@ def wait_for_upgrade(p, lock_path=None, limit=UPGRADE_WAIT_S):
 def cmd_run(args, p):
     """`run`: the speakers (run_speakers), then the built-in microphone
     (mic_step). The exit status is the speakers' alone."""
-    with prepare_lock(p):
+    try:
+        cm = prepare_lock(p)
+        cm.__enter__()
+    except Failed as e:
+        log(f"FAILED: {e}")
+        return 1
+    try:
         # If an external invocation (speakerguardd-v2-provision.service) ran
         # while aurora-speaker-upgrade deferred or rolled back this boot's
         # switch (seat-pending present, no interface=v2, no SGV2_BUNDLE
@@ -876,6 +889,8 @@ def cmd_run(args, p):
         except Exception as e:  # noqa: BLE001 - spatial audio never changes the speakers' result
             log(f"spatial: internal error: {type(e).__name__}: {e}")
         return code
+    finally:
+        cm.__exit__(None, None, None)
 
 
 def cmd_mic(args, p):
@@ -906,6 +921,7 @@ def run_speakers(args, p):
     no_seat = False
     consent_upgrade = False
     trial_info = None
+    is_child_prepare = _held_by_ancestor(PREPARE_LOCK_ENV)
     try:
         af_blocked, af_why = wiring.amp_fault_blocked(p.upgrade_trial)
         if af_blocked:
@@ -918,11 +934,27 @@ def run_speakers(args, p):
         key, want_card, hw = machine_of(args.dt)
         import gen
         rec["voicing_pre"] = str(gen.runtime_voicing_enabled(rec["board"])).lower()
-        trial_info = wiring.active_trial_info(
+        # Unified write-once admission rule checked INSIDE PREPARE_LOCK (which
+        # cmd_run holds until write_conf completes): refuses amp-fault,
+        # blocked_boot_id, rejected, unreadable/corrupt interface or trial,
+        # and any guarded R1/R3 state where ADMIT_LOCK is free (unless this is
+        # upgrade's own child provision holding inherited PREPARE_LOCK).
+        admit_verdict, admit_detail = wiring.admission_decision(
             rec["board"], rec["unit"],
-            trial_path=p.upgrade_trial, lock_path=p.upgrade_lock,
+            setting_path=p.upgrade_interface,
+            state_dir=p.state,
+            trial_path=p.upgrade_trial,
+            lock_path=p.upgrade_lock,
+            is_child_prepare=is_child_prepare,
         )
-        upgrade_bundle = _read_upgrade_bundle(p, rec["board"], rec["unit"])
+        if admit_verdict in ("refuse_blocked", "refuse_guarded"):
+            raise Failed(admit_detail["reason"])
+        if admit_verdict == "normal" and admit_detail.get("pstatus") == "v2":
+            # Clean normal start (R0): remove any stale leftover interface.checked.
+            with contextlib.suppress(OSError):
+                os.unlink(wiring.interface_checked_path(p.upgrade_interface))
+        trial_info = admit_detail.get("trial") if admit_verdict in ("admit_trial", "admit_child_prepare") else None
+        upgrade_bundle = admit_detail.get("bundle")
         src, sargs = source_args(args, override, bundle=upgrade_bundle)
         cli = tuning_cli(args)
         ident = identify(cli, sargs)
@@ -940,7 +972,9 @@ def run_speakers(args, p):
                 store_dir=os.path.dirname(p.upgrade_interface),
             )
             if not existing:
-                iface_state = _read_upgrade_interface(p, rec["board"], rec["unit"])
+                iface_state = _read_upgrade_interface(
+                    p, rec["board"], rec["unit"], is_child_prepare=is_child_prepare,
+                )
                 if iface_state not in ("v2", "trial") and not getattr(args, "allow_unlisted", False):
                     raise Failed(
                         f"{ident.get('aid')}: not in playback_rows or boot_allow_aids and has no user consent yet "
@@ -989,12 +1023,25 @@ def run_speakers(args, p):
             pw = by_name(user)
             if pw is None:
                 raise Failed(f"seat user {user!r} disappeared")
-            if trial_info and upgrade_bundle and trial_info.get("bundle") == upgrade_bundle:
-                now_trial = wiring.active_trial_info(
-                    rec["board"], rec["unit"],
-                    trial_path=p.upgrade_trial, lock_path=p.upgrade_lock,
-                )
-                if not now_trial or now_trial.get("pid") != trial_info.get("pid") or now_trial.get("start_time") != trial_info.get("start_time"):
+            # Re-verify unified admission rule inside PREPARE_LOCK + host_lock
+            # right before writing speakerguardd.conf (no race window).
+            now_verdict, now_detail = wiring.admission_decision(
+                rec["board"], rec["unit"],
+                setting_path=p.upgrade_interface,
+                state_dir=p.state,
+                trial_path=p.upgrade_trial,
+                lock_path=p.upgrade_lock,
+                bundle=upgrade_bundle,
+                is_child_prepare=is_child_prepare,
+            )
+            if now_verdict in ("refuse_blocked", "refuse_guarded"):
+                raise Failed(f"speaker upgrade state changed before provisioning completed: {now_detail['reason']}")
+            if trial_info and now_verdict in ("admit_trial", "admit_child_prepare"):
+                now_trial = now_detail.get("trial")
+                if (not now_trial
+                        or now_trial.get("pid") != trial_info.get("pid")
+                        or now_trial.get("start_time") != trial_info.get("start_time")
+                        or now_trial.get("trial_id") != trial_info.get("trial_id")):
                     raise Failed("speaker upgrade trial ended before provisioning completed")
             rec.update(seat_user=user, seat_how=how)
             write_conf(p, conf_text(rec, key, user, pw.pw_uid, card, devices["speaker_dev"], p, src))

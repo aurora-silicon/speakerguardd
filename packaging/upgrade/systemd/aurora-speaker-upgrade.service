@@ -14,6 +14,10 @@ ConditionPathExists=/proc/device-tree/compatible
 
 [Service]
 Type=oneshot
+# Non-zero per-unit rate limit override (LogRateLimitIntervalSec=0 alone falls
+# back to journald.conf defaults in systemd).
+LogRateLimitIntervalSec=1s
+LogRateLimitBurst=1000000
 ExecStart=/usr/bin/aurora-speaker-upgrade run --at-boot
 # If this unit is killed mid-trial before committing, ensure any stale /run
 # trial is removed and an uncommitted speakerguardd-v2 trial is stopped or
@@ -30,7 +34,7 @@ SuccessExitStatus=1 2
 # restart a oneshot unit for a success.
 RestartForceExitStatus=4
 RestartSec=30
-TimeoutStartSec=900
+TimeoutStartSec=1260
 StateDirectory=aurora-speaker-upgrade
 StateDirectoryMode=0700
 

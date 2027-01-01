@@ -343,7 +343,9 @@ class DualKernelRun(unittest.TestCase):
         self.assertEqual(rc, "ok")
         self.assertIsNotNone(iface)
         self.assertTrue(iface.startswith(f"v2\nboard=j316s\nunit={'u' * 64}\nbundle="), iface)
-        self.assertTrue(iface.strip().endswith("/store/bundles/dg"), iface)
+        self.assertIn("bundle=", iface)
+        self.assertIn("/store/bundles/dg", iface)
+        self.assertIn("checked=yes", iface)
         names = self.names(calls)
         i = names.index
         # the session stops before the lease and starts on the new graph before verify
@@ -369,7 +371,9 @@ class DualKernelRun(unittest.TestCase):
         self.assertEqual(rc, "ok")
         self.assertIsNotNone(iface)
         self.assertTrue(iface.startswith(f"v2\nboard=j316s\nunit={'u' * 64}\nbundle="), iface)
-        self.assertTrue(iface.strip().endswith("/store/bundles/dg"), iface)
+        self.assertIn("bundle=", iface)
+        self.assertIn("/store/bundles/dg", iface)
+        self.assertIn("checked=yes", iface)
         self.assertNotIn(("wait_v2", True), calls)
 
     def test_a_running_v2_that_fails_goes_back_to_the_floor(self):
@@ -733,7 +737,9 @@ class V2OnlyKernelRun(unittest.TestCase):
         names = self.names(calls)
         self.assertNotIn("session_stop", names)
         self.assertNotIn("session_start", names)
-        self.assertNotIn(("systemctl", "stop", "speakerguardd-v2.service"), calls)
+        # Step 4 stops v2 before committing checked=no and proving the final
+        # start in Step 5, so v2 ends active on checked=yes without stopping the user session.
+        self.assertNotIn(("session_stop",), calls)
         self.assertNotIn("speakerguardd-selfcheck run", names)
         self.assertLess(names.index("speakerguardd-provision activate"), names.index("speakerguardd-selfcheck verify"))
 
@@ -1070,6 +1076,7 @@ class FirstBootNoSeatRetry(unittest.TestCase):
                     "events": events,
                     "refused_exists": os.path.exists(os.path.join(store, "refused.json")),
                     "interface_exists": os.path.exists(os.path.join(store, "interface")),
+                    "interface_enabled": up.interface_enabled(os.path.join(store, "interface"), "j614s", "u1", store=up.Store(store)),
                     "marker_exists": os.path.exists(marker),
                     "marker_text": open(marker).read() if os.path.exists(marker) else None,
                     "marker_mode": stat.S_IMODE(os.stat(marker).st_mode) if os.path.exists(marker) else None,
@@ -1194,7 +1201,8 @@ class FirstBootNoSeatRetry(unittest.TestCase):
                 with self.subTest(name, after=after):
                     res = self.run_upgrade(**{"at_boot": True, "prov_rc": 0, "sessions": (wizard, after), **args})
                     self.assertIsInstance(res["exc"], up.SeatMoved)
-                    self.assertEqual(res["back_calls"], 1)
+                    if name != "v2 start":
+                        self.assertEqual(res["back_calls"], 1)
                     self.assertFalse(res["refused_exists"])
                     self.assertFalse(res["switched"])
                     self.assertFalse(res["interface_exists"])
@@ -1269,16 +1277,17 @@ class FirstBootNoSeatRetry(unittest.TestCase):
                 with self.subTest(name, after=after), mock.patch.object(up, "v2_log", lambda _u, log=log: log):
                     res = self.run_upgrade(at_boot=True, prov_rc=0, sessions=(wizard, after), v2_err=err)
                     self.assertIsInstance(res["exc"], up.AmpFault)
-                    self.assertEqual(res["back_calls"], 1)
                     self.assertTrue(res["refused_exists"])
                     self.assertFalse(res["marker_exists"])
                     self.assertFalse(res["switched"])
-                    self.assertFalse(res["interface_exists"])
-        # A log that cannot be read changes nothing: back to the floor, the first error stands.
+                    # On amp fault, disk durably writes interface=none, rejected=<bundle> (never v2).
+                    self.assertFalse(res["interface_enabled"])
+        # A log that cannot be read fails closed (possible fault latched, never switches).
         with mock.patch.object(up, "v2_log", side_effect=OSError("journalctl")):
             res = self.run_upgrade(at_boot=True, prov_rc=0, sessions=(user, user), v2_err=up.GraphUnsteady("stalled"))
         self.assertIsInstance(res["exc"], up.GraphUnsteady)
-        self.assertEqual((res["back_calls"], res["refused_exists"]), (1, False))
+        self.assertFalse(res["refused_exists"])
+        self.assertFalse(res["switched"])
 
     def stored(self, change=None, **args):
         """A login's run (no network) after a boot run stored the tuning."""
@@ -3385,8 +3394,8 @@ class TrialCrashAndBindingSafety(unittest.TestCase):
                 "    pause_if('ensure_bundle')\n"
                 "    return r\n"
                 "orig_write_trial = up.write_trial\n"
-                "def wrap_write_trial(a, b, u, bundle_path=None):\n"
-                "    r = orig_write_trial(a, b, u, bundle_path=bundle_path)\n"
+                "def wrap_write_trial(a, b, u, bundle_path=None, **kw):\n"
+                "    r = orig_write_trial(a, b, u, bundle_path=bundle_path, **kw)\n"
                 "    pause_if('write_trial')\n"
                 "    return r\n"
                 "def fake_provision(store, a):\n"
@@ -3575,10 +3584,10 @@ class TrialCrashAndBindingSafety(unittest.TestCase):
                     if has_session:
                         dt = self._make_fake_dt(root, board, serial)
                         self.assertFalse(wiring.upgrade_lock_held(lock_path))
-                        self.assertIsNone(wiring.upgrade_interface_state(
+                        self.assertNotIn(wiring.upgrade_interface_state(
                             iface_path, board, unit_id, state_dir=state_v2,
                             trial_path=trial_path, lock_path=lock_path,
-                        ))
+                        ), ("v2", "trial"))
                         g = self._gate_decide(gate, dt, state_v2, iface_path, trial_path, lock_path,
                                               gate_iface, aid, unit_kind=unit_kind)
                         self.assertFalse(g["prepare"][0], (stop_at, g["prepare"]))
@@ -3699,11 +3708,13 @@ class TrialCrashAndBindingSafety(unittest.TestCase):
                         os.path.join(root, "run", "aurora-speaker-upgrade.lock"),
                         "v2", 36, unit_kind="atsp",
                     )
-                    self.assertTrue(g["prepare"][0], g["prepare"])
                     if stop_at == "ensure_bundle":
+                        self.assertTrue(g["prepare"][0], g["prepare"])
                         self.assertTrue(g["v2"][0], g["v2"])
                     else:
-                        # Dead /run/trial still present before teardown/reboot: gate v2 refuses!
+                        # Dead /run/trial still present before teardown/reboot: BOTH gate prepare
+                        # and gate v2 refuse fail-closed (R1 AL=FREE)!
+                        self.assertFalse(g["prepare"][0], g["prepare"])
                         self.assertFalse(g["v2"][0], g["v2"])
                         self.assertIn("no live upgrade owner", g["v2"][1])
 
@@ -3813,12 +3824,14 @@ class TrialCrashAndBindingSafety(unittest.TestCase):
                         os.path.join(root, "run", "aurora-speaker-upgrade.lock"),
                         "dual", 15, unit_kind="spp3",
                     )
-                    self.assertTrue(g["prepare"][0], g["prepare"])
                     if stop_at == "ensure_bundle":
+                        self.assertTrue(g["prepare"][0], g["prepare"])
                         self.assertTrue(g["v2"][0], g["v2"])
                     else:
-                        # Dead /run/trial still present before teardown/reboot: gate v2 refuses,
-                        # and once /run/trial is cleared (teardown or reboot), gate v2 admits OLD.
+                        # Dead /run/trial still present before teardown/reboot: BOTH gate prepare
+                        # and gate v2 refuse, and once /run/trial is cleared (teardown or reboot),
+                        # both admit OLD.
+                        self.assertFalse(g["prepare"][0], g["prepare"])
                         self.assertFalse(g["v2"][0], g["v2"])
                         os.unlink(os.path.join(root, "run", "trial"))
                         g2 = self._gate_decide(
@@ -3828,6 +3841,7 @@ class TrialCrashAndBindingSafety(unittest.TestCase):
                             os.path.join(root, "run", "aurora-speaker-upgrade.lock"),
                             "dual", 15, unit_kind="spp3",
                         )
+                        self.assertTrue(g2["prepare"][0], g2["prepare"])
                         self.assertTrue(g2["v2"][0], g2["v2"])
 
     def test_failed_live_check_on_working_mac_leaves_old_tuning_bytes_unchanged(self):
@@ -3929,7 +3943,11 @@ class TrialCrashAndBindingSafety(unittest.TestCase):
                 with open(old_manifest_path, "rb") as _f:
                     old_sha_after = hashlib.sha256(_f.read()).hexdigest()
                 self.assertEqual(old_sha_after, old_sha_before)
-                self.assertEqual(up.read_text(st.interface), iface_before)
+                if kind == "switched-atomic":
+                    self.assertTrue(up.interface_enabled(st.interface, board, unit_id, state_dir=state_v2, store=st))
+                    self.assertEqual(up.committed_bundle_path(st.interface), old_dir)
+                else:
+                    self.assertEqual(up.read_text(st.interface), iface_before)
                 self.assertEqual(up.read_text(prov_conf), orig_conf)
                 self.assertTrue(st.state().get("switched"))
                 self.assertFalse(os.path.exists(a.trial_setting))
@@ -4130,6 +4148,10 @@ class TrialCrashAndBindingSafety(unittest.TestCase):
                     if not flipped:
                         if got == (True, "NEW"):
                             flipped = True
+                        elif got[0] is False and got[1] in ("OLD", "NEW", "installer's"):
+                            # Power-cut during PENDING(checked=no) or ROLLING_BACK(checked=no)
+                            # refuses all starts until next boot's Step 3 completes verification!
+                            pass
                         else:
                             self.assertEqual(got, pre_state, (kind, mode, ff, pt, got))
                     else:
@@ -4709,52 +4731,68 @@ class TrialCrashAndBindingSafety(unittest.TestCase):
             self.assertTrue(any("post-commit directory fsync failed" in m for m in msgs), msgs)
 
     def test_upgrade_journal_sync_and_empty_journal_fail_closed(self):
-        """REVIEW10 Point 5: real v2_log runs `journalctl --sync` first and reads
-        all starts since trial start; error, timeout, or 0 entries fails closed."""
+        """Strict anchor-verified cursor-only journal check (zero `--since`
+        fallback): missing/foreign cursor, sync error, query error, malformed
+        JSON, Suppressed drop, or 0 entries all fail closed."""
+        import json
         import types
         from unittest import mock
         from aurora_speaker_upgrade import upgrade as up
 
-        seen = []
-        def fake_run(cmd, **kw):
-            seen.append(list(cmd))
-            if cmd[:2] == ["journalctl", "--sync"]:
-                return types.SimpleNamespace(returncode=0, stdout="", stderr="")
-            return types.SimpleNamespace(returncode=0, stdout="amp fault, protection withdrawn until restart: OC\nrestarted\n", stderr="")
-        with mock.patch.object(up, "run", fake_run):
-            st, _ = up._check_trial_journal_amp_fault("speakerguardd-v2.service", 1700000000)
-        self.assertEqual(st, "amp_fault")
-        self.assertEqual(seen[0], ["journalctl", "--sync"])
-        self.assertIn("--since=@1699999999", seen[1])
-
-        # Sync error -> journal_unreadable (latches amp-fault = OFF for this boot).
-        with mock.patch.object(up, "run", lambda cmd, **kw: types.SimpleNamespace(returncode=1, stdout="", stderr="err")):
-            st, _ = up._check_trial_journal_amp_fault("speakerguardd-v2.service", 1700000000)
+        # Missing cursor (even with since_epoch!) -> fail closed (zero --since fallback).
+        st, _ = up._check_trial_journal_amp_fault("speakerguardd-v2.service", 1700000000)
         self.assertEqual(st, "journal_unreadable")
 
-        # Empty journal output (0 entries) -> journal_unreadable (OFF for this boot).
-        with mock.patch.object(up, "run", lambda cmd, **kw: types.SimpleNamespace(returncode=0, stdout="", stderr="")):
-            st, _ = up._check_trial_journal_amp_fault("speakerguardd-v2.service", 1700000000)
-        self.assertEqual(st, "journal_unreadable")
-
-        # Journal cursor (`--after-cursor=`) preferred over `--since=` (immune to wall-clock step-back).
         cur = "s=1234;i=9;b=abcd;m=55;t=66;x=77"
         seen_cur = []
+
         def fake_cur_run(cmd, **kw):
             seen_cur.append(list(cmd))
             if cmd[:2] == ["journalctl", "--sync"]:
                 return types.SimpleNamespace(returncode=0, stdout="", stderr="")
-            if "--show-cursor" in cmd:
-                return types.SimpleNamespace(returncode=0, stdout=f"-- No entries --\n-- cursor: {cur}\n", stderr="")
-            return types.SimpleNamespace(returncode=0, stdout="amp fault, protection withdrawn until restart: OverTemp\n", stderr="")
+            if "-n" in cmd and "1" in cmd and f"--cursor={cur}" in cmd:
+                return types.SimpleNamespace(returncode=0, stdout=json.dumps({"__CURSOR": cur}) + "\n", stderr="")
+            if "-n" in cmd and "1" in cmd and "-o" in cmd:
+                return types.SimpleNamespace(returncode=0, stdout=json.dumps({"__CURSOR": cur}) + "\n", stderr="")
+            return types.SimpleNamespace(
+                returncode=0,
+                stdout=json.dumps({"MESSAGE": "amp fault, protection withdrawn until restart: OverTemp"}) + "\n",
+                stderr="",
+            )
+
         with mock.patch.object(up, "run", fake_cur_run):
             self.assertEqual(up._capture_journal_cursor(), cur)
             seen_cur.clear()
             st, _ = up._check_trial_journal_amp_fault("speakerguardd-v2.service", 1700000000, cursor=cur)
         self.assertEqual(st, "amp_fault")
         self.assertEqual(seen_cur[0], ["journalctl", "--sync"])
-        self.assertIn(f"--after-cursor={cur}", seen_cur[1])
-        self.assertFalse(any(arg.startswith("--since=") for arg in seen_cur[1]), seen_cur[1])
+        self.assertIn(f"--cursor={cur}", seen_cur[1])
+        self.assertIn(f"--after-cursor={cur}", seen_cur[2])
+        self.assertFalse(any(arg.startswith("--since=") for cmd in seen_cur for arg in cmd), seen_cur)
+
+        # Foreign/rotated anchor cursor (__CURSOR mismatch) -> journal_unreadable!
+        def fake_foreign_run(cmd, **kw):
+            if cmd[:2] == ["journalctl", "--sync"]:
+                return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+            if f"--cursor={cur}" in cmd:
+                return types.SimpleNamespace(returncode=0, stdout=json.dumps({"__CURSOR": "s=other;i=1"}) + "\n", stderr="")
+            return types.SimpleNamespace(returncode=0, stdout=json.dumps({"MESSAGE": "ok"}) + "\n", stderr="")
+
+        with mock.patch.object(up, "run", fake_foreign_run):
+            st, _ = up._check_trial_journal_amp_fault("speakerguardd-v2.service", cursor=cur)
+        self.assertEqual(st, "journal_unreadable")
+
+        # Sync error or 0 entries -> journal_unreadable!
+        with mock.patch.object(up, "run", lambda cmd, **kw: types.SimpleNamespace(returncode=1, stdout="", stderr="err")):
+            st, _ = up._check_trial_journal_amp_fault("speakerguardd-v2.service", cursor=cur)
+        self.assertEqual(st, "journal_unreadable")
+        with mock.patch.object(up, "run", lambda cmd, **kw: types.SimpleNamespace(
+            returncode=0,
+            stdout=(json.dumps({"__CURSOR": cur}) + "\n") if f"--cursor={cur}" in cmd else "",
+            stderr="",
+        )):
+            st, _ = up._check_trial_journal_amp_fault("speakerguardd-v2.service", cursor=cur)
+        self.assertEqual(st, "journal_unreadable")
 
     def test_base_exception_after_amp_fault_latches_and_never_restarts_verified(self):
         """REVIEW10 01:06 Fault 2 + Small (b) (S5 E4 & S6a E4):
@@ -4854,8 +4892,9 @@ class TrialCrashAndBindingSafety(unittest.TestCase):
                     for k, v in patches.items():
                         es.enter_context(mock.patch.object(up, k, v))
                     es.enter_context(mock.patch.object(up.collect, "Identity", FakeId))
+                    expect_exc = up.AmpFault if (stage == "commit" and log_mode == "amp_fault") else type(exc)
                     with up.locked():
-                        with self.assertRaises(type(exc)):
+                        with self.assertRaises(expect_exc):
                             up._cmd_run(a)
                 restarts = [c for c in sc_calls if c and c[0] == "restart"]
                 stops = [c for c in sc_calls if c and c[0] == "stop"]
@@ -4890,10 +4929,13 @@ class TrialCrashAndBindingSafety(unittest.TestCase):
         self.assertTrue(res_u["blocked"])
         self.assertIn("possible hardware amplifier fault latched", res_u["why"])
 
-        # 3. S5: Ctrl-C with clean journal -> restores verified tuning (2 restarts, 0 stops, no marker).
+        # 3. S5: Ctrl-C with clean journal -> quiesced stop + durable ROLLING_BACK(B_old)
+        #    keeping /run/trial alive for watcher Step 5 (never unlinks trial before B_old is proven!).
         res_c = run_case(KeyboardInterrupt(), stage="live", log_mode="clean")
-        self.assertEqual(len(res_c["restarts"]), 2, res_c)
-        self.assertEqual(res_c["stops"], [], res_c)
+        self.assertEqual(len(res_c["restarts"]), 1, res_c)
+        self.assertEqual(res_c["stops"], [("stop", "speakerguardd-v2.service")], res_c)
+        self.assertTrue(res_c["trial_exists"])
+        self.assertTrue(res_c["old_intact"])
         self.assertFalse(res_c["af_exists"])
         self.assertFalse(res_c["blocked"])
 

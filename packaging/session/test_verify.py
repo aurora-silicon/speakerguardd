@@ -297,27 +297,35 @@ class LeaseInterface(unittest.TestCase):
         pid = os.getpid()
         st = sgsc.wiring.proc_start_time(pid)
         self.assertIsNotNone(st)
+        admit = sgsc.wiring.admit_lock_path(self.trial)
         with open(self.trial, "w") as f:
             f.write(f"interface=v2\nboard=j416s\nunit={self.unit}\nboot_id={bid}\npid={pid}\nstart_time={st}\n")
-        # No lock held (e.g. upgrade process killed with SIGKILL) -> refused.
-        with self.assertRaises(sgsc.wiring.Refused):
-            sgsc.lease_interface(0, dt=self.dt, state=self.state)
-        self.assertEqual(self.sets, [])
-        # With exclusive flock held by this exact pid+start_time -> admitted.
-        fd = os.open(self.lock, os.O_RDWR | os.O_CREAT, 0o600)
+        # No ADMIT_LOCK held (even if UPGRADE_LOCK is held!) -> refused (R1).
+        lfd = os.open(self.lock, os.O_RDWR | os.O_CREAT, 0o600)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
-            # Wrong start_time must still refuse even while lock is held.
-            with open(self.trial, "w") as f:
-                f.write(f"interface=v2\nboard=j416s\nunit={self.unit}\nboot_id={bid}\npid={pid}\nstart_time=99999999999\n")
+            fcntl.flock(lfd, fcntl.LOCK_EX)
             with self.assertRaises(sgsc.wiring.Refused):
                 sgsc.lease_interface(0, dt=self.dt, state=self.state)
-            with open(self.trial, "w") as f:
-                f.write(f"interface=v2\nboard=j416s\nunit={self.unit}\nboot_id={bid}\npid={pid}\nstart_time={st}\n")
-            self.assertEqual(sgsc.lease_interface(0, dt=self.dt, state=self.state), "dual")
-            self.assertEqual(self.sets, ["Speaker Protection"])
+            self.assertEqual(self.sets, [])
+            # With ADMIT_LOCK held exclusively -> admitted (R2).
+            afd = os.open(admit, os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                fcntl.flock(afd, fcntl.LOCK_EX)
+                # Wrong boot_id must still refuse even while ADMIT_LOCK is held.
+                with open(self.trial, "w") as f:
+                    f.write(f"interface=v2\nboard=j416s\nunit={self.unit}\nboot_id=other-boot\npid={pid}\nstart_time={st}\n")
+                with self.assertRaises(sgsc.wiring.Refused):
+                    sgsc.lease_interface(0, dt=self.dt, state=self.state)
+                with open(self.trial, "w") as f:
+                    f.write(f"interface=v2\nboard=j416s\nunit={self.unit}\nboot_id={bid}\npid={pid}\nstart_time={st}\n")
+                self.assertEqual(sgsc.lease_interface(0, dt=self.dt, state=self.state), "dual")
+                self.assertEqual(self.sets, ["Speaker Protection"])
+            finally:
+                fcntl.flock(afd, fcntl.LOCK_UN)
+                os.close(afd)
         finally:
-            os.close(fd)
+            fcntl.flock(lfd, fcntl.LOCK_UN)
+            os.close(lfd)
 
     def test_the_upgrade_tool_may_switch_before_its_setting(self):
         self.assertEqual(sgsc.lease_interface(0, switch=True, dt=self.dt, state=self.state), "dual")

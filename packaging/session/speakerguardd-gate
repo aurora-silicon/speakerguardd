@@ -44,12 +44,15 @@ Exit 0: start the unit. Exit 1: skip it (systemd logs the condition).
 The reason goes to stderr, so the journal says why.
 """
 import argparse
+import contextlib
 import errno
 import fcntl
 import json
 import os
 import re
+import secrets
 import select
+import signal
 import stat
 import subprocess
 import sys
@@ -68,9 +71,20 @@ CONTROL = "Speaker Protection"
 INTERFACE_CONTROL = "Speaker Protection Interface"
 UPGRADE_SETTING = wiring.UPGRADE_SETTING
 TRIAL_SETTING = wiring.TRIAL_SETTING
+ADMIT_LOCK = wiring.ADMIT_LOCK
 UPGRADE_LOCK = wiring.UPGRADE_LOCK
+PREPARE_LOCK = "/run/speakerguardd-graph/prepare.lock"
+PREPARE_LOCK_ENV = "SGV2_PREPARE_LOCK_PID"
+UPGRADE_LOCK_ENV = "SGV2_UPGRADE_LOCK_PID"
 SEAT_PENDING = "/run/aurora-speaker-upgrade/seat-pending"
 SPEAKERGUARDD_CONF = "/etc/speakerguardd/speakerguardd.conf"
+PRE_COMMIT_DEADLINE_S = float(os.environ.get("SGV2_WATCH_PRE_COMMIT_S", "360"))
+FINAL_CHECK_DEADLINE_S = float(os.environ.get("SGV2_WATCH_FINAL_CHECK_S", "480"))
+PREPARE_LOCK_WAIT_S = float(os.environ.get("SGV2_PREPARE_LOCK_WAIT_S", "30"))
+ADMIT_LOCK_WAIT_S = 2.0
+GRANT_WAIT_S = float(os.environ.get("SGV2_GRANT_WAIT_S", "30"))
+CLEANUP_BACKOFF_S = float(os.environ.get("SGV2_CLEANUP_BACKOFF_S", "1.0"))
+_REAL_SUBPROCESS_RUN = subprocess.run
 PROVISION_BINS = (
     "/usr/libexec/speakerguardd/speakerguardd-provision",
     "/usr/libexec/speakerguardd-v2/speakerguardd-provision",
@@ -377,10 +391,176 @@ def _unlink_dead_trial(trial_path, dead_pid, dead_start_time, dead_boot_id, proc
         return False
 
 
-def _wait_pid_exit(pid, expected_start_time, proc_root="/proc"):
+def _fsync_dir(d):
+    if not d:
+        return
+    fd = os.open(d, os.O_RDONLY | os.O_CLOEXEC)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _write_atomic_root(path, text, mode=0o600, dir_mode=0o700):
+    """Write a root-only regular file atomically with O_NOFOLLOW, fsync, and
+    directory fsync. Cleans up temp file on any pre-replace error."""
+    d = os.path.dirname(path)
+    if d and not os.path.isdir(d):
+        os.makedirs(d, mode=dir_mode, exist_ok=True)
+        os.chmod(d, dir_mode)
+    tmp = f"{path}.{os.getpid()}.new"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC | os.O_NOFOLLOW, mode)
+    try:
+        os.fchmod(fd, mode)
+        data = text.encode("utf-8")
+        view = memoryview(data)
+        while view:
+            n = os.write(fd, view)
+            if n <= 0:
+                raise OSError("short write")
+            view = view[n:]
+        os.fsync(fd)
+    except BaseException:
+        os.close(fd)
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+    os.close(fd)
+    os.replace(tmp, path)
+    _fsync_dir(d)
+
+
+def _write_interface_kv(setting, kv):
+    _write_atomic_root(setting, wiring.format_interface_kv(kv), mode=0o600, dir_mode=0o700)
+
+
+def _write_interface_checked(setting, kv):
+    cpath = wiring.interface_checked_path(setting)
+    _write_atomic_root(cpath, wiring.format_interface_kv(wiring.expected_checked_kv(kv)), mode=0o600, dir_mode=0o700)
+    return cpath
+
+
+def _delete_interface_checked(setting):
+    with contextlib.suppress(OSError):
+        os.unlink(wiring.interface_checked_path(setting))
+
+
+def _ensure_admit_lock_file(admit_path):
+    d = os.path.dirname(admit_path)
+    if d and not os.path.isdir(d):
+        os.makedirs(d, mode=0o700, exist_ok=True)
+    fd = os.open(admit_path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+    finally:
+        os.close(fd)
+
+
+def _acquire_admit_lock(admit_path, timeout_s=ADMIT_LOCK_WAIT_S):
+    """Acquire root-only ADMIT_LOCK exclusively (`O_CLOEXEC`, never inherited)
+    with bounded retries so brief `LOCK_SH` probes never falsely abort."""
+    d = os.path.dirname(admit_path)
+    if d and not os.path.isdir(d):
+        os.makedirs(d, mode=0o700, exist_ok=True)
+    fd = os.open(admit_path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+    except OSError:
+        pass
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                os.close(fd)
+                return None
+            time.sleep(0.01)
+        except OSError:
+            os.close(fd)
+            return None
+
+
+def _release_admit_lock(fd):
+    """Release ADMIT_LOCK with ZERO `/run` writes (cannot fail on EIO/ENOSPC)."""
+    if fd is None:
+        return
+    try:
+        with contextlib.suppress(OSError):
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+
+
+def _prepare_lock_path_for(setting=None, explicit=None, trial_path=None):
+    if explicit:
+        return explicit
+    if trial_path and str(trial_path) != TRIAL_SETTING:
+        d = os.path.dirname(str(trial_path))
+        if d:
+            return os.path.join(d, "prepare.lock")
+    return PREPARE_LOCK
+
+
+def _acquire_prepare_lock(prep_lock_path, timeout_s=None):
+    """Acquire PREPARE_LOCK exclusively with bounded timeout (30 s). Returns
+    open fd on success, or None on timeout/error (caller must treat as not
+    closed: no commit, no restart, keep record)."""
+    if timeout_s is None:
+        timeout_s = PREPARE_LOCK_WAIT_S
+    d = os.path.dirname(prep_lock_path)
+    if d and not os.path.isdir(d):
+        try:
+            os.makedirs(d, mode=0o755, exist_ok=True)
+        except OSError:
+            return None
+    try:
+        fd = os.open(prep_lock_path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+    except OSError as e:
+        log(f"could not open PREPARE_LOCK {prep_lock_path}: {e}")
+        return None
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                log(f"timed out after {timeout_s:.1f}s waiting for PREPARE_LOCK {prep_lock_path}")
+                os.close(fd)
+                return None
+            time.sleep(0.025)
+        except OSError as e:
+            log(f"flock failed on PREPARE_LOCK {prep_lock_path}: {e}")
+            os.close(fd)
+            return None
+
+
+def _release_prepare_lock(fd):
+    if fd is None:
+        return
+    try:
+        with contextlib.suppress(OSError):
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+
+
+def _wait_pid_exit(pid, expected_start_time, proc_root="/proc", *,
+                   setting=None, board=None, unit=None, state=None,
+                   pre_commit_s=None, final_check_s=None):
     """Open a pidfd for `pid`, verify its `/proc/<pid>/stat` start time AFTER
-    opening (so a reused PID never matches), and block until that exact process
-    exits."""
+    opening (zero PID-reuse race), and block until that exact process exits.
+    Enforces per-phase frozen-owner deadlines on `CLOCK_MONOTONIC` (pauses
+    during system sleep), killing a hung owner strictly via
+    `signal.pidfd_send_signal(pfd, SIGKILL)`."""
+    if pre_commit_s is None:
+        pre_commit_s = PRE_COMMIT_DEADLINE_S
+    if final_check_s is None:
+        final_check_s = FINAL_CHECK_DEADLINE_S
     pfd = None
     try:
         pfd = os.pidfd_open(int(pid), 0)
@@ -391,15 +571,39 @@ def _wait_pid_exit(pid, expected_start_time, proc_root="/proc"):
     try:
         if wiring.proc_start_time(pid, proc_root=proc_root) != str(expected_start_time):
             return
+        phase = "pre_commit"
+        phase_start = time.monotonic()
+        if setting and board and unit:
+            ps, _ = wiring.persistent_interface_info(setting, board, unit, state_dir=state)
+            if ps == "pending":
+                phase = "final_check"
+        killed_hung = False
         if pfd is not None:
             poller = select.poll()
             poller.register(pfd, select.POLLIN)
             while True:
                 try:
-                    if poller.poll():
-                        return
+                    ev = poller.poll(1000)
                 except InterruptedError:
                     continue
+                if ev:
+                    return
+                if not killed_hung:
+                    if phase == "pre_commit" and setting and board and unit:
+                        ps, _ = wiring.persistent_interface_info(setting, board, unit, state_dir=state)
+                        if ps == "pending":
+                            phase = "final_check"
+                            phase_start = time.monotonic()
+                    limit = final_check_s if phase == "final_check" else pre_commit_s
+                    if limit > 0 and (time.monotonic() - phase_start) >= limit:
+                        log(f"trial owner pid={pid} exceeded {phase} CLOCK_MONOTONIC deadline ({limit:.0f}s); sending SIGKILL via pidfd")
+                        try:
+                            signal.pidfd_send_signal(pfd, signal.SIGKILL)
+                        except OSError as e:
+                            if e.errno == errno.ESRCH:
+                                return
+                            log(f"pidfd_send_signal(SIGKILL) failed for pid={pid}: {e}")
+                        killed_hung = True
         else:
             while wiring.proc_start_time(pid, proc_root=proc_root) == str(expected_start_time):
                 time.sleep(0.05)
@@ -431,23 +635,58 @@ def _v2_is_active(v2_unit):
 STOP_RETRY_PAUSE_S = 1.0
 
 
-def _v2_may_run(v2_unit):
-    """True unless systemd explicitly confirms `v2_unit` is inactive or failed."""
+def _v2_unit_props(v2_unit):
     try:
         r = subprocess.run(
-            ["systemctl", "show", "-p", "ActiveState", "--value", v2_unit],
+            ["systemctl", "show", "-p", "ActiveState", "-p", "SubState", "-p", "Job",
+             "-p", "MainPID", "-p", "ControlPID", v2_unit],
             capture_output=True, text=True, timeout=10,
         )
     except (OSError, subprocess.TimeoutExpired):
+        return None
+    if r.returncode != 0:
+        return None
+    props = {}
+    raw_lines = [ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip()]
+    for line in raw_lines:
+        if "=" in line:
+            k, v = line.split("=", 1)
+            props[k.strip()] = v.strip()
+    if not props and len(raw_lines) == 1:
+        props["ActiveState"] = raw_lines[0]
+    return props
+
+
+def _v2_may_run(v2_unit):
+    """True unless systemd explicitly confirms `v2_unit` is quiesced down:
+    ActiveState in (inactive, failed), SubState in (dead, failed), Job == '',
+    MainPID == 0, and ControlPID == 0 (reaps any paused gate inside unit)."""
+    props = _v2_unit_props(v2_unit)
+    if not props:
         return True
-    return r.returncode != 0 or (r.stdout or "").strip() not in ("inactive", "failed")
+    active = props.get("ActiveState", "")
+    sub = props.get("SubState", "")
+    job = props.get("Job", "")
+    mpid = props.get("MainPID", "0")
+    cpid = props.get("ControlPID", "0")
+    # Support legacy test doubles that only print ActiveState (no SubState).
+    if active not in ("inactive", "failed"):
+        return True
+    if sub and sub not in ("dead", "failed"):
+        return True
+    if job:
+        return True
+    if mpid not in ("", "0") or cpid not in ("", "0"):
+        return True
+    return False
 
 
 def _stop_and_deactivate(v2_unit):
     """Stop `v2_unit` and deactivate the speaker graph. Returns True only when
-    systemd confirms `v2_unit` is inactive or failed; otherwise pauses and
-    returns False so the caller keeps `/run/trial` and exits non-zero for
-    systemd Restart=on-failure to try again."""
+    systemd confirms `v2_unit` is quiesced down (ActiveState in inactive/failed,
+    SubState in dead/failed, Job == '', MainPID == 0, ControlPID == 0);
+    otherwise pauses and returns False so the caller keeps `/run/trial` and
+    exits non-zero for systemd Restart=on-failure to try again."""
     try:
         subprocess.run(["systemctl", "stop", v2_unit], capture_output=True, text=True, timeout=30)
     except (OSError, subprocess.TimeoutExpired) as e:
@@ -458,12 +697,40 @@ def _stop_and_deactivate(v2_unit):
             subprocess.run([pbin, "deactivate"], capture_output=True, text=True, timeout=15)
         except (OSError, subprocess.TimeoutExpired) as e:
             log(f"speakerguardd-provision deactivate failed: {e}")
-    if _v2_may_run(v2_unit):
-        log(f"{v2_unit} still runs after stop; retrying")
-        if STOP_RETRY_PAUSE_S > 0:
-            time.sleep(STOP_RETRY_PAUSE_S)
-        return False
+    # Wait briefly for any ControlPID / Job to finish settling after stop.
+    settle_deadline = time.monotonic() + 5.0
+    while _v2_may_run(v2_unit):
+        if time.monotonic() >= settle_deadline:
+            log(f"{v2_unit} still not quiesced after stop; retrying")
+            if STOP_RETRY_PAUSE_S > 0:
+                time.sleep(STOP_RETRY_PAUSE_S)
+            return False
+        time.sleep(0.1)
     return True
+
+
+def _ensure_v2_active_once(v2_unit):
+    """After `checked=yes` and `/run/trial` is unlinked: if `v2_unit` is not
+    active (e.g. a login/seat/wake restart was refused during the final check),
+    start `v2_unit` ONCE normally (zero watchers)."""
+    props = _v2_unit_props(v2_unit)
+    if props and props.get("ActiveState") == "activating":
+        end = time.monotonic() + 10.0
+        while time.monotonic() < end:
+            props = _v2_unit_props(v2_unit)
+            if not props or props.get("ActiveState") != "activating":
+                break
+            time.sleep(0.1)
+    if _v2_is_active(v2_unit):
+        return True
+    log(f"{v2_unit} is inactive after promotion/unlink; starting once normally")
+    try:
+        subprocess.run(["systemctl", "reset-failed", v2_unit], capture_output=True, text=True, timeout=15)
+        r = subprocess.run(["systemctl", "start", v2_unit], capture_output=True, text=True, timeout=60)
+        return r.returncode == 0
+    except (OSError, subprocess.TimeoutExpired) as e:
+        log(f"post-unlink normal start of {v2_unit} failed: {e}")
+        return False
 
 
 # Growing pauses between bounded verified-tuning restart attempts (3 tries total).
@@ -472,11 +739,8 @@ RESTART_BACKOFFS = (0.5, 2.0, 5.0)
 
 def _bounded_restart_verified(v2_unit):
     """Attempt to restart `v2_unit` onto the verified tuning with bounded
-    timeouts and growing pauses (max 3 attempts). If all attempts fail or time
-    out, fail closed (stop + deactivate = OFF). Returns True when `v2_unit` is
-    active on the verified tuning OR confirmed inactive/failed; returns False
-    only when the final fail-closed stop left `v2_unit` running so the watcher
-    exits non-zero and retries stopping it."""
+    timeouts and growing pauses (max 3 attempts). Kept for compatibility and
+    fallback paths."""
     max_tries = len(RESTART_BACKOFFS)
     for attempt in range(max_tries):
         if attempt > 0:
@@ -494,9 +758,9 @@ def _bounded_restart_verified(v2_unit):
 
 
 def _append_amp_fault_kind(af_path, kind):
-    """Best-effort append of `amp_fault=<confirmed|possible>` after atomic
-    rename(trial -> amp-fault). Ignored on ENOSPC/EIO so the already-latched
-    marker is never disturbed."""
+    """Best-effort append of `fault_kind=<confirmed|possible|unchecked>` (and
+    legacy `amp_fault=<kind>`) after atomic rename(trial -> amp-fault). Ignored
+    on ENOSPC/EIO so the already-latched marker is never disturbed."""
     try:
         fd = os.open(af_path, os.O_RDWR | os.O_APPEND | os.O_CLOEXEC | os.O_NOFOLLOW)
         try:
@@ -504,49 +768,41 @@ def _append_amp_fault_kind(af_path, kind):
             st = os.fstat(fd)
             if st.st_size > 0 and os.pread(fd, 1, st.st_size - 1) != b"\n":
                 prefix = b"\n"
-            os.write(fd, prefix + f"amp_fault={kind}\n".encode("utf-8"))
-            try:
+            os.write(fd, prefix + f"fault_kind={kind}\namp_fault={kind}\n".encode("utf-8"))
+            with contextlib.suppress(OSError):
                 os.fsync(fd)
-            except OSError:
-                pass
         finally:
             os.close(fd)
     except OSError:
         pass
 
 
-def _latch_amp_fault_marker(trial_path, *, possible=False):
+def _latch_amp_fault_marker(trial_path, *, possible=False, kind=None):
     """Atomically rename `trial_path` -> `amp-fault` in the same /run directory
     (needs zero extra space and already carries boot_id), then best-effort tag
-    `amp_fault=confirmed|possible`. Falls back to writing `amp-fault` directly
-    if `trial_path` is absent."""
+    `fault_kind=<confirmed|possible|unchecked>`. Falls back to writing
+    `amp-fault` directly only if `trial_path` is absent."""
     af_path = wiring.amp_fault_path(trial_path)
     af_dir = os.path.dirname(af_path)
-    kind = "possible" if possible else "confirmed"
+    k = kind or ("possible" if possible else "confirmed")
     try:
         if trial_path and os.path.lexists(trial_path):
             os.replace(trial_path, af_path)
-            _append_amp_fault_kind(af_path, kind)
+            _append_amp_fault_kind(af_path, k)
         else:
             if af_dir:
                 os.makedirs(af_dir, mode=0o700, exist_ok=True)
             tmp = f"{af_path}.{os.getpid()}.new"
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
             try:
-                os.write(fd, f"boot_id={wiring.boot_id()}\namp_fault={kind}\n".encode("utf-8"))
+                os.write(fd, f"boot_id={wiring.boot_id()}\nfault_kind={k}\namp_fault={k}\n".encode("utf-8"))
                 os.fsync(fd)
             finally:
                 os.close(fd)
             os.replace(tmp, af_path)
         if af_dir:
-            try:
-                dfd = os.open(af_dir, os.O_RDONLY | os.O_CLOEXEC)
-                try:
-                    os.fsync(dfd)
-                finally:
-                    os.close(dfd)
-            except OSError:
-                pass
+            with contextlib.suppress(OSError):
+                _fsync_dir(af_dir)
         return True
     except OSError as e:
         log(f"could not latch amp-fault marker {af_path}: {e}")
@@ -571,28 +827,32 @@ def _trial_already_cleaned(board, unit, trial_bundle, dead_pid, dead_start_time,
     af_blocked, _ = wiring.amp_fault_blocked(trial_path)
     if af_blocked:
         return False
+    pstatus, pkv = wiring.persistent_interface_info(setting, board, unit, state_dir=state)
+    if pstatus in ("pending", "blocked", "unreadable"):
+        return False
     t_status, raw_t = wiring.raw_trial_state(trial_path)
     if t_status == "unreadable":
         return False
     if t_status == "ok":
         if _trial_matches_dead(raw_t, dead_pid, dead_start_time, dead_boot_id, trial_id=trial_id):
             return False
-        # Another live upgrade has already replaced /run/trial with its own trial.
         cur_live = wiring.active_trial_info(
             board, unit, trial_path=trial_path, lock_path=lock_path, proc_root=proc_root,
         )
         if cur_live and not _trial_matches_dead(cur_live, dead_pid, dead_start_time, dead_boot_id, trial_id=trial_id):
             return True
-    # /run/trial is absent: check whether the old trial invocation/tuning is also gone.
     if v2_inv_id:
         cur_inv = _read_v2_invocation_id(v2_unit)
         if cur_inv and cur_inv == v2_inv_id and _v2_is_active(v2_unit):
             return False
     cur_tuning = _read_sgv2_tuning(conf_path)
     if trial_bundle and cur_tuning == trial_bundle:
-        pstatus, pkv = wiring.persistent_interface_info(setting, board, unit, state_dir=state)
         if not (pstatus == "v2" and pkv.get("bundle") == trial_bundle):
             return False
+    # Even if /run/trial is gone and interface is checked=yes, don't exit if v2
+    # is inactive (a start may have been refused during the final check).
+    if pstatus == "v2" and trial_id and pkv.get("trial_id") == trial_id and not _v2_is_active(v2_unit):
+        return False
     return True
 
 
@@ -600,9 +860,7 @@ def _acquire_upgrade_lock(lock_path, *, board, unit, trial_bundle, trial_path, d
                           dead_boot_id="", setting=UPGRADE_SETTING, state="/var/lib/speakerguardd",
                           v2_unit="speakerguardd.service", conf_path=SPEAKERGUARDD_CONF,
                           proc_root="/proc", trial_id="", v2_inv_id="", timeout_s=120.0):
-    """Acquire exclusive flock on `lock_path` and hold it across teardown.
-    Returns fd on success, or None if another live upgrade has already taken
-    ownership and completely cleaned up this dead trial."""
+    """Acquire exclusive flock on `lock_path` and hold it across teardown."""
     d = os.path.dirname(lock_path)
     if d:
         os.makedirs(d, mode=0o755, exist_ok=True)
@@ -633,22 +891,526 @@ def _acquire_upgrade_lock(lock_path, *, board, unit, trial_bundle, trial_path, d
 
 
 def _amp_fault_this_boot(trial_path):
-    """True when an ephemeral /run amp-fault marker is active for the current
-    boot OR exists and cannot be read/validated (fail-closed)."""
     blocked, _ = wiring.amp_fault_blocked(trial_path)
     return blocked
+
+
+def _active_target_rejected(pstatus, pkv, raw_t):
+    """True when disk `interface` already durably rejected either the active
+    target bundle OR the current `/run/trial` bundle (catches same-boot failed
+    rename on `ROLLING_BACK(B_old, rejected=B_new)` where `trial.bundle==B_new`,
+    while allowing next-boot Step 3 where `trial.bundle==B_old`)."""
+    rej = (pkv or {}).get("rejected", "")
+    if not rej:
+        return False
+    if pstatus == "rejected":
+        return True
+    if pstatus == "pending":
+        target = pkv.get("bundle", "")
+        if target and wiring._same_path(rej, target):
+            return True
+    t_bundle = (raw_t or {}).get("bundle", "")
+    return bool(t_bundle) and wiring._same_path(rej, t_bundle)
+
+
+def _write_durable_fault_rejection(setting, board, unit, *, failed_bundle, old_bundle,
+                                   trial_id, mode, reason_kind, commit_boot_id="",
+                                   commit_cursor=""):
+    """Write durable disk rejection FIRST before renaming `/run/trial` -> `/run/amp-fault`:
+    - If `mode == 'upgrade'` and valid `old_bundle` != `failed_bundle`:
+      write fresh `interface.checked` for `OLD(old_bundle, checked=yes, rejected=failed_bundle)`
+      and atomically replace `interface` with `ROLLING_BACK(old_bundle, mode=rollback,
+      checked=no, attempt=0, attempt_result=clean, rejected=failed_bundle, reason=reason_kind)`.
+    - Otherwise (`U`, `old_bundle == failed_bundle`, or `mode == 'rollback'`):
+      write `interface=none, board, unit, rejected=failed_bundle, reason=reason_kind`
+      and delete `interface.checked`.
+    Returns True on disk write success, False on OSError (fail-closed: caller keeps
+    `checked=no` / `/run/trial` and never starts v2)."""
+    store_dir = os.path.dirname(setting)
+    has_distinct_old = (
+        mode == "upgrade"
+        and bool(old_bundle)
+        and bool(failed_bundle)
+        and not wiring._same_path(old_bundle, failed_bundle)
+        and wiring._valid_bundle_dir(old_bundle, under_dir=store_dir) is not None
+    )
+    try:
+        if has_distinct_old:
+            rb_kv = {
+                "interface": "v2",
+                "board": board,
+                "unit": unit,
+                "bundle": old_bundle,
+                "trial_id": trial_id or "",
+                "mode": "rollback",
+                "checked": "no",
+                "commit_boot_id": commit_boot_id or wiring.boot_id(),
+                "commit_cursor": commit_cursor or "",
+                "attempt": "0",
+                "attempt_result": "clean",
+                "rejected": failed_bundle,
+                "reason": reason_kind,
+            }
+            _write_interface_checked(setting, rb_kv)
+            _write_interface_kv(setting, rb_kv)
+        else:
+            rej_kv = {
+                "interface": "none",
+                "board": board,
+                "unit": unit,
+                "rejected": failed_bundle or "unknown",
+                "reason": reason_kind,
+            }
+            _write_interface_kv(setting, rej_kv)
+            _delete_interface_checked(setting)
+        return True
+    except OSError as e:
+        log(f"could not write durable rejection to {setting}: {e}")
+        return False
+
+
+def _write_boot_blocked(setting, board, unit, existing_kv, cur_boot):
+    """Preserve all existing `interface` fields (`OLD`, `PENDING`, `ROLLING_BACK`,
+    or `NONE`) and add `blocked_boot_id=<cur_boot>, blocked_reason=confirmed_pretrial`
+    so this boot stays blocked even if `/run` marker creation fails, without
+    overwriting a good tuning for the next boot."""
+    kv = dict(existing_kv or {})
+    if not kv.get("interface"):
+        kv["interface"] = "none"
+    kv["board"] = board
+    kv["unit"] = unit
+    kv["blocked_boot_id"] = cur_boot
+    kv["blocked_reason"] = "confirmed_pretrial"
+    try:
+        _write_interface_kv(setting, kv)
+        return True
+    except OSError as e:
+        log(f"could not write blocked_boot_id to {setting}: {e}")
+        return False
+
+
+def _run_child_provision_for_rollback(prep_lock_path, *, dt=DT, setting=None, trial_path=None,
+                                      lock_path=None, state=None, conf_path=None):
+    """Re-run speakerguardd-provision as a child holding inherited PREPARE_LOCK
+    (`pass_fds=(prep_fd,)`) so `speakerguardd.conf` switches back to `B_old`
+    before `ROLLING_BACK` starts `v2_unit`."""
+    pbin = _provision_bin()
+    if not (os.path.isfile(pbin) and os.access(pbin, os.X_OK)):
+        log(f"speakerguardd-provision not found at {pbin} for rollback")
+        return False
+    prep_fd = _acquire_prepare_lock(prep_lock_path)
+    if prep_fd is None:
+        return False
+    try:
+        env = dict(os.environ)
+        env[PREPARE_LOCK_ENV] = str(os.getpid())
+        argv = [pbin, "run", "--force"]
+        if dt != DT:
+            argv.extend(["--dt", dt])
+        if setting and setting != UPGRADE_SETTING:
+            argv.extend(["--upgrade-interface", setting])
+        if trial_path and trial_path != TRIAL_SETTING:
+            argv.extend(["--upgrade-trial", trial_path])
+        if lock_path and lock_path != UPGRADE_LOCK:
+            argv.extend(["--upgrade-lock", lock_path])
+        if state and state != "/var/lib/speakerguardd":
+            argv.extend(["--state", state])
+        if conf_path and conf_path != SPEAKERGUARDD_CONF:
+            argv.extend(["--conf", conf_path])
+        r = subprocess.run(
+            argv,
+            capture_output=True, text=True, timeout=120,
+            env=env, pass_fds=(prep_fd,), umask=0o022,
+        )
+        if r.returncode != 0:
+            log(f"rollback provision exited {r.returncode}: {(r.stderr or r.stdout).strip()[-400:]}")
+            return False
+        return True
+    except (OSError, subprocess.SubprocessError) as e:
+        log(f"rollback provision failed: {e}")
+        return False
+    finally:
+        _release_prepare_lock(prep_fd)
+
+
+def _wait_v2_ready_or_granted(v2_unit, c_pre_final, wait_s=GRANT_WAIT_S):
+    """Wait (bounded by `wait_s`) for `v2_unit` active AND `cur_inv` logging
+    `protection ready:` or `protection granted` after `c_pre_final`."""
+    end = time.monotonic() + max(0.5, float(wait_s))
+    while True:
+        if _v2_is_active(v2_unit):
+            cur_inv = _read_v2_invocation_id(v2_unit)
+            if cur_inv:
+                st, payload = wiring.query_v2_journal_since_cursor(
+                    v2_unit, c_pre_final, require_non_empty=False,
+                )
+                if st == "amp_fault":
+                    return "amp_fault", cur_inv, payload
+                if st == "clean" and cur_inv in payload["ready_invs"]:
+                    return "ready", cur_inv, payload
+        if time.monotonic() >= end:
+            return "timeout", _read_v2_invocation_id(v2_unit), "timed out waiting for protection ready/granted"
+        time.sleep(0.25)
+
+
+def _step5_verified_start(board, unit, *, setting, trial_path, admit_path, prep_lock_path,
+                          state, v2_unit, lock_path=None, conf_path=SPEAKERGUARDD_CONF,
+                          dt=DT, card=None, _depth=0):
+    """Unified Step 5 + Step 5.6 for BOTH `mode=upgrade(B_new)` and
+    `mode=rollback(B_old)` while caller holds `UPGRADE_LOCK` exclusively.
+    Returns 0 on terminal clean/latched state, 1 on retryable error."""
+    if _depth > 2:
+        return 1
+    cur_boot = wiring.boot_id()
+    pstatus, pkv = wiring.persistent_interface_info(setting, board, unit, state_dir=state)
+    if pstatus != "pending":
+        return 0
+    t_status, raw_t = wiring.raw_trial_state(trial_path)
+    if t_status != "ok":
+        return 1
+
+    c0 = raw_t.get("journal_cursor", "")
+    expected_ci = raw_t.get("card_instance", "")
+    mode = pkv.get("mode", "upgrade")
+    target_bundle = pkv.get("bundle", "")
+    old_bundle = pkv.get("old_bundle", "") or (raw_t.get("old_bundle", "") if mode == "upgrade" else "")
+    trial_id = pkv.get("trial_id", "") or raw_t.get("trial_id", "")
+    commit_boot_id = pkv.get("commit_boot_id", "")
+    commit_cursor = pkv.get("commit_cursor", "")
+    if card is None:
+        card = speaker_card()
+
+    sigterm_received = False
+
+    def _on_sigterm(_signum, _frame):
+        nonlocal sigterm_received
+        sigterm_received = True
+
+    prev_sigterm = None
+    try:
+        prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
+    except (ValueError, OSError):
+        prev_sigterm = None
+
+    def _handle_5_6(fault_kind=None, fault_why="", *, failed_promote=False):
+        # Always quiesced-stop v2 under PREPARE_LOCK before finalizing 5.6.
+        pfd = _acquire_prepare_lock(prep_lock_path)
+        if pfd is None:
+            if CLEANUP_BACKOFF_S > 0:
+                time.sleep(CLEANUP_BACKOFF_S)
+            return 1
+        try:
+            if not _stop_and_deactivate(v2_unit):
+                return 1
+        finally:
+            _release_prepare_lock(pfd)
+
+        # Re-check journal since C0 and hardware after stop unless already faulted.
+        fk = fault_kind
+        fw = fault_why
+        if fk is None:
+            js, jdata = wiring.query_v2_journal_since_cursor(v2_unit, c0, require_non_empty=False)
+            if js == "amp_fault":
+                fk, fw = "confirmed", jdata
+            elif js != "clean":
+                fk, fw = "possible", jdata
+            else:
+                hs, hw = wiring.check_hardware_post_stop(card, expected_ci, dt=dt)
+                if hs != "clean":
+                    fk, fw = hs, hw
+
+        # Case A — Fault or doubt: write durable rejection on disk FIRST, then rename trial -> amp-fault.
+        if fk in ("confirmed", "possible"):
+            log(f"Step 5.6 Case A ({fk}): {fw}; writing durable rejection then latching amp-fault")
+            c_rb = wiring.capture_journal_cursor()
+            disk_ok = _write_durable_fault_rejection(
+                setting, board, unit,
+                failed_bundle=target_bundle, old_bundle=old_bundle,
+                trial_id=trial_id, mode=mode, reason_kind=fk,
+                commit_boot_id=cur_boot, commit_cursor=c_rb,
+            )
+            if not _latch_amp_fault_marker(trial_path, kind=fk) or not disk_ok:
+                if CLEANUP_BACKOFF_S > 0:
+                    time.sleep(CLEANUP_BACKOFF_S)
+                return 1
+            return 0
+
+        # Case B — Clean 3rd non-fault fail in mode=upgrade with valid old_bundle != target_bundle.
+        store_dir = os.path.dirname(setting)
+        if (mode == "upgrade" and not failed_promote and old_bundle
+                and not wiring._same_path(old_bundle, target_bundle)
+                and wiring._valid_bundle_dir(old_bundle, under_dir=store_dir) is not None):
+            log(f"Step 5.6 Case B: 3 clean non-fault failures for {target_bundle}; transitioning to ROLLING_BACK({old_bundle})")
+            c_rb = wiring.capture_journal_cursor()
+            rb_kv = {
+                "interface": "v2",
+                "board": board,
+                "unit": unit,
+                "bundle": old_bundle,
+                "trial_id": trial_id,
+                "mode": "rollback",
+                "checked": "no",
+                "commit_boot_id": cur_boot,
+                "commit_cursor": c_rb,
+                "attempt": "0",
+                "attempt_result": "clean",
+            }
+            try:
+                _write_interface_checked(setting, rb_kv)
+                _write_interface_kv(setting, rb_kv)
+            except OSError as e:
+                log(f"could not write ROLLING_BACK state to {setting}: {e}; falling back to unchecked")
+            else:
+                return _step5_verified_start(
+                    board, unit,
+                    setting=setting, trial_path=trial_path, admit_path=admit_path,
+                    prep_lock_path=prep_lock_path, state=state, v2_unit=v2_unit,
+                    lock_path=lock_path, conf_path=conf_path,
+                    dt=dt, card=card, _depth=_depth + 1,
+                )
+
+        # Case C — Clean 3rd fail in U/rollback, or failed checked=yes/disk write:
+        # mark attempt_result=clean (keeping checked=no so next boot retries!) and latch unchecked.
+        log(f"Step 5.6 Case C (unchecked): {fw or 'exhausted attempts'}; keeping checked=no + attempt_result=clean")
+        with contextlib.suppress(OSError):
+            clean_kv = dict(pkv)
+            clean_kv["attempt_result"] = "clean"
+            _write_interface_kv(setting, clean_kv)
+        if not _latch_amp_fault_marker(trial_path, kind="unchecked"):
+            if CLEANUP_BACKOFF_S > 0:
+                time.sleep(CLEANUP_BACKOFF_S)
+            return 1
+        return 0
+
+    try:
+        # Step 5.0: Confirm v2 is quiesced down first; if attempt >= 1 without
+        # attempt_result=clean, verify ALL starts since C0 + hw BEFORE any new start!
+        pfd = _acquire_prepare_lock(prep_lock_path)
+        if pfd is None:
+            if CLEANUP_BACKOFF_S > 0:
+                time.sleep(CLEANUP_BACKOFF_S)
+            return 1
+        try:
+            if not _stop_and_deactivate(v2_unit):
+                return 1
+        finally:
+            _release_prepare_lock(pfd)
+
+        prev_att = int(pkv.get("attempt", "0"))
+        prev_res = pkv.get("attempt_result", "pending")
+        if prev_att >= 1 and prev_res != "clean":
+            js, jdata = wiring.query_v2_journal_since_cursor(v2_unit, c0, require_non_empty=False)
+            if js == "amp_fault":
+                return _handle_5_6("confirmed", jdata)
+            if js != "clean":
+                return _handle_5_6("possible", jdata)
+            if commit_boot_id == cur_boot and commit_cursor:
+                ok_ca, ca_why = wiring.verify_journal_anchor(commit_cursor)
+                if not ok_ca:
+                    return _handle_5_6("possible", ca_why)
+            hs, hw = wiring.check_hardware_post_stop(card, expected_ci, dt=dt)
+            if hs != "clean":
+                return _handle_5_6(hs, hw)
+            pkv = dict(pkv)
+            pkv["attempt_result"] = "clean"
+            try:
+                _write_interface_kv(setting, pkv)
+            except OSError as e:
+                return _handle_5_6(fault_kind=None, fault_why=f"attempt_result=clean write failed: {e}", failed_promote=True)
+
+        # Step 5.1: Budget check strictly since commit_cursor (same boot) or C0 (new boot).
+        count_cursor = commit_cursor if (commit_boot_id == cur_boot and commit_cursor) else c0
+        cs, cdata = wiring.query_v2_journal_since_cursor(v2_unit, count_cursor, require_non_empty=False)
+        if cs == "amp_fault":
+            return _handle_5_6("confirmed", cdata)
+        if cs != "clean":
+            return _handle_5_6("possible", cdata)
+        journal_starts = len(cdata["started_invs"] | cdata["failed_start_invs"])
+        disk_attempts = int(pkv.get("attempt", "0")) if pkv.get("attempt_boot_id") == cur_boot else 0
+        used = max(disk_attempts, journal_starts)
+        if used >= len(RESTART_BACKOFFS):
+            return _handle_5_6(fault_kind=None, fault_why=f"Step 5 attempt budget already exhausted ({used}/3)")
+
+        # Step 5.2: Up to 3 attempts total since commit_cursor.
+        for attempt_num in range(used + 1, len(RESTART_BACKOFFS) + 1):
+            if sigterm_received:
+                pfd = _acquire_prepare_lock(prep_lock_path)
+                if pfd is not None:
+                    try:
+                        _stop_and_deactivate(v2_unit)
+                    finally:
+                        _release_prepare_lock(pfd)
+                with contextlib.suppress(OSError):
+                    pkv = dict(pkv, attempt_result="clean")
+                    _write_interface_kv(setting, pkv)
+                return 0
+            if attempt_num > used + 1:
+                time.sleep(RESTART_BACKOFFS[min(attempt_num - 2, len(RESTART_BACKOFFS) - 1)])
+
+            if mode == "rollback":
+                if not _run_child_provision_for_rollback(
+                    prep_lock_path, dt=dt, setting=setting, trial_path=trial_path,
+                    lock_path=lock_path, state=state, conf_path=conf_path,
+                ):
+                    return _handle_5_6(fault_kind=None, fault_why="rollback provision failed", failed_promote=True)
+
+            c_pre_final = wiring.capture_journal_cursor()
+            if not c_pre_final:
+                return _handle_5_6("possible", "cannot capture C_pre_final journal cursor before final start")
+
+            # Write attempt=n, attempt_result=pending to disk FIRST before ADMIT_LOCK!
+            att_kv = dict(pkv)
+            att_kv.update({
+                "attempt": str(attempt_num),
+                "attempt_boot_id": cur_boot,
+                "attempt_cursor": c_pre_final,
+                "attempt_result": "pending",
+            })
+            try:
+                _write_interface_kv(setting, att_kv)
+                pkv = att_kv
+            except OSError as e:
+                return _handle_5_6(fault_kind=None, fault_why=f"could not persist attempt={attempt_num}: {e}", failed_promote=True)
+
+            # Acquire ADMIT_LOCK (never holding PREPARE_LOCK!), restart v2, release ADMIT_LOCK in finally!
+            admit_fd = _acquire_admit_lock(admit_path)
+            if admit_fd is None:
+                return _handle_5_6(fault_kind=None, fault_why="could not acquire ADMIT_LOCK for final start", failed_promote=True)
+            restart_ok = False
+            try:
+                subprocess.run(["systemctl", "reset-failed", v2_unit], capture_output=True, text=True, timeout=15)
+                r = subprocess.run(["systemctl", "restart", v2_unit], capture_output=True, text=True, timeout=60)
+                restart_ok = (r.returncode == 0)
+            except (OSError, subprocess.TimeoutExpired) as e:
+                log(f"final start attempt {attempt_num}/3 failed: {e}")
+                restart_ok = False
+            finally:
+                _release_admit_lock(admit_fd)
+
+            if sigterm_received:
+                pfd = _acquire_prepare_lock(prep_lock_path)
+                if pfd is not None:
+                    try:
+                        _stop_and_deactivate(v2_unit)
+                    finally:
+                        _release_prepare_lock(pfd)
+                js, jdata = wiring.query_v2_journal_since_cursor(v2_unit, c0, require_non_empty=False)
+                hs, hw = wiring.check_hardware_post_stop(card, expected_ci, dt=dt)
+                if js != "clean" or hs != "clean":
+                    fk = "confirmed" if (js == "amp_fault" or hs == "confirmed") else "possible"
+                    return _handle_5_6(fk, jdata if js != "clean" else hw)
+                with contextlib.suppress(OSError):
+                    pkv = dict(pkv, attempt_result="clean")
+                    _write_interface_kv(setting, pkv)
+                return 0
+
+            # Wait for active + protection ready/granted on cur_inv.
+            w_st, cur_inv, w_info = ("timeout", "", "restart failed")
+            if restart_ok:
+                w_st, cur_inv, w_info = _wait_v2_ready_or_granted(v2_unit, c_pre_final, wait_s=GRANT_WAIT_S)
+            if w_st == "amp_fault":
+                return _handle_5_6("confirmed", w_info)
+
+            # Verify ALL starts since C0 + exact single-use count since C_pre_final + hw!
+            if w_st == "ready" and cur_inv:
+                all_st, all_data = wiring.query_v2_journal_since_cursor(v2_unit, c0)
+                if all_st == "amp_fault":
+                    return _handle_5_6("confirmed", all_data)
+                if all_st != "clean":
+                    return _handle_5_6("possible", all_data)
+                fin_st, fin_data = wiring.query_v2_journal_since_cursor(
+                    v2_unit, c_pre_final, skip_sync=True, require_ready_or_granted_inv=cur_inv,
+                )
+                if fin_st == "amp_fault":
+                    return _handle_5_6("confirmed", fin_data)
+                if fin_st != "clean":
+                    return _handle_5_6("possible", fin_data)
+                extra_failed = fin_data["failed_start_invs"] - {cur_inv}
+                extra_daemon = fin_data["daemon_invs"] - {cur_inv}
+                single_use_ok = (
+                    fin_data["started_invs"] == {cur_inv}
+                    and not extra_failed
+                    and not extra_daemon
+                )
+                hw_st, hw_why = wiring.check_hardware_post_stop(card, expected_ci, dt=dt)
+                if hw_st != "clean":
+                    return _handle_5_6(hw_st, hw_why)
+                if single_use_ok:
+                    # Promote FIRST (verifying interface.checked identity!), unlink LAST!
+                    try:
+                        cpath = wiring.interface_checked_path(setting)
+                        if not wiring.verify_interface_checked(setting, pkv):
+                            cpath = _write_interface_checked(setting, pkv)
+                        os.replace(cpath, setting)
+                        _fsync_dir(os.path.dirname(setting))
+                    except OSError as e:
+                        return _handle_5_6(fault_kind=None, fault_why=f"checked=yes promotion failed: {e}", failed_promote=True)
+                    try:
+                        os.unlink(trial_path)
+                    except FileNotFoundError:
+                        pass
+                    except OSError as e:
+                        # ONLY unlink failed after checked=yes: retry ONLY unlink (never stop/restart v2!).
+                        log(f"checked=yes promoted, but unlink({trial_path}) failed ({e}); retrying unlink only")
+                        if CLEANUP_BACKOFF_S > 0:
+                            time.sleep(CLEANUP_BACKOFF_S)
+                        return 1
+                    # Once /run/trial is gone: if v2 is inactive (refused during check), start ONCE normally!
+                    _ensure_v2_active_once(v2_unit)
+                    return 0
+                log(f"final start attempt {attempt_num}/3 violated single-use (started={fin_data['started_invs']}, cur={cur_inv}); stopping and retrying")
+
+            # Non-pass attempt: quiesced stop, check since C0 + hw, write attempt_result=clean!
+            pfd = _acquire_prepare_lock(prep_lock_path)
+            if pfd is None:
+                if CLEANUP_BACKOFF_S > 0:
+                    time.sleep(CLEANUP_BACKOFF_S)
+                return 1
+            try:
+                if not _stop_and_deactivate(v2_unit):
+                    return 1
+            finally:
+                _release_prepare_lock(pfd)
+            js, jdata = wiring.query_v2_journal_since_cursor(v2_unit, c0, require_non_empty=False)
+            if js == "amp_fault":
+                return _handle_5_6("confirmed", jdata)
+            if js != "clean":
+                return _handle_5_6("possible", jdata)
+            hs, hw = wiring.check_hardware_post_stop(card, expected_ci, dt=dt)
+            if hs != "clean":
+                return _handle_5_6(hs, hw)
+            try:
+                pkv = dict(pkv, attempt_result="clean")
+                _write_interface_kv(setting, pkv)
+            except OSError as e:
+                return _handle_5_6(fault_kind=None, fault_why=f"could not record attempt_result=clean: {e}", failed_promote=True)
+
+        # Exhausted all 3 attempts cleanly without fault.
+        return _handle_5_6(fault_kind=None, fault_why="exhausted 3 verified start attempts")
+    finally:
+        if prev_sigterm is not None:
+            with contextlib.suppress(ValueError, OSError):
+                signal.signal(signal.SIGTERM, prev_sigterm)
 
 
 def _enforce_trial_teardown(board, unit, trial_bundle, dead_pid, dead_start_time, dead_boot_id, *,
                             setting, trial_path, lock_path, state, v2_unit,
                             conf_path=SPEAKERGUARDD_CONF, proc_root="/proc", kernel_iface=None,
                             trial_id="", v2_inv_id="", started_at="", journal_cursor="",
-                            unreadable_trial=False, already_locked=False):
-    """Called once the upgrade process that owned an uncommitted trial has
-    exited (or on cleanup-trial). Holds UPGRADE_LOCK across the entire teardown
-    (never blocking provisioning) so no new upgrade can race teardown."""
-    if dead_boot_id and wiring.boot_id() and wiring.boot_id() != dead_boot_id:
-        return 0
+                            unreadable_trial=False, already_locked=False,
+                            admit_path=None, prep_lock_path=None, dt=DT, card=None):
+    """Unified idempotent Steps 1-5 cleanup & verification for owner, watcher,
+    ExecStopPost, next run, and next boot while holding UPGRADE_LOCK."""
+    cur_boot = wiring.boot_id()
+    if dead_boot_id and cur_boot and cur_boot != dead_boot_id:
+        # Different boot_id: only act if disk has checked=no (Step 3 power-cut recovery)
+        # or a leftover marker/trial in /run.
+        pstatus_chk, _ = wiring.persistent_interface_info(setting, board, unit, state_dir=state)
+        if pstatus_chk != "pending" and not os.path.lexists(trial_path):
+            return 0
+
+    admit_p = admit_path or wiring.admit_lock_path(trial_path)
+    prep_p = _prepare_lock_path_for(setting, prep_lock_path, trial_path=trial_path)
 
     lock_fd = None
     if not already_locked:
@@ -664,63 +1426,209 @@ def _enforce_trial_teardown(board, unit, trial_bundle, dead_pid, dead_start_time
     try:
         af_blocked, af_why = wiring.amp_fault_blocked(trial_path)
         t_status, raw_t = wiring.raw_trial_state(trial_path)
-        if not started_at and t_status == "ok" and raw_t.get("started_at"):
-            started_at = raw_t["started_at"]
+        pstatus, pkv = wiring.persistent_interface_info(setting, board, unit, state_dir=state)
+
         if not journal_cursor and t_status == "ok" and raw_t.get("journal_cursor"):
             journal_cursor = raw_t["journal_cursor"]
         if not trial_id and t_status == "ok" and raw_t.get("trial_id"):
             trial_id = raw_t["trial_id"]
         if not trial_bundle and t_status == "ok" and raw_t.get("bundle"):
             trial_bundle = raw_t["bundle"]
+        expected_ci = (raw_t or {}).get("card_instance", "")
+        old_inv_id = (raw_t or {}).get("old_inv_id", "")
+        old_bundle = (raw_t or {}).get("old_bundle", "") or (pkv.get("old_bundle", "") if pstatus == "pending" else (pkv.get("bundle", "") if pstatus == "v2" else ""))
+        if card is None:
+            card = speaker_card()
 
         # Never interfere with a brand-new live upgrade that replaced /run/trial.
-        if t_status == "ok" and not unreadable_trial:
+        if t_status == "ok" and not unreadable_trial and dead_pid and dead_start_time:
             if not _trial_matches_dead(raw_t, dead_pid, dead_start_time, dead_boot_id, trial_id=trial_id):
                 t_pid = raw_t.get("pid")
                 t_st = raw_t.get("start_time")
                 if t_pid and t_st and wiring.proc_start_time(t_pid, proc_root=proc_root) == t_st:
                     return 0
 
-        # S8: amp-fault marker latched (or unreadable) -> ALWAYS stop + deactivate
-        # from the marker alone, even if /run/trial was already renamed away!
-        if af_blocked:
-            log(f"{af_why}: stopping {v2_unit} (fail-closed until next start)")
-            if not _stop_and_deactivate(v2_unit):
+        # --- STEP 1: /run/amp-fault active/unreadable, blocked_boot_id==cur, or active target already rejected on disk ---
+        if af_blocked or pstatus == "blocked" or (t_status == "ok" and _active_target_rejected(pstatus, pkv, raw_t)):
+            why = af_why or f"durable block/rejection on disk in {setting}"
+            log(f"Step 1 ({why}): stopping {v2_unit} under PREPARE_LOCK")
+            pfd = _acquire_prepare_lock(prep_p)
+            if pfd is None:
+                if CLEANUP_BACKOFF_S > 0:
+                    time.sleep(CLEANUP_BACKOFF_S)
                 return 1
+            try:
+                if not _stop_and_deactivate(v2_unit):
+                    return 1
+            finally:
+                _release_prepare_lock(pfd)
+            if af_blocked:
+                if t_status != "absent":
+                    _unlink_dead_trial(trial_path, dead_pid, dead_start_time, dead_boot_id,
+                                       proc_root=proc_root, trial_id=trial_id, force_unreadable=True)
+                return 0
             if t_status != "absent":
-                _unlink_dead_trial(trial_path, dead_pid, dead_start_time, dead_boot_id,
-                                   proc_root=proc_root, trial_id=trial_id, force_unreadable=True)
+                # Disk already has rejected=/blocked_boot_id, earlier rename failed -> retry ONLY rename!
+                rk = pkv.get("reason") or ("confirmed" if pstatus == "blocked" else "possible")
+                if not _latch_amp_fault_marker(trial_path, kind=rk):
+                    if CLEANUP_BACKOFF_S > 0:
+                        time.sleep(CLEANUP_BACKOFF_S)
+                    return 1
             return 0
 
-        has_trial_journal_ref = bool(journal_cursor) or (bool(started_at) and str(started_at).isdigit())
-        since_epoch = int(started_at) if (started_at and str(started_at).isdigit()) else None
+        # --- STEP 2: Already promoted (`interface` has trial_id == G, checked=yes) ---
+        if pstatus == "v2" and trial_id and pkv.get("trial_id") == trial_id and not _active_target_rejected(pstatus, pkv, raw_t):
+            _delete_interface_checked(setting)
+            if t_status != "absent":
+                try:
+                    os.unlink(trial_path)
+                except FileNotFoundError:
+                    pass
+                except OSError as e:
+                    # ONLY unlink failed: retry ONLY unlink, NEVER stop/restart v2!
+                    log(f"Step 2: unlink({trial_path}) failed ({e}); retrying unlink only")
+                    if CLEANUP_BACKOFF_S > 0:
+                        time.sleep(CLEANUP_BACKOFF_S)
+                    return 1
+            # Once /run/trial is gone: ensure v2 is active once normally!
+            _ensure_v2_active_once(v2_unit)
+            return 0
 
-        pstatus, pkv = wiring.persistent_interface_info(setting, board, unit, state_dir=state)
-        is_committed = (pstatus == "v2" and bool(trial_bundle) and pkv.get("bundle") == trial_bundle)
-        if is_committed and not unreadable_trial:
-            if t_status == "ok" and has_trial_journal_ref:
-                j_state, j_why = wiring.v2_journal_amp_fault_state(
-                    v2_unit, since_epoch, cursor=journal_cursor,
-                )
-                if j_state != "clean":
-                    is_possible = (j_state != "amp_fault")
-                    label = "possible amp-fault" if is_possible else "amp-fault"
-                    log(f"{j_why}: latching {label} and keeping {v2_unit} stopped until next start")
-                    _latch_amp_fault_marker(trial_path, possible=is_possible)
-                    return 0 if _stop_and_deactivate(v2_unit) else 1
-            _unlink_dead_trial(trial_path, dead_pid, dead_start_time, dead_boot_id,
-                               proc_root=proc_root, trial_id=trial_id)
-            if _v2_is_active(v2_unit):
-                log(f"trial owner pid={dead_pid} committed {trial_bundle}; keeping {v2_unit} running")
+        # --- STEP 3: Power-cut / next-boot recovery (`checked=no` on disk, `/run/trial` absent) ---
+        if pstatus == "pending" and t_status == "absent":
+            prev_att = int(pkv.get("attempt", "0"))
+            prev_res = pkv.get("attempt_result", "pending")
+            prev_bid = pkv.get("attempt_boot_id", "")
+            mode = pkv.get("mode", "upgrade")
+            target_b = pkv.get("bundle", "")
+            old_b = pkv.get("old_bundle", "")
+            p_tid = pkv.get("trial_id", "") or f"boot-{os.getpid()}-{secrets.token_hex(4)}"
+            if prev_att >= 1 and prev_res != "clean" and prev_bid != cur_boot:
+                log(f"Step 3: power cut during unfinished attempt={prev_att} for {target_b}: doubt -> durable rejection")
+                store_dir = os.path.dirname(setting)
+                if (mode == "upgrade" and old_b and not wiring._same_path(old_b, target_b)
+                        and wiring._valid_bundle_dir(old_b, under_dir=store_dir) is not None):
+                    c_rb = wiring.capture_journal_cursor()
+                    rb_kv = {
+                        "interface": "v2",
+                        "board": board,
+                        "unit": unit,
+                        "bundle": old_b,
+                        "trial_id": p_tid,
+                        "mode": "rollback",
+                        "checked": "no",
+                        "commit_boot_id": cur_boot,
+                        "commit_cursor": c_rb,
+                        "attempt": "0",
+                        "attempt_result": "clean",
+                        "rejected": target_b,
+                        "reason": "possible",
+                    }
+                    try:
+                        _write_interface_checked(setting, rb_kv)
+                        _write_interface_kv(setting, rb_kv)
+                        pkv = rb_kv
+                        mode = "rollback"
+                        target_b = old_b
+                        old_b = ""
+                    except OSError as e:
+                        log(f"Step 3: could not write ROLLING_BACK after doubt: {e}")
+                        return 1
+                else:
+                    try:
+                        _write_interface_kv(setting, {
+                            "interface": "none",
+                            "board": board,
+                            "unit": unit,
+                            "rejected": target_b or "unknown",
+                            "reason": "possible",
+                        })
+                        _delete_interface_checked(setting)
+                    except OSError as e:
+                        log(f"Step 3: could not write durable rejection after doubt: {e}")
+                        return 1
+                    return 0
+
+            # attempt == 0 or attempt_result == clean: capture fresh C0, CI, old_inv_id; check pre-trial AmpFault::hard()!
+            f_st, f_why = wiring.read_amp_fault_status(card, dt=dt)
+            if f_st == "confirmed":
+                log(f"Step 3: pre-trial hard amp fault ({f_why}); adding blocked_boot_id={cur_boot}")
+                _write_boot_blocked(setting, board, unit, pkv, cur_boot)
+                pfd = _acquire_prepare_lock(prep_p)
+                if pfd is not None:
+                    try:
+                        _stop_and_deactivate(v2_unit)
+                    finally:
+                        _release_prepare_lock(pfd)
+                _latch_amp_fault_marker(trial_path, kind="confirmed")
                 return 0
-            # B_new == B_old re-run killed in S3/S4 while v2 was stopped: restore it!
-            log(f"committed {trial_bundle} had {v2_unit} stopped after pid={dead_pid} exited: restarting {v2_unit}")
-            return 0 if _bounded_restart_verified(v2_unit) else 1
+            if f_st == "incomplete":
+                log(f"Step 3: pre-trial amp fault controls unreadable ({f_why}); keeping checked=no without record")
+                return 1
+            c0_new = wiring.capture_journal_cursor()
+            if not c0_new:
+                log("Step 3: cannot capture fresh boot C0 cursor; keeping checked=no")
+                return 1
+            ci_new = wiring.card_instance_id(card, dt=dt) if card else ""
+            old_inv_new = _read_v2_invocation_id(v2_unit)
+            me = os.getpid()
+            me_st = wiring.proc_start_time(me, proc_root=proc_root) or "1"
+            try:
+                _ensure_admit_lock_file(admit_p)
+                trial_lines = [
+                    "interface=v2",
+                    f"board={board}",
+                    f"unit={unit}",
+                    f"boot_id={cur_boot}",
+                    f"pid={me}",
+                    f"start_time={me_st}",
+                    f"trial_id={p_tid}",
+                    f"bundle={target_b}",
+                    f"old_bundle={'' if mode == 'rollback' else old_b}",
+                    f"journal_cursor={c0_new}",
+                    f"card_instance={ci_new}",
+                    f"old_inv_id={old_inv_new}",
+                ]
+                _write_atomic_root(trial_path, "\n".join(trial_lines) + "\n", mode=0o600, dir_mode=0o700)
+                reset_kv = dict(pkv)
+                reset_kv["attempt"] = "0"
+                reset_kv["attempt_result"] = "clean"
+                _write_interface_checked(setting, reset_kv)
+                _write_interface_kv(setting, reset_kv)
+            except OSError as e:
+                log(f"Step 3: could not prepare fresh trial record ({e})")
+                return 1
+            return _step5_verified_start(
+                board, unit,
+                setting=setting, trial_path=trial_path, admit_path=admit_p,
+                prep_lock_path=prep_p, state=state, v2_unit=v2_unit,
+                lock_path=lock_path, conf_path=conf_path, dt=dt, card=card,
+            )
+
+        # --- STEP 5: Pending verification (`checked=no` + `/run/trial` present) ---
+        if pstatus == "pending" and t_status == "ok":
+            return _step5_verified_start(
+                board, unit,
+                setting=setting, trial_path=trial_path, admit_path=admit_p,
+                prep_lock_path=prep_p, state=state, v2_unit=v2_unit,
+                lock_path=lock_path, conf_path=conf_path, dt=dt, card=card,
+            )
+
+        # --- STEP 4: Close pre-commit trial (`NONE` or `OLD`, `/run/trial` present/unreadable) ---
+        # If `/run/trial` is absent and disk is NOT pending/blocked/rejected (clean R0),
+        # delete any stale interface.checked; only enter Step 4 if `v2_unit` is actually
+        # running an uncommitted bundle without `/run/trial`!
+        if t_status == "absent":
+            _delete_interface_checked(setting)
+            cur_tuning = _read_sgv2_tuning(conf_path)
+            if not _v2_is_active(v2_unit) or not wiring.uncommitted_upgrade_bundle(
+                cur_tuning, setting, board, unit,
+                state_dir=state, trial_path=trial_path, lock_path=lock_path,
+            ):
+                return 0
 
         store_dir = os.path.dirname(setting)
         if kernel_iface == "dual":
-            # On a dual kernel, a Mac is already verified ONLY via persistent
-            # interface=v2 (prior_v2_running applies only to v2-only kernels).
             was_verified = (pstatus == "v2")
         else:
             was_verified = (pstatus == "v2") or wiring.prior_v2_running(
@@ -730,7 +1638,10 @@ def _enforce_trial_teardown(board, unit, trial_bundle, dead_pid, dead_start_time
         trial_matches = (
             t_status == "unreadable"
             or unreadable_trial
-            or (t_status == "ok" and _trial_matches_dead(raw_t, dead_pid, dead_start_time, dead_boot_id, trial_id=trial_id))
+            or (t_status == "ok" and (
+                not dead_pid
+                or _trial_matches_dead(raw_t, dead_pid, dead_start_time, dead_boot_id, trial_id=trial_id)
+            ))
         )
         cur_inv = _read_v2_invocation_id(v2_unit) if v2_inv_id else ""
         inv_matches = bool(v2_inv_id and cur_inv and cur_inv == v2_inv_id)
@@ -738,43 +1649,121 @@ def _enforce_trial_teardown(board, unit, trial_bundle, dead_pid, dead_start_time
         tuning_matches = bool(trial_bundle and cur_tuning == trial_bundle)
         v2_active = _v2_is_active(v2_unit)
 
-        # Idempotent exit if this trial was already completely cleaned up by
-        # another watcher / ExecStopPost / new upgrade.
         if not trial_matches and not inv_matches and not tuning_matches:
             if (not was_verified and not v2_active) or (was_verified and v2_active):
                 return 0
 
-        # Before restarting a verified Mac after v2 ran for this trial, check
-        # ALL journal entries of v2_unit after the trial cursor (with --sync).
-        # Error, timeout, or empty output fails closed = OFF for this boot.
-        if was_verified and has_trial_journal_ref:
-            j_state, j_why = wiring.v2_journal_amp_fault_state(
-                v2_unit, since_epoch, cursor=journal_cursor,
-            )
-            if j_state != "clean":
-                is_possible = (j_state != "amp_fault")
-                label = "possible amp-fault" if is_possible else "amp-fault"
-                log(f"{j_why}: latching {label} and keeping {v2_unit} stopped until next start")
-                _latch_amp_fault_marker(trial_path, possible=is_possible)
-                return 0 if _stop_and_deactivate(v2_unit) else 1
-
-        if not was_verified:
-            # Crash-safe order for unverified Macs: stop + deactivate FIRST
-            # (verified inactive/failed), unlink /run/trial LAST (if stop fails
-            # or watcher is killed in between, restarted watcher still sees
-            # /run/trial and finishes stop + deactivate).
-            log(f"trial owner pid={dead_pid} exited without committing {trial_bundle}: stopping {v2_unit} (fail-closed)")
+        # Step 4b + 4c: Acquire PREPARE_LOCK (bounded 30 s) BEFORE quiesced stop!
+        pfd = _acquire_prepare_lock(prep_p)
+        if pfd is None:
+            if CLEANUP_BACKOFF_S > 0:
+                time.sleep(CLEANUP_BACKOFF_S)
+            return 1
+        try:
             if not _stop_and_deactivate(v2_unit):
                 return 1
-            _unlink_dead_trial(trial_path, dead_pid, dead_start_time, dead_boot_id,
-                               proc_root=proc_root, trial_id=trial_id, force_unreadable=True)
-            return 0
 
-        # Crash-safe order for verified Macs: unlink /run/trial FIRST (so
-        # provision.service compiles untouched B_old), then bounded restart.
-        _unlink_dead_trial(trial_path, dead_pid, dead_start_time, dead_boot_id,
-                           proc_root=proc_root, trial_id=trial_id, force_unreadable=True)
-        log(f"trial owner pid={dead_pid} exited without committing {trial_bundle}: restarting {v2_unit} onto verified tuning")
+            # Step 4d: Complete stopped check (strict anchor-verified cursor-only + AmpFault::hard() before CI).
+            fault_kind = None
+            fault_why = ""
+            if t_status == "unreadable" or unreadable_trial:
+                fault_kind, fault_why = "possible", f"trial file {trial_path} was unreadable/corrupt"
+            elif journal_cursor:
+                j_st, j_data = wiring.query_v2_journal_since_cursor(
+                    v2_unit, journal_cursor, require_non_empty=False,
+                )
+                if j_st == "amp_fault":
+                    fault_kind, fault_why = "confirmed", j_data
+                elif j_st != "clean":
+                    fault_kind, fault_why = "possible", j_data
+                else:
+                    # Zero journal entries is clean ONLY when v2 provably never
+                    # started after C0 (no v2_inv_id armed and InvocationID did
+                    # not advance beyond old_inv_id).
+                    now_inv = _read_v2_invocation_id(v2_unit)
+                    if j_data["entry_count"] == 0 and (v2_inv_id or (now_inv and now_inv != old_inv_id)):
+                        fault_kind, fault_why = "possible", f"v2 started after C0 (inv={now_inv or v2_inv_id}) but journal returned zero entries"
+                    else:
+                        hw_st, hw_why = wiring.check_hardware_post_stop(card, expected_ci, dt=dt)
+                        if hw_st != "clean":
+                            fault_kind, fault_why = hw_st, hw_why
+            else:
+                # Missing journal cursor on an existing trial -> fail closed (possible fault).
+                fault_kind, fault_why = "possible", f"trial {trial_path} has no journal_cursor; failing closed"
+
+            # Step 4e: Fault or doubt -> write disk FIRST, then rename trial -> amp-fault!
+            if fault_kind is not None:
+                log(f"Step 4e ({fault_kind}): {fault_why}; writing durable rejection then latching amp-fault")
+                c_rb = wiring.capture_journal_cursor()
+                disk_ok = _write_durable_fault_rejection(
+                    setting, board, unit,
+                    failed_bundle=trial_bundle,
+                    old_bundle=(old_bundle if was_verified else ""),
+                    trial_id=trial_id,
+                    mode="upgrade",
+                    reason_kind=fault_kind,
+                    commit_boot_id=cur_boot,
+                    commit_cursor=c_rb,
+                )
+                if not _latch_amp_fault_marker(trial_path, kind=fault_kind) or not disk_ok:
+                    if CLEANUP_BACKOFF_S > 0:
+                        time.sleep(CLEANUP_BACKOFF_S)
+                    return 1
+                return 0
+
+            # Clean rollback on unverified Mac (U): delete interface.checked & unlink /run/trial -> R0.
+            if not was_verified:
+                _delete_interface_checked(setting)
+                _unlink_dead_trial(trial_path, dead_pid, dead_start_time, dead_boot_id,
+                                   proc_root=proc_root, trial_id=trial_id, force_unreadable=True)
+                return 0
+
+            # Clean rollback on verified Mac (V): NEVER unlink /run/trial before B_old is proven!
+            # Transition disk to ROLLING_BACK(B_old, mode=rollback, checked=no) and run Step 5!
+            b_old = old_bundle or (pkv.get("bundle", "") if pstatus == "v2" else "")
+            if b_old and wiring._valid_bundle_dir(b_old, under_dir=store_dir) is not None:
+                c_rb = wiring.capture_journal_cursor()
+                rb_kv = {
+                    "interface": "v2",
+                    "board": board,
+                    "unit": unit,
+                    "bundle": b_old,
+                    "trial_id": trial_id or f"rb-{os.getpid()}",
+                    "mode": "rollback",
+                    "checked": "no",
+                    "commit_boot_id": cur_boot,
+                    "commit_cursor": c_rb,
+                    "attempt": "0",
+                    "attempt_result": "clean",
+                }
+                try:
+                    _write_interface_checked(setting, rb_kv)
+                    _write_interface_kv(setting, rb_kv)
+                except OSError as e:
+                    log(f"Step 4e: could not write ROLLING_BACK({b_old}): {e}; latching unchecked")
+                    if not _latch_amp_fault_marker(trial_path, kind="unchecked"):
+                        if CLEANUP_BACKOFF_S > 0:
+                            time.sleep(CLEANUP_BACKOFF_S)
+                        return 1
+                    return 0
+                go_step5 = True
+            else:
+                # Pre-existing v2-only Mac with no bundle= path in interface (installer bundle):
+                _delete_interface_checked(setting)
+                _unlink_dead_trial(trial_path, dead_pid, dead_start_time, dead_boot_id,
+                                   proc_root=proc_root, trial_id=trial_id, force_unreadable=True)
+                go_step5 = False
+        finally:
+            _release_prepare_lock(pfd)
+
+        if go_step5:
+            return _step5_verified_start(
+                board, unit,
+                setting=setting, trial_path=trial_path, admit_path=admit_p,
+                prep_lock_path=prep_p, state=state, v2_unit=v2_unit,
+                lock_path=lock_path, conf_path=conf_path, dt=dt, card=card,
+            )
+        log(f"trial owner pid={dead_pid} exited without committing {trial_bundle}: restarting {v2_unit} onto pre-existing verified tuning")
         return 0 if _bounded_restart_verified(v2_unit) else 1
     finally:
         if lock_fd is not None:
@@ -787,10 +1776,7 @@ def _enforce_trial_teardown(board, unit, trial_bundle, dead_pid, dead_start_time
 def _spawn_trial_watch(args, board, unit, trial, v2_unit, kernel_iface="", *,
                        no_block=False, v2_inv_id="", tag=""):
     """Launch an independent transient systemd service watching the trial
-    owner's pidfd so an uncommitted running trial never outlives its upgrade
-    process (whether run via systemd or by hand). Restart=on-failure +
-    RestartForceExitStatus=SIGTERM ensures both SIGKILL and SIGTERM revive the
-    watcher while `systemctl stop`/shutdown ends it cleanly."""
+    owner's pidfd with per-phase CLOCK_MONOTONIC deadlines."""
     pid = trial.get("pid", "")
     start_time = trial.get("start_time", "")
     bid = trial.get("boot_id", "")
@@ -851,10 +1837,13 @@ def _spawn_trial_watch(args, board, unit, trial, v2_unit, kernel_iface="", *,
 
 
 def _spawn_async_cleanup(args, v2_unit, kernel_iface=""):
-    """Spawn a resilient transient `cleanup-trial` unit asynchronously when
-    ExecStartPre rejects a dead/unreadable trial or uncommitted SGV2_TUNING."""
+    """Spawn a deduplicated resilient transient `cleanup-trial` unit
+    asynchronously when refusing a dead/unreadable trial, checked=no, or
+    uncommitted SGV2_TUNING with UPGRADE_LOCK free."""
+    if os.geteuid() != 0 and subprocess.run is _REAL_SUBPROCESS_RUN:
+        return
     gate_exec = os.path.realpath(__file__)
-    unit_name = f"speakerguardd-trial-watch-cleanup-{os.getpid()}-{time.monotonic_ns() % 1_000_000}"
+    unit_name = "speakerguardd-trial-watch-cleanup-dedup"
     cmd = [
         "systemd-run",
         f"--unit={unit_name}",
@@ -884,68 +1873,59 @@ def _spawn_async_cleanup(args, v2_unit, kernel_iface=""):
 
 
 def _arm_trial_watcher(args, board, unit, state, kernel_iface=""):
-    """Check trial and tuning state in ExecStartPre before ExecStart:
-    - Amp fault latched/unreadable -> fail closed (False).
-    - Unreadable trial file -> spawn async cleanup, fail closed (False).
-    - Uncommitted trial file (this board/unit/boot):
-      * Owner alive + holding UPGRADE_LOCK -> arm watcher synchronously (False
-        if systemd-run fails).
-      * Owner dead (died in the narrow gap after ExecCondition) -> spawn async
-        watcher to tear down and fail closed (False; ExecStart never runs).
-    - No trial file, but speakerguardd.conf names an uncommitted <store>/bundles/
-      folder -> spawn async cleanup, fail closed (False).
-    - Committed or normal non-trial start -> True with zero watchers."""
+    """Enforce the unified write-once admission rule in ExecStartPre before
+    ExecStart and arm `trial-watch` synchronously whenever a trial is admitted."""
     setting = getattr(args, "setting", None) or UPGRADE_SETTING
     trial_path = getattr(args, "trial_setting", None) or TRIAL_SETTING
     lock_path = getattr(args, "upgrade_lock", None) or UPGRADE_LOCK
     conf_path = getattr(args, "conf", None) or SPEAKERGUARDD_CONF
     v2_unit = _current_v2_unit(getattr(args, "v2_unit", None))
-
-    af_blocked, af_why = wiring.amp_fault_blocked(trial_path)
-    if af_blocked:
-        log(f"refusing start: {af_why}")
-        return False
-
-    t_status, raw_t = wiring.raw_trial_state(trial_path)
-    if t_status == "unreadable":
-        log(f"trial file {trial_path} is unreadable/corrupt; refusing start and scheduling cleanup")
-        _spawn_async_cleanup(args, v2_unit, kernel_iface=kernel_iface)
-        return False
-
-    cur_boot = wiring.boot_id()
-    if (t_status == "ok" and raw_t.get("board") == board and raw_t.get("unit") == unit
-            and (not cur_boot or raw_t.get("boot_id") == cur_boot) and raw_t.get("bundle")):
-        pstatus, pkv = wiring.persistent_interface_info(setting, board, unit, state_dir=state)
-        if pstatus == "v2" and pkv.get("bundle") == raw_t["bundle"]:
-            return True
-        live = wiring.active_trial_info(board, unit, trial_path=trial_path, lock_path=lock_path)
-        if live and live.get("bundle") == raw_t["bundle"]:
-            v2_inv_id = os.environ.get("INVOCATION_ID", "").strip()
-            return _spawn_trial_watch(
-                args, board, unit, live, v2_unit, kernel_iface=kernel_iface,
-                no_block=False, v2_inv_id=v2_inv_id, tag=v2_inv_id[:8] if v2_inv_id else "run",
-            )
-        # Owner died just before ExecStartPre: spawn teardown watcher and refuse ExecStart!
-        log(f"trial owner pid={raw_t.get('pid')} is dead before ExecStartPre; refusing start and scheduling teardown")
-        _spawn_trial_watch(
-            args, board, unit, raw_t, v2_unit, kernel_iface=kernel_iface,
-            no_block=True, v2_inv_id="", tag="dead",
-        )
-        return False
-
     cur_tuning = _read_sgv2_tuning(conf_path)
+
+    verdict, detail = wiring.admission_decision(
+        board, unit,
+        setting_path=setting,
+        state_dir=state,
+        trial_path=trial_path,
+        lock_path=lock_path,
+        bundle=cur_tuning if (cur_tuning and os.path.sep + "bundles" + os.path.sep in cur_tuning) else None,
+    )
+    if verdict == "refuse_blocked":
+        log(f"refusing start: {detail['reason']}")
+        if detail.get("should_cleanup"):
+            _spawn_async_cleanup(args, v2_unit, kernel_iface=kernel_iface)
+        return False
+    if verdict == "refuse_guarded":
+        log(f"refusing start: {detail['reason']}")
+        if detail.get("should_cleanup"):
+            _spawn_async_cleanup(args, v2_unit, kernel_iface=kernel_iface)
+        return False
+    if verdict == "admit_trial":
+        live = detail["trial"]
+        v2_inv_id = os.environ.get("INVOCATION_ID", "").strip()
+        return _spawn_trial_watch(
+            args, board, unit, live, v2_unit, kernel_iface=kernel_iface,
+            no_block=False, v2_inv_id=v2_inv_id, tag=v2_inv_id[:8] if v2_inv_id else "run",
+        )
+    # Normal (R0): delete any stale leftover interface.checked and verify SGV2_TUNING.
+    if detail.get("pstatus") == "v2":
+        _delete_interface_checked(setting)
     if wiring.uncommitted_upgrade_bundle(
         cur_tuning, setting, board, unit,
         state_dir=state, trial_path=trial_path, lock_path=lock_path,
     ):
-        log(f"refusing start: {conf_path} names uncommitted upgrade bundle {cur_tuning} without a live trial")
+        log(f"refusing start: {conf_path} names uncommitted upgrade bundle {cur_tuning} without an active trial")
         _spawn_async_cleanup(args, v2_unit, kernel_iface=kernel_iface)
         return False
     return True
 
 
 def cmd_trial_watch(args):
-    _wait_pid_exit(args.pid, args.start_time, proc_root=getattr(args, "proc_root", "/proc"))
+    _wait_pid_exit(
+        args.pid, args.start_time,
+        proc_root=getattr(args, "proc_root", "/proc"),
+        setting=args.setting, board=args.board, unit=args.unit, state=args.state,
+    )
     return _enforce_trial_teardown(
         args.board, args.unit, args.bundle, args.pid, args.start_time, args.boot_id,
         setting=args.setting, trial_path=args.trial_setting, lock_path=args.upgrade_lock,
@@ -956,35 +1936,38 @@ def cmd_trial_watch(args):
         v2_inv_id=getattr(args, "v2_invocation_id", "") or "",
         started_at=getattr(args, "started_at", "") or "",
         journal_cursor=getattr(args, "journal_cursor", "") or "",
+        dt=getattr(args, "dt", DT),
     )
 
 
 def cmd_cleanup_trial(args):
     trial_path = args.trial_setting
+    board = board_of(args.dt)
+    unit = wiring.unit_id(args.dt)
     af_blocked, _ = wiring.amp_fault_blocked(trial_path)
     t_status, kv = wiring.raw_trial_state(trial_path)
-    if t_status == "absent" and not af_blocked:
+    pstatus, pkv = wiring.persistent_interface_info(args.setting, board, unit, state_dir=args.state)
+    if t_status == "absent" and not af_blocked and pstatus not in ("pending", "blocked"):
         cur_tuning = _read_sgv2_tuning(args.conf)
-        board = board_of(args.dt)
-        unit = wiring.unit_id(args.dt)
         if not wiring.uncommitted_upgrade_bundle(
             cur_tuning, args.setting, board, unit,
             state_dir=args.state, trial_path=trial_path, lock_path=args.upgrade_lock,
         ):
             return 0
-    board = (kv.get("board") if kv else None) or board_of(args.dt)
-    unit = (kv.get("unit") if kv else None) or wiring.unit_id(args.dt)
+    board = (kv.get("board") if kv else None) or board
+    unit = (kv.get("unit") if kv else None) or unit
     pid = kv.get("pid", "") if kv else ""
     st = kv.get("start_time", "") if kv else ""
     bid = kv.get("boot_id", "") if kv else ""
-    bundle = kv.get("bundle", "") if kv else ""
-    trial_id = kv.get("trial_id", "") if kv else ""
+    bundle = (kv.get("bundle", "") if kv else "") or (pkv.get("bundle", "") if pstatus == "pending" else "")
+    trial_id = (kv.get("trial_id", "") if kv else "") or (pkv.get("trial_id", "") if pstatus == "pending" else "")
     started_at = kv.get("started_at", "") if kv else ""
     journal_cursor = kv.get("journal_cursor", "") if kv else ""
     proc_root = getattr(args, "proc_root", "/proc")
-    if t_status == "ok" and not af_blocked and pid and st and wiring.proc_start_time(pid, proc_root=proc_root) == st:
-        if wiring.active_trial(board, unit, trial_path=trial_path, lock_path=args.upgrade_lock, proc_root=proc_root):
-            return 0
+    if (not getattr(args, "already_locked", False) and t_status == "ok" and not af_blocked
+            and pid and st and wiring.proc_start_time(pid, proc_root=proc_root) == st
+            and wiring.upgrade_lock_held(args.upgrade_lock, expected_pid=int(pid), expected_start_time=st, proc_root=proc_root)):
+        return 0
     kiface = getattr(args, "kernel_iface", None) or None
     if not kiface:
         kiface, _ = kernel_interface(0, dt=getattr(args, "dt", DT))
@@ -996,16 +1979,15 @@ def cmd_cleanup_trial(args):
         trial_id=trial_id, started_at=started_at, journal_cursor=journal_cursor,
         unreadable_trial=(t_status == "unreadable"),
         already_locked=bool(getattr(args, "already_locked", False)),
+        dt=getattr(args, "dt", DT),
     )
 
 
 def interface(args):
     """speakerguardd.service ExecStartPre, after its ExecCondition (`v2`)
-    placed this Mac on v2: on a dual kernel, put the speakers on the v2
-    lease for the supervisor that starts next (every start, so a restart
-    after the kernel went back to the volume lock takes it again). Also, on
-    both dual and v2-only kernels, enforce amp-fault fail-closed and arm a
-    pidfd watcher for any uncommitted trial under /run/aurora-speaker-upgrade/trial."""
+    placed this Mac on v2: enforces the unified admission rule, arms a pidfd
+    watcher for any admitted trial, and on a dual kernel puts the speakers on
+    the v2 lease right before ExecStart."""
     trial_path = getattr(args, "trial_setting", None) or TRIAL_SETTING
     af_blocked, af_why = wiring.amp_fault_blocked(trial_path)
     if af_blocked:
@@ -1063,9 +2045,7 @@ def _caller_unit(cgroup_path="/proc/self/cgroup"):
 def _seat_pending_allowed(args):
     """The seat-pending bypass admits ONLY the seat follower
     (speakerguardd[-v2]-seat.service) so a seat0 login can retry
-    aurora-speaker-upgrade. Provisioning and selfcheck units share
-    `ExecCondition=speakerguardd-gate prepare` across distro packages, so they
-    must never bypass the gate via seat-pending and race aurora-speaker-upgrade."""
+    aurora-speaker-upgrade."""
     if getattr(args, "cmd", "v2") != "prepare":
         return False
     if not upgrade_seat_pending(getattr(args, "seat_pending", None)):
@@ -1101,36 +2081,44 @@ def _bundle_for(args, board, unit):
 
 
 def decide(args):
-    """(v2 runs, reason). Whenever v2 does not run, nothing does."""
+    """(v2 runs, reason). Uses the single fail-closed write-once admission rule
+    across `prepare`, `v2`, and `explain`. When `v2` (never `explain`) refuses a
+    guarded dead trial / `checked=no` with UPGRADE_LOCK free, spawns deduplicated
+    async `cleanup-trial` once."""
     trial_path = getattr(args, "trial_setting", None) or TRIAL_SETTING
-    af_blocked, af_why = wiring.amp_fault_blocked(trial_path)
-    if af_blocked:
-        return False, f"{af_why}: {FLOOR}"
+    setting_path = getattr(args, "setting", None) or UPGRADE_SETTING
+    lock_path = getattr(args, "upgrade_lock", None) or UPGRADE_LOCK
+    state = getattr(args, "state", "/var/lib/speakerguardd")
+    cmd = getattr(args, "cmd", "v2")
     board = board_of(args.dt)
     unit = wiring.unit_id(args.dt)
-    setting = _setting_for(args, board, unit)
-    if setting == "unreadable":
-        return False, (f"cannot read the upgrade's setting {getattr(args, 'setting', None) or UPGRADE_SETTING} "
-                       f"as uid {os.geteuid()} (the gate must run as root, ExecCondition=+...): {FLOOR}")
-    if getattr(args, "cmd", "v2") in ("v2", "explain"):
-        setting_path = getattr(args, "setting", None) or UPGRADE_SETTING
-        lock_path = getattr(args, "upgrade_lock", None) or UPGRADE_LOCK
-        state = getattr(args, "state", "/var/lib/speakerguardd")
-        t_status, raw_t = wiring.raw_trial_state(trial_path)
-        if t_status == "unreadable":
-            return False, f"speaker trial file {trial_path} is unreadable or corrupt: {FLOOR}"
-        cur_boot = wiring.boot_id()
-        if (t_status == "ok" and board and unit and raw_t.get("board") == board and raw_t.get("unit") == unit
-                and (not cur_boot or raw_t.get("boot_id") == cur_boot) and raw_t.get("bundle")):
-            pstatus, pkv = wiring.persistent_interface_info(setting_path, board, unit, state_dir=state)
-            if not (pstatus == "v2" and pkv.get("bundle") == raw_t["bundle"]):
-                if not wiring.active_trial_info(board, unit, trial_path=trial_path, lock_path=lock_path):
-                    return False, f"uncommitted speaker trial {trial_path} has no live upgrade owner: {FLOOR}"
+
+    verdict, detail = wiring.admission_decision(
+        board, unit,
+        setting_path=setting_path,
+        state_dir=state,
+        trial_path=trial_path,
+        lock_path=lock_path,
+    )
+    if verdict == "refuse_blocked":
+        if cmd == "v2" and detail.get("should_cleanup"):
+            _spawn_async_cleanup(args, _current_v2_unit(getattr(args, "v2_unit", None)))
+        return False, f"{detail['reason']}: {FLOOR}"
+    if verdict == "refuse_guarded":
+        if cmd == "v2" and detail.get("should_cleanup"):
+            _spawn_async_cleanup(args, _current_v2_unit(getattr(args, "v2_unit", None)))
+        return False, f"{detail['reason']}: {FLOOR}"
+    if verdict == "normal" and detail.get("pstatus") == "v2" and cmd != "explain":
+        _delete_interface_checked(setting_path)
+
+    if cmd in ("v2", "explain"):
         cur_tuning = _read_sgv2_tuning(getattr(args, "conf", None) or SPEAKERGUARDD_CONF)
         if board and unit and wiring.uncommitted_upgrade_bundle(
             cur_tuning, setting_path, board, unit,
             state_dir=state, trial_path=trial_path, lock_path=lock_path,
         ):
+            if cmd == "v2" and not wiring.upgrade_lock_held(lock_path):
+                _spawn_async_cleanup(args, _current_v2_unit(getattr(args, "v2_unit", None)))
             return False, f"speakerguardd.conf names uncommitted upgrade bundle {cur_tuning} without an active trial: {FLOOR}"
     return _decide(args)
 

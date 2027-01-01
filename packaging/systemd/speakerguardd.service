@@ -36,6 +36,11 @@ ConditionPathExists=/etc/speakerguardd/speakerguardd.conf
 
 [Service]
 Type=notify
+# Non-zero per-unit rate limit override so journald cannot drop an amp-fault
+# burst right before stop (LogRateLimitIntervalSec=0 alone falls back to
+# journald.conf's global RateLimitIntervalSec/RateLimitBurst in systemd).
+LogRateLimitIntervalSec=1s
+LogRateLimitBurst=1000000
 # Only on a board the fleet gate places on v2, with the v2 kernel interface.
 ExecCondition=/usr/libexec/speakerguardd/speakerguardd-gate v2
 # A dual kernel ("Speaker Protection Interface", linux 98cb6a86 and later)
