@@ -694,6 +694,35 @@ def playback_proof(acoustic, paths=None):
     return []
 
 
+def board_denied_reason(board, paths=None):
+    """Reason why `board` is denied by gate.json board policy (speakerguardd's
+    gen.board_policy), or None when admitted. Malformed policy fails closed."""
+    for p in paths or gate_paths():
+        try:
+            with open(p) as f:
+                gate = json.load(f)
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError):
+            return "cannot read board qualification policy"
+        if not isinstance(gate, dict):
+            return "malformed board qualification policy"
+        overrides = gate.get("board_overrides", {})
+        denied = gate.get("denied_boards", [])
+        if (not isinstance(overrides, dict) or not isinstance(denied, list)
+                or not all(isinstance(b, str) for b in denied)):
+            return "malformed board qualification policy"
+        if board is None:
+            return None
+        override = overrides.get(board)
+        if board in denied or override == "deny":
+            return f"{board} is denied by board policy"
+        if override not in (None, "allow"):
+            return f"invalid board override for {board}"
+        return None
+    return None
+
+
 def run_dir_of(a):
     sp = getattr(a, "seat_pending", None)
     if not isinstance(sp, (str, os.PathLike)) or not sp:
@@ -1687,6 +1716,10 @@ def cmd_check(a):
             step("identity", "refused", "the Linux device tree and the ADT name different units")
             return finish("refused", EXIT_REFUSED, "the device tree and the ADT name different units")
         step("identity", "pass", f"{identity.board}, AID{identity.acoustic}")
+        denied = board_denied_reason(getattr(identity, "board", None))
+        if denied:
+            step("policy", "refused", denied)
+            return finish("refused", EXIT_REFUSED, denied)
         mode, card = interface_mode()
         out["kernel_interface"] = mode
         try:
@@ -1856,6 +1889,17 @@ def _cmd_run(a):
     if not identity.matches_dt():
         raise Refused("the Linux device tree and the ADT name different units")
     mode, card = wait_interface_mode(CARD_WAIT_S if getattr(a, "at_boot", False) else 0)
+    denied = board_denied_reason(getattr(identity, "board", None))
+    if denied:
+        if getattr(a, "at_boot", False):
+            say(f"{getattr(identity, 'board', None) or 'this board'}: {denied}; speakers stay muted (nothing collected)")
+            floor_notice(a, mode,
+                         f"this Mac's speakers are held back by board policy ({denied}).",
+                         "Built-in speakers stay muted until a future update enables this model.",
+                         desktop="Built-in speakers stay muted on this Mac because this model is currently "
+                         "held back by speaker policy. An update will enable them once this model is verified.")
+            return EXIT_OK
+        raise Refused(denied)
     state = store.state()
     have = store.read_bundle()
     m = json.loads(have[audio_tuning.MANIFEST]) if have else {}
@@ -2269,12 +2313,16 @@ def cmd_status(a):
 
 def boot_migration(a):
     """status: whether the boot unit would move this speaker (its playback
-    rows are on record) or leaves it to a run by hand."""
+    rows are on record), holds it back by board policy, or leaves it to a run
+    by hand."""
     try:
-        acoustic = collect.Identity(getattr(a, "adt", None)).acoustic
+        ident = collect.Identity(getattr(a, "adt", None))
     except collect.CollectError:
         return None
-    return "playback rows on record" if playback_proof(acoustic) else "by hand only (no playback rows on record)"
+    denied = board_denied_reason(getattr(ident, "board", None))
+    if denied:
+        return f"held back ({denied})"
+    return "playback rows on record" if playback_proof(ident.acoustic) else "by hand only (no playback rows on record)"
 
 
 def cmd_interface_apply(a):
