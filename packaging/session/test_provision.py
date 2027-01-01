@@ -3880,9 +3880,22 @@ class Gate(Base):
             return cpid, prov.wiring.proc_start_time(cpid)
 
         calls = []
+        v2_state = {"active": True}
 
         def fake_run(cmd, *a, **kw):
             calls.append(list(cmd))
+            if cmd[:2] == ["systemctl", "stop"]:
+                v2_state["active"] = False
+            elif cmd[:2] == ["systemctl", "restart"]:
+                v2_state["active"] = True
+            elif cmd[:4] == ["systemctl", "show", "-p", "ActiveState"]:
+                return types.SimpleNamespace(
+                    returncode=0,
+                    stdout=("active\n" if v2_state["active"] else "inactive\n"),
+                    stderr="",
+                )
+            elif cmd[:2] == ["systemctl", "is-active"]:
+                return types.SimpleNamespace(returncode=0 if v2_state["active"] else 3, stdout="", stderr="")
             return types.SimpleNamespace(returncode=0, stdout="", stderr="")
 
         self.patch(gate.subprocess, "run", fake_run)
@@ -4023,7 +4036,21 @@ class Gate(Base):
             json.dump(shipped, f)
 
         calls = []
-        self.patch(gate.subprocess, "run", lambda cmd, *a, **kw: (calls.append(list(cmd)), types.SimpleNamespace(returncode=0, stdout="", stderr=""))[1])
+        v2_state = {"active": True}
+
+        def fake_sc_af(cmd, *a, **kw):
+            calls.append(list(cmd))
+            if cmd[:2] == ["systemctl", "stop"]:
+                v2_state["active"] = False
+            elif cmd[:4] == ["systemctl", "show", "-p", "ActiveState"]:
+                return types.SimpleNamespace(
+                    returncode=0,
+                    stdout=("active\n" if v2_state["active"] else "inactive\n"),
+                    stderr="",
+                )
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        self.patch(gate.subprocess, "run", fake_sc_af)
         self.patch(gate, "kernel_interface", lambda wait, **kw: ("dual", "AppleJ773g"))
         self.patch(gate, "PROVISION_CONF", os.path.join(self.t, "provision.conf"))
 
@@ -4128,7 +4155,21 @@ class Gate(Base):
         self.assertFalse(ok, why)
         self.assertIn("unreadable or corrupt", why)
         calls = []
-        self.patch(gate.subprocess, "run", lambda cmd, *x, **kw: (calls.append(list(cmd)), types.SimpleNamespace(returncode=0, stdout="", stderr=""))[1])
+        v2_cl = {"active": True}
+
+        def fake_cl_sc(cmd, *x, **kw):
+            calls.append(list(cmd))
+            if cmd[:2] == ["systemctl", "stop"]:
+                v2_cl["active"] = False
+            elif cmd[:4] == ["systemctl", "show", "-p", "ActiveState"]:
+                return types.SimpleNamespace(
+                    returncode=0,
+                    stdout=("active\n" if v2_cl["active"] else "inactive\n"),
+                    stderr="",
+                )
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        self.patch(gate.subprocess, "run", fake_cl_sc)
         # Unverified Mac with corrupt trial -> stop + deactivate + unlink!
         os.unlink(setting)
         a_cl = types.SimpleNamespace(
@@ -4288,12 +4329,21 @@ class Gate(Base):
             with open(trial, "w") as f:
                 f.write(f"interface=v2\nboard=j773g\nunit={unit}\nboot_id={bid}\npid=99999999\nstart_time=1\nbundle={b_new}\nstarted_at=1700000000\n")
             calls = []
-            def fake_j(cmd, *x, _src=j_sync_rc, _qrc=j_q_rc, _out=j_out, **kw):
+            v2_j = {"active": True}
+            def fake_j(cmd, *x, _src=j_sync_rc, _qrc=j_q_rc, _out=j_out, _st=v2_j, **kw):
                 calls.append(list(cmd))
                 if cmd[:2] == ["journalctl", "--sync"]:
                     return types.SimpleNamespace(returncode=_src, stdout="", stderr="")
                 if cmd[0] == "journalctl":
                     return types.SimpleNamespace(returncode=_qrc, stdout=_out, stderr="")
+                if cmd[:2] == ["systemctl", "stop"]:
+                    _st["active"] = False
+                elif cmd[:4] == ["systemctl", "show", "-p", "ActiveState"]:
+                    return types.SimpleNamespace(
+                        returncode=0,
+                        stdout=("active\n" if _st["active"] else "inactive\n"),
+                        stderr="",
+                    )
                 return types.SimpleNamespace(returncode=0, stdout="", stderr="")
             self.patch(gate.subprocess, "run", fake_j)
             self.patch(prov.wiring.subprocess, "run", fake_j)
@@ -4308,6 +4358,13 @@ class Gate(Base):
             self.assertFalse(os.path.exists(trial), jcase)
             self.assertIn(["systemctl", "stop", "speakerguardd-v2.service"], calls, jcase)
             self.assertFalse(any(c[:2] == ["systemctl", "restart"] for c in calls), (jcase, calls))
+            af_b, af_why = prov.wiring.amp_fault_blocked(trial)
+            self.assertTrue(af_b, jcase)
+            if jcase == "amp-fault-earlier-start":
+                self.assertIn("hardware amplifier fault latched", af_why)
+                self.assertNotIn("possible", af_why)
+            else:
+                self.assertIn("possible hardware amplifier fault latched", af_why)
         if os.path.exists(af):
             os.unlink(af)
 
@@ -4316,10 +4373,19 @@ class Gate(Base):
         with open(trial, "w") as f:
             f.write(f"interface=v2\nboard=j773g\nunit={unit}\nboot_id={bid}\npid=99999999\nstart_time=1\nbundle={b_new}\n")
         calls = []
+        v2_fr = {"active": True}
         def fake_fail_restart(cmd, *x, **kw):
             calls.append(list(cmd))
             if cmd[:2] == ["systemctl", "restart"]:
                 return types.SimpleNamespace(returncode=1, stdout="", stderr="failed")
+            if cmd[:2] == ["systemctl", "stop"]:
+                v2_fr["active"] = False
+            elif cmd[:4] == ["systemctl", "show", "-p", "ActiveState"]:
+                return types.SimpleNamespace(
+                    returncode=0,
+                    stdout=("active\n" if v2_fr["active"] else "inactive\n"),
+                    stderr="",
+                )
             return types.SimpleNamespace(returncode=0, stdout="", stderr="")
         self.patch(gate.subprocess, "run", fake_fail_restart)
         a_w = types.SimpleNamespace(
@@ -4333,6 +4399,169 @@ class Gate(Base):
         self.assertEqual(len(restarts), 3, calls)
         self.assertIn(["systemctl", "stop", "speakerguardd-v2.service"], calls)
         self.assertTrue(any(c[-1] == "deactivate" for c in calls), calls)
+
+    def test_failed_stop_keeps_trial_and_retries_including_bounded_restart_and_cursor(self):
+        """REVIEW10 01:06 Fault 1 + Small (a) & (b):
+        - Failed systemctl stop (ActiveState != inactive/failed) keeps /run/trial
+          and returns 1 so systemd Restart=on-failure revives the watcher (both
+          unverified Mac, amp-fault marker, and _bounded_restart_verified final stop).
+        - ActiveState='failed' counts as down; empty/unknown/active/deactivating do not.
+        - Journal cursor (`journal_cursor=...`) uses `--after-cursor=` instead of
+          wall-clock `--since=`, and unreadable journal latches `possible`."""
+        self.board("j773g")
+        unit = prov.wiring.unit_id(self.dt)
+        store_dir = os.path.join(self.t, "store")
+        b_old = os.path.join(store_dir, "bundles", "1" * 64)
+        b_new = os.path.join(store_dir, "bundles", "2" * 64)
+        for b in (b_old, b_new):
+            os.makedirs(b, exist_ok=True)
+            with open(os.path.join(b, "manifest.json"), "w") as f:
+                f.write("{}\n")
+        setting = os.path.join(store_dir, "interface")
+        trial = os.path.join(self.t, "run", "trial")
+        os.makedirs(os.path.dirname(trial), exist_ok=True)
+        af = prov.wiring.amp_fault_path(trial)
+        lock = os.path.join(self.t, "run", "upgrade.lock")
+        conf = os.path.join(self.t, "speakerguardd.conf")
+        bid = prov.wiring.boot_id()
+
+        self.patch(gate, "STOP_RETRY_PAUSE_S", 0.0)
+        self.patch(gate, "RESTART_BACKOFFS", (0.0, 0.0, 0.0))
+
+        # 1. Unverified Mac: first stop fails (ActiveState=active) -> keeps trial, exits 1;
+        #    second attempt succeeds (ActiveState=inactive) -> unlinks trial, exits 0.
+        if os.path.exists(setting):
+            os.unlink(setting)
+        with open(conf, "w") as f:
+            f.write(f"SGV2_TUNING={b_new}\n")
+        with open(trial, "w") as f:
+            f.write(f"interface=v2\nboard=j773g\nunit={unit}\nboot_id={bid}\npid=99999999\nstart_time=1\nbundle={b_new}\n")
+        state = {"fail_stops": 1, "active": "active"}
+
+        def fake_stop_once(cmd, *x, **kw):
+            if cmd[:2] == ["systemctl", "stop"]:
+                if state["fail_stops"] > 0:
+                    state["fail_stops"] -= 1
+                    return types.SimpleNamespace(returncode=1, stdout="", stderr="Connection timed out")
+                state["active"] = "inactive"
+            elif cmd[:4] == ["systemctl", "show", "-p", "ActiveState"]:
+                return types.SimpleNamespace(returncode=0, stdout=state["active"] + "\n", stderr="")
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        self.patch(gate.subprocess, "run", fake_stop_once)
+        a_w = types.SimpleNamespace(
+            pid="99999999", start_time="1", boot_id=bid, board="j773g", unit=unit,
+            bundle=b_new, trial_id="", v2_invocation_id="", started_at="", journal_cursor="",
+            setting=setting, trial_setting=trial, upgrade_lock=lock,
+            state=self.p.state, v2_unit="speakerguardd-v2.service", conf=conf, dt=self.dt,
+        )
+        self.assertEqual(gate.cmd_trial_watch(a_w), 1)
+        self.assertTrue(os.path.exists(trial), "trial must stay on disk when stop failed")
+        self.assertEqual(gate.cmd_trial_watch(a_w), 0)
+        self.assertFalse(os.path.exists(trial))
+
+        # 2. Amp-fault marker: first stop fails (ActiveState=deactivating) -> exits 1;
+        #    second stop leaves ActiveState=failed -> counts as down, exits 0.
+        with open(af, "w") as f:
+            f.write(f"boot_id={bid}\namp_fault=confirmed\n")
+        state["fail_stops"] = 1
+        state["active"] = "deactivating"
+
+        def fake_stop_af(cmd, *x, **kw):
+            if cmd[:2] == ["systemctl", "stop"]:
+                if state["fail_stops"] > 0:
+                    state["fail_stops"] -= 1
+                    return types.SimpleNamespace(returncode=1, stdout="", stderr="timeout")
+                state["active"] = "failed"
+            elif cmd[:4] == ["systemctl", "show", "-p", "ActiveState"]:
+                return types.SimpleNamespace(returncode=0, stdout=state["active"] + "\n", stderr="")
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        self.patch(gate.subprocess, "run", fake_stop_af)
+        self.assertEqual(gate.cmd_trial_watch(a_w), 1)
+        self.assertTrue(os.path.exists(af))
+        self.assertEqual(gate.cmd_trial_watch(a_w), 0)
+        self.assertTrue(os.path.exists(af))
+        os.unlink(af)
+
+        # 3. _bounded_restart_verified final fail-closed stop fails once -> returns 1,
+        #    second try confirms inactive -> returns 0!
+        with open(setting, "w") as f:
+            f.write(f"v2\nboard=j773g\nunit={unit}\nbundle={b_old}\n")
+        with open(trial, "w") as f:
+            f.write(f"interface=v2\nboard=j773g\nunit={unit}\nboot_id={bid}\npid=99999999\nstart_time=1\nbundle={b_new}\n")
+        state["fail_stops"] = 1
+        state["active"] = "active"
+
+        def fake_br_stop(cmd, *x, **kw):
+            if cmd[:2] == ["systemctl", "restart"]:
+                return types.SimpleNamespace(returncode=1, stdout="", stderr="failed")
+            if cmd[:2] == ["systemctl", "is-active"]:
+                return types.SimpleNamespace(returncode=3, stdout="", stderr="")
+            if cmd[:2] == ["systemctl", "stop"]:
+                if state["fail_stops"] > 0:
+                    state["fail_stops"] -= 1
+                    return types.SimpleNamespace(returncode=1, stdout="", stderr="timeout")
+                state["active"] = "inactive"
+            elif cmd[:4] == ["systemctl", "show", "-p", "ActiveState"]:
+                return types.SimpleNamespace(returncode=0, stdout=state["active"] + "\n", stderr="")
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        self.patch(gate.subprocess, "run", fake_br_stop)
+        self.assertEqual(gate.cmd_trial_watch(a_w), 1)
+        self.assertEqual(gate.cmd_trial_watch(a_w), 0)
+
+        # 4. Journal cursor (`--after-cursor=`) is preferred over wall-clock `--since=`
+        #    and works even if wall clock moved backwards during the trial!
+        cur = "s=abc123;i=42;b=" + bid.replace("-", "") + ";m=999;t=111;x=222"
+        with open(trial, "w") as f:
+            f.write(
+                f"interface=v2\nboard=j773g\nunit={unit}\nboot_id={bid}\n"
+                f"pid=99999999\nstart_time=1\nbundle={b_new}\nstarted_at=1700000000\n"
+                f"journal_cursor={cur}\n"
+            )
+        seen_j = []
+        v2_c = {"active": True}
+
+        def fake_cursor_j(cmd, *x, **kw):
+            seen_j.append(list(cmd))
+            if cmd[:2] == ["journalctl", "--sync"]:
+                return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+            if cmd[0] == "journalctl":
+                return types.SimpleNamespace(
+                    returncode=0,
+                    stdout="amp fault, protection withdrawn until restart: ShortCircuit\n",
+                    stderr="",
+                )
+            if cmd[:2] == ["systemctl", "stop"]:
+                v2_c["active"] = False
+            elif cmd[:4] == ["systemctl", "show", "-p", "ActiveState"]:
+                return types.SimpleNamespace(returncode=0, stdout=("active\n" if v2_c["active"] else "inactive\n"), stderr="")
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        self.patch(gate.subprocess, "run", fake_cursor_j)
+        self.patch(prov.wiring.subprocess, "run", fake_cursor_j)
+        # Note: a_w.journal_cursor is '' here, proving teardown reads it from /run/trial too!
+        self.assertEqual(gate.cmd_trial_watch(a_w), 0)
+        qcmds = [c for c in seen_j if c[0] == "journalctl" and c[1] != "--sync"]
+        self.assertEqual(len(qcmds), 1, seen_j)
+        self.assertIn(f"--after-cursor={cur}", qcmds[0])
+        self.assertFalse(any(arg.startswith("--since=") for arg in qcmds[0]), qcmds[0])
+        af_b, af_why = prov.wiring.amp_fault_blocked(trial)
+        self.assertTrue(af_b)
+        self.assertIn("hardware amplifier fault latched", af_why)
+        self.assertNotIn("possible", af_why)
+        os.unlink(af)
+
+        # 5. capture_journal_cursor parses `-- cursor: ...` cleanly.
+        got = prov.wiring.capture_journal_cursor(
+            runner=lambda cmd, **kw: types.SimpleNamespace(
+                returncode=0,
+                stdout="" if "--sync" in cmd else f"-- No entries --\n-- cursor: {cur}\n",
+                stderr="",
+            )
+        )
+        self.assertEqual(got, cur)
 
     def test_fdinfo_lock_ownership_works_without_proc_locks(self):
         """REVIEW10 side finding: _locks_held_by_pid verifies lock ownership via

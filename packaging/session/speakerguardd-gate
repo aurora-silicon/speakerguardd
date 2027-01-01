@@ -428,7 +428,26 @@ def _v2_is_active(v2_unit):
         return False
 
 
+STOP_RETRY_PAUSE_S = 1.0
+
+
+def _v2_may_run(v2_unit):
+    """True unless systemd explicitly confirms `v2_unit` is inactive or failed."""
+    try:
+        r = subprocess.run(
+            ["systemctl", "show", "-p", "ActiveState", "--value", v2_unit],
+            capture_output=True, text=True, timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return True
+    return r.returncode != 0 or (r.stdout or "").strip() not in ("inactive", "failed")
+
+
 def _stop_and_deactivate(v2_unit):
+    """Stop `v2_unit` and deactivate the speaker graph. Returns True only when
+    systemd confirms `v2_unit` is inactive or failed; otherwise pauses and
+    returns False so the caller keeps `/run/trial` and exits non-zero for
+    systemd Restart=on-failure to try again."""
     try:
         subprocess.run(["systemctl", "stop", v2_unit], capture_output=True, text=True, timeout=30)
     except (OSError, subprocess.TimeoutExpired) as e:
@@ -439,6 +458,12 @@ def _stop_and_deactivate(v2_unit):
             subprocess.run([pbin, "deactivate"], capture_output=True, text=True, timeout=15)
         except (OSError, subprocess.TimeoutExpired) as e:
             log(f"speakerguardd-provision deactivate failed: {e}")
+    if _v2_may_run(v2_unit):
+        log(f"{v2_unit} still runs after stop; retrying")
+        if STOP_RETRY_PAUSE_S > 0:
+            time.sleep(STOP_RETRY_PAUSE_S)
+        return False
+    return True
 
 
 # Growing pauses between bounded verified-tuning restart attempts (3 tries total).
@@ -448,8 +473,10 @@ RESTART_BACKOFFS = (0.5, 2.0, 5.0)
 def _bounded_restart_verified(v2_unit):
     """Attempt to restart `v2_unit` onto the verified tuning with bounded
     timeouts and growing pauses (max 3 attempts). If all attempts fail or time
-    out, fail closed (stop + deactivate = OFF) and return False instead of
-    looping forever."""
+    out, fail closed (stop + deactivate = OFF). Returns True when `v2_unit` is
+    active on the verified tuning OR confirmed inactive/failed; returns False
+    only when the final fail-closed stop left `v2_unit` running so the watcher
+    exits non-zero and retries stopping it."""
     max_tries = len(RESTART_BACKOFFS)
     for attempt in range(max_tries):
         if attempt > 0:
@@ -463,26 +490,50 @@ def _bounded_restart_verified(v2_unit):
         except (OSError, subprocess.TimeoutExpired) as e:
             log(f"restart attempt {attempt + 1}/{max_tries} for {v2_unit} failed: {e}")
     log(f"verified tuning failed to restart {v2_unit} after {max_tries} attempts: failing closed (speakers OFF)")
-    _stop_and_deactivate(v2_unit)
-    return False
+    return _stop_and_deactivate(v2_unit)
 
 
-def _latch_amp_fault_marker(trial_path):
+def _append_amp_fault_kind(af_path, kind):
+    """Best-effort append of `amp_fault=<confirmed|possible>` after atomic
+    rename(trial -> amp-fault). Ignored on ENOSPC/EIO so the already-latched
+    marker is never disturbed."""
+    try:
+        fd = os.open(af_path, os.O_RDWR | os.O_APPEND | os.O_CLOEXEC | os.O_NOFOLLOW)
+        try:
+            prefix = b""
+            st = os.fstat(fd)
+            if st.st_size > 0 and os.pread(fd, 1, st.st_size - 1) != b"\n":
+                prefix = b"\n"
+            os.write(fd, prefix + f"amp_fault={kind}\n".encode("utf-8"))
+            try:
+                os.fsync(fd)
+            except OSError:
+                pass
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def _latch_amp_fault_marker(trial_path, *, possible=False):
     """Atomically rename `trial_path` -> `amp-fault` in the same /run directory
-    (needs zero extra space and already carries boot_id). Falls back to writing
-    `amp-fault` directly if `trial_path` is absent."""
+    (needs zero extra space and already carries boot_id), then best-effort tag
+    `amp_fault=confirmed|possible`. Falls back to writing `amp-fault` directly
+    if `trial_path` is absent."""
     af_path = wiring.amp_fault_path(trial_path)
     af_dir = os.path.dirname(af_path)
+    kind = "possible" if possible else "confirmed"
     try:
         if trial_path and os.path.lexists(trial_path):
             os.replace(trial_path, af_path)
+            _append_amp_fault_kind(af_path, kind)
         else:
             if af_dir:
                 os.makedirs(af_dir, mode=0o700, exist_ok=True)
             tmp = f"{af_path}.{os.getpid()}.new"
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
             try:
-                os.write(fd, f"boot_id={wiring.boot_id()}\n".encode("utf-8"))
+                os.write(fd, f"boot_id={wiring.boot_id()}\namp_fault={kind}\n".encode("utf-8"))
                 os.fsync(fd)
             finally:
                 os.close(fd)
@@ -591,8 +642,8 @@ def _amp_fault_this_boot(trial_path):
 def _enforce_trial_teardown(board, unit, trial_bundle, dead_pid, dead_start_time, dead_boot_id, *,
                             setting, trial_path, lock_path, state, v2_unit,
                             conf_path=SPEAKERGUARDD_CONF, proc_root="/proc", kernel_iface=None,
-                            trial_id="", v2_inv_id="", started_at="", unreadable_trial=False,
-                            already_locked=False):
+                            trial_id="", v2_inv_id="", started_at="", journal_cursor="",
+                            unreadable_trial=False, already_locked=False):
     """Called once the upgrade process that owned an uncommitted trial has
     exited (or on cleanup-trial). Holds UPGRADE_LOCK across the entire teardown
     (never blocking provisioning) so no new upgrade can race teardown."""
@@ -615,6 +666,8 @@ def _enforce_trial_teardown(board, unit, trial_bundle, dead_pid, dead_start_time
         t_status, raw_t = wiring.raw_trial_state(trial_path)
         if not started_at and t_status == "ok" and raw_t.get("started_at"):
             started_at = raw_t["started_at"]
+        if not journal_cursor and t_status == "ok" and raw_t.get("journal_cursor"):
+            journal_cursor = raw_t["journal_cursor"]
         if not trial_id and t_status == "ok" and raw_t.get("trial_id"):
             trial_id = raw_t["trial_id"]
         if not trial_bundle and t_status == "ok" and raw_t.get("bundle"):
@@ -632,22 +685,29 @@ def _enforce_trial_teardown(board, unit, trial_bundle, dead_pid, dead_start_time
         # from the marker alone, even if /run/trial was already renamed away!
         if af_blocked:
             log(f"{af_why}: stopping {v2_unit} (fail-closed until next start)")
-            _stop_and_deactivate(v2_unit)
+            if not _stop_and_deactivate(v2_unit):
+                return 1
             if t_status != "absent":
                 _unlink_dead_trial(trial_path, dead_pid, dead_start_time, dead_boot_id,
                                    proc_root=proc_root, trial_id=trial_id, force_unreadable=True)
             return 0
 
+        has_trial_journal_ref = bool(journal_cursor) or (bool(started_at) and str(started_at).isdigit())
+        since_epoch = int(started_at) if (started_at and str(started_at).isdigit()) else None
+
         pstatus, pkv = wiring.persistent_interface_info(setting, board, unit, state_dir=state)
         is_committed = (pstatus == "v2" and bool(trial_bundle) and pkv.get("bundle") == trial_bundle)
         if is_committed and not unreadable_trial:
-            if t_status == "ok" and started_at and str(started_at).isdigit():
-                j_blocked, j_why = wiring.v2_journal_amp_fault(v2_unit, int(started_at))
-                if j_blocked:
-                    log(f"{j_why}: latching amp-fault and keeping {v2_unit} stopped until next start")
-                    _latch_amp_fault_marker(trial_path)
-                    _stop_and_deactivate(v2_unit)
-                    return 0
+            if t_status == "ok" and has_trial_journal_ref:
+                j_state, j_why = wiring.v2_journal_amp_fault_state(
+                    v2_unit, since_epoch, cursor=journal_cursor,
+                )
+                if j_state != "clean":
+                    is_possible = (j_state != "amp_fault")
+                    label = "possible amp-fault" if is_possible else "amp-fault"
+                    log(f"{j_why}: latching {label} and keeping {v2_unit} stopped until next start")
+                    _latch_amp_fault_marker(trial_path, possible=is_possible)
+                    return 0 if _stop_and_deactivate(v2_unit) else 1
             _unlink_dead_trial(trial_path, dead_pid, dead_start_time, dead_boot_id,
                                proc_root=proc_root, trial_id=trial_id)
             if _v2_is_active(v2_unit):
@@ -655,8 +715,7 @@ def _enforce_trial_teardown(board, unit, trial_bundle, dead_pid, dead_start_time
                 return 0
             # B_new == B_old re-run killed in S3/S4 while v2 was stopped: restore it!
             log(f"committed {trial_bundle} had {v2_unit} stopped after pid={dead_pid} exited: restarting {v2_unit}")
-            _bounded_restart_verified(v2_unit)
-            return 0
+            return 0 if _bounded_restart_verified(v2_unit) else 1
 
         store_dir = os.path.dirname(setting)
         if kernel_iface == "dual":
@@ -686,22 +745,27 @@ def _enforce_trial_teardown(board, unit, trial_bundle, dead_pid, dead_start_time
                 return 0
 
         # Before restarting a verified Mac after v2 ran for this trial, check
-        # ALL journal entries of v2_unit since trial start (with --sync). Error,
-        # timeout, or empty output fails closed = OFF for this boot.
-        if was_verified and started_at and str(started_at).isdigit():
-            j_blocked, j_why = wiring.v2_journal_amp_fault(v2_unit, int(started_at))
-            if j_blocked:
-                log(f"{j_why}: latching amp-fault and keeping {v2_unit} stopped until next start")
-                _latch_amp_fault_marker(trial_path)
-                _stop_and_deactivate(v2_unit)
-                return 0
+        # ALL journal entries of v2_unit after the trial cursor (with --sync).
+        # Error, timeout, or empty output fails closed = OFF for this boot.
+        if was_verified and has_trial_journal_ref:
+            j_state, j_why = wiring.v2_journal_amp_fault_state(
+                v2_unit, since_epoch, cursor=journal_cursor,
+            )
+            if j_state != "clean":
+                is_possible = (j_state != "amp_fault")
+                label = "possible amp-fault" if is_possible else "amp-fault"
+                log(f"{j_why}: latching {label} and keeping {v2_unit} stopped until next start")
+                _latch_amp_fault_marker(trial_path, possible=is_possible)
+                return 0 if _stop_and_deactivate(v2_unit) else 1
 
         if not was_verified:
-            # Crash-safe order for unverified Macs: stop + deactivate FIRST,
-            # unlink /run/trial LAST (if watcher is killed in between, restarted
-            # watcher still sees /run/trial and finishes stop + deactivate).
+            # Crash-safe order for unverified Macs: stop + deactivate FIRST
+            # (verified inactive/failed), unlink /run/trial LAST (if stop fails
+            # or watcher is killed in between, restarted watcher still sees
+            # /run/trial and finishes stop + deactivate).
             log(f"trial owner pid={dead_pid} exited without committing {trial_bundle}: stopping {v2_unit} (fail-closed)")
-            _stop_and_deactivate(v2_unit)
+            if not _stop_and_deactivate(v2_unit):
+                return 1
             _unlink_dead_trial(trial_path, dead_pid, dead_start_time, dead_boot_id,
                                proc_root=proc_root, trial_id=trial_id, force_unreadable=True)
             return 0
@@ -711,8 +775,7 @@ def _enforce_trial_teardown(board, unit, trial_bundle, dead_pid, dead_start_time
         _unlink_dead_trial(trial_path, dead_pid, dead_start_time, dead_boot_id,
                            proc_root=proc_root, trial_id=trial_id, force_unreadable=True)
         log(f"trial owner pid={dead_pid} exited without committing {trial_bundle}: restarting {v2_unit} onto verified tuning")
-        _bounded_restart_verified(v2_unit)
-        return 0
+        return 0 if _bounded_restart_verified(v2_unit) else 1
     finally:
         if lock_fd is not None:
             try:
@@ -734,6 +797,7 @@ def _spawn_trial_watch(args, board, unit, trial, v2_unit, kernel_iface="", *,
     bundle = trial.get("bundle", "")
     trial_id = trial.get("trial_id", "")
     started_at = trial.get("started_at", "")
+    journal_cursor = trial.get("journal_cursor", "")
     if not pid or not start_time or not bundle:
         log("trial is missing pid/start_time/bundle; refusing unwatched trial")
         return False
@@ -765,6 +829,7 @@ def _spawn_trial_watch(args, board, unit, trial, v2_unit, kernel_iface="", *,
         "--trial-id", str(trial_id),
         "--v2-invocation-id", str(v2_inv_id),
         "--started-at", str(started_at),
+        "--journal-cursor", str(journal_cursor),
         "--setting", getattr(args, "setting", None) or UPGRADE_SETTING,
         "--trial-setting", getattr(args, "trial_setting", None) or TRIAL_SETTING,
         "--upgrade-lock", getattr(args, "upgrade_lock", None) or UPGRADE_LOCK,
@@ -890,6 +955,7 @@ def cmd_trial_watch(args):
         trial_id=getattr(args, "trial_id", "") or "",
         v2_inv_id=getattr(args, "v2_invocation_id", "") or "",
         started_at=getattr(args, "started_at", "") or "",
+        journal_cursor=getattr(args, "journal_cursor", "") or "",
     )
 
 
@@ -914,6 +980,7 @@ def cmd_cleanup_trial(args):
     bundle = kv.get("bundle", "") if kv else ""
     trial_id = kv.get("trial_id", "") if kv else ""
     started_at = kv.get("started_at", "") if kv else ""
+    journal_cursor = kv.get("journal_cursor", "") if kv else ""
     proc_root = getattr(args, "proc_root", "/proc")
     if t_status == "ok" and not af_blocked and pid and st and wiring.proc_start_time(pid, proc_root=proc_root) == st:
         if wiring.active_trial(board, unit, trial_path=trial_path, lock_path=args.upgrade_lock, proc_root=proc_root):
@@ -926,7 +993,7 @@ def cmd_cleanup_trial(args):
         setting=args.setting, trial_path=trial_path, lock_path=args.upgrade_lock,
         state=args.state, v2_unit=_current_v2_unit(args.v2_unit),
         conf_path=args.conf, proc_root=proc_root, kernel_iface=kiface,
-        trial_id=trial_id, started_at=started_at,
+        trial_id=trial_id, started_at=started_at, journal_cursor=journal_cursor,
         unreadable_trial=(t_status == "unreadable"),
         already_locked=bool(getattr(args, "already_locked", False)),
     )
@@ -1160,6 +1227,7 @@ def main():
     ap.add_argument("--trial-id", default="", help="trial-watch: unique generation token of the trial")
     ap.add_argument("--v2-invocation-id", default="", help="trial-watch: systemd InvocationID of the trial v2 start")
     ap.add_argument("--started-at", default="", help="trial-watch: epoch seconds when v2 started for this trial")
+    ap.add_argument("--journal-cursor", default="", help="trial-watch: boot journal cursor captured before trial v2 restart")
     ap.add_argument("--already-locked", action="store_true",
                     help="cleanup-trial: caller already holds UPGRADE_LOCK exclusively")
     ap.add_argument("--v2-unit", default=None, help="trial-watch/cleanup-trial: supervisor systemd unit name")

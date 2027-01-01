@@ -4737,6 +4737,194 @@ class TrialCrashAndBindingSafety(unittest.TestCase):
             st, _ = up._check_trial_journal_amp_fault("speakerguardd-v2.service", 1700000000)
         self.assertEqual(st, "journal_unreadable")
 
+        # Journal cursor (`--after-cursor=`) preferred over `--since=` (immune to wall-clock step-back).
+        cur = "s=1234;i=9;b=abcd;m=55;t=66;x=77"
+        seen_cur = []
+        def fake_cur_run(cmd, **kw):
+            seen_cur.append(list(cmd))
+            if cmd[:2] == ["journalctl", "--sync"]:
+                return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+            if "--show-cursor" in cmd:
+                return types.SimpleNamespace(returncode=0, stdout=f"-- No entries --\n-- cursor: {cur}\n", stderr="")
+            return types.SimpleNamespace(returncode=0, stdout="amp fault, protection withdrawn until restart: OverTemp\n", stderr="")
+        with mock.patch.object(up, "run", fake_cur_run):
+            self.assertEqual(up._capture_journal_cursor(), cur)
+            seen_cur.clear()
+            st, _ = up._check_trial_journal_amp_fault("speakerguardd-v2.service", 1700000000, cursor=cur)
+        self.assertEqual(st, "amp_fault")
+        self.assertEqual(seen_cur[0], ["journalctl", "--sync"])
+        self.assertIn(f"--after-cursor={cur}", seen_cur[1])
+        self.assertFalse(any(arg.startswith("--since=") for arg in seen_cur[1]), seen_cur[1])
+
+    def test_base_exception_after_amp_fault_latches_and_never_restarts_verified(self):
+        """REVIEW10 01:06 Fault 2 + Small (b) (S5 E4 & S6a E4):
+        - KeyboardInterrupt (Ctrl-C), TimeoutExpired, or OSError during the live
+          check (S5) or pre-commit write_interface (S6a) after an amp fault MUST
+          latch /run/amp-fault and stop+deactivate v2, NEVER restarting verified
+          tuning.
+        - Same BaseException with unreadable journal latches 'possible' wording.
+        - Same BaseException with clean journal still restores verified tuning."""
+        import contextlib
+        import json
+        import subprocess
+        import tempfile
+        import types
+        from unittest import mock
+        from aurora_speaker_upgrade import upgrade as up
+
+        board, unit_id = "j773g", "c" * 64
+        old_b = {
+            up.audio_tuning.MANIFEST: json.dumps({"board": board, "unit_id": unit_id, "aid": "AID36", "tag": "OLD"}).encode(),
+            "tuning.bin": b"old-verified",
+        }
+        new_b = {
+            up.audio_tuning.MANIFEST: json.dumps({"board": board, "unit_id": unit_id, "aid": "AID36", "tag": "NEW"}).encode(),
+            "tuning.bin": b"new-candidate",
+        }
+
+        def run_case(exc, *, stage="live", log_mode="amp_fault"):
+            with tempfile.TemporaryDirectory() as root:
+                st = up.Store(os.path.join(root, "store"))
+                old_dir = st.ensure_bundle(old_b)
+                up.write_interface(st.interface, board, unit_id, bundle_path=old_dir)
+                st.save({"switched": True, "bundle": old_dir, "digest": up.digest(old_b)})
+
+                class FakeId:
+                    def __init__(self, adt=None): pass
+                    def matches_dt(self): return True
+                FakeId.board, FakeId.unit, FakeId.acoustic = board, unit_id, 36
+
+                a = types.SimpleNamespace(
+                    store=st.root, adt=None, at_boot=False, force=True, no_switch=False,
+                    ipsw=None, scratch=os.path.join(root, "scratch"), chosen="", installer_dirs=[],
+                    seat_pending=os.path.join(root, "seat-pending"),
+                    trial_setting=os.path.join(root, "trial"),
+                    prepare_lock=os.path.join(root, "prepare.lock"),
+                    notice=os.path.join(root, "motd"), desktop_notice=os.path.join(root, "dn"),
+                )
+                sc_calls = []
+                deact = []
+
+                def fake_sc(*cmd):
+                    sc_calls.append(cmd)
+                    return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+                def fake_v2_log(u):
+                    if log_mode == "amp_fault":
+                        return "amp fault, protection withdrawn until restart"
+                    if log_mode == "unreadable":
+                        raise OSError("journal offline")
+                    return "Started\n"
+
+                def raise_exc(*_a, **_kw):
+                    raise exc
+
+                patches = {
+                    "LOCK": os.path.join(root, "run.lock"),
+                    "STATE_V2": os.path.join(root, "sgv2"),
+                    "PROVISION_CONF": os.path.join(root, "provision.conf"),
+                    "V2_CONF": os.path.join(root, "v2.conf"),
+                    "wait_interface_mode": lambda x: ("v2-only", "0"),
+                    "interface_mode": lambda: ("v2-only", "0"),
+                    "card_identity": lambda c: "AppleJ773g",
+                    "collect_key": lambda i, a: "ck",
+                    "stored_tuning": lambda *x: None,
+                    "acquire_waiting": lambda i, a, x: (new_b, {"source": "ipsw", "macos_build": "26B200", "aid": "AID36"}),
+                    "same_speaker_card": lambda *x: None,
+                    "provision": lambda s, a: None,
+                    "selfcheck": lambda a, m, **k: True,
+                    "selfcheck_live": raise_exc if stage == "live" else (lambda a: True),
+                    "systemctl": fake_sc,
+                    "starts_at_boot": lambda u: True,
+                    "v2_unit": lambda: "speakerguardd-v2.service",
+                    "v2_log": fake_v2_log,
+                    "wait_v2": lambda p: True,
+                    "graph_deactivate": lambda: deact.append(True),
+                    "say": lambda m: None,
+                    "boot_allowed": lambda x: True,
+                    "seat0_session": lambda: ("1", "alice", "user"),
+                    "seat0_host": lambda: "alice",
+                    "graph_dir_of": lambda a: os.path.join(root, "graph"),
+                    "run_dir_of": lambda a: os.path.join(root, "r"),
+                    "switch_failed": lambda *x: None,
+                }
+                if stage == "commit":
+                    patches["write_interface"] = raise_exc
+                with contextlib.ExitStack() as es:
+                    for k, v in patches.items():
+                        es.enter_context(mock.patch.object(up, k, v))
+                    es.enter_context(mock.patch.object(up.collect, "Identity", FakeId))
+                    with up.locked():
+                        with self.assertRaises(type(exc)):
+                            up._cmd_run(a)
+                restarts = [c for c in sc_calls if c and c[0] == "restart"]
+                stops = [c for c in sc_calls if c and c[0] == "stop"]
+                af_path = up.amp_fault_path(a=a)
+                blocked, why = up.amp_fault_blocked(a)
+                return {
+                    "restarts": restarts, "stops": stops, "deact": deact,
+                    "trial_exists": os.path.exists(a.trial_setting),
+                    "af_exists": os.path.exists(af_path),
+                    "old_intact": old_dir in open(st.interface).read(),
+                    "blocked": blocked, "why": why,
+                }
+
+        # 1. S5: Ctrl-C, TimeoutExpired, OSError after amp fault -> 1 restart, 1 stop, marker confirmed!
+        for exc in (KeyboardInterrupt(), subprocess.TimeoutExpired("x", 1), OSError(5, "io")):
+            res = run_case(exc, stage="live", log_mode="amp_fault")
+            self.assertEqual(len(res["restarts"]), 1, (exc, res))
+            self.assertEqual(res["stops"], [("stop", "speakerguardd-v2.service")], (exc, res))
+            self.assertEqual(res["deact"], [True], (exc, res))
+            self.assertFalse(res["trial_exists"], exc)
+            self.assertTrue(res["af_exists"], exc)
+            self.assertTrue(res["old_intact"], exc)
+            self.assertTrue(res["blocked"], exc)
+            self.assertIn("hardware amplifier fault latched", res["why"])
+            self.assertNotIn("possible", res["why"])
+
+        # 2. S5: Ctrl-C with unreadable journal -> latches 'possible' amp-fault and stays OFF!
+        res_u = run_case(KeyboardInterrupt(), stage="live", log_mode="unreadable")
+        self.assertEqual(len(res_u["restarts"]), 1, res_u)
+        self.assertEqual(res_u["stops"], [("stop", "speakerguardd-v2.service")], res_u)
+        self.assertTrue(res_u["af_exists"])
+        self.assertTrue(res_u["blocked"])
+        self.assertIn("possible hardware amplifier fault latched", res_u["why"])
+
+        # 3. S5: Ctrl-C with clean journal -> restores verified tuning (2 restarts, 0 stops, no marker).
+        res_c = run_case(KeyboardInterrupt(), stage="live", log_mode="clean")
+        self.assertEqual(len(res_c["restarts"]), 2, res_c)
+        self.assertEqual(res_c["stops"], [], res_c)
+        self.assertFalse(res_c["af_exists"])
+        self.assertFalse(res_c["blocked"])
+
+        # 4. S6a: pre-commit write_interface OSError after amp fault -> latches and stays OFF!
+        res_s6a = run_case(OSError(5, "io"), stage="commit", log_mode="amp_fault")
+        self.assertEqual(len(res_s6a["restarts"]), 1, res_s6a)
+        self.assertEqual(res_s6a["stops"], [("stop", "speakerguardd-v2.service")], res_s6a)
+        self.assertTrue(res_s6a["af_exists"])
+        self.assertTrue(res_s6a["old_intact"])
+        self.assertTrue(res_s6a["blocked"])
+
+    def test_locked_raises_retry_if_cleanup_trial_cannot_stop_v2(self):
+        """S7 E6/S8 E6: if cleanup-trial exits non-zero (failed stop),
+        _teardown_dead_trial_already_locked refuses to proceed (raises Retry)."""
+        import tempfile
+        import types
+        from unittest import mock
+        from aurora_speaker_upgrade import upgrade as up
+
+        with tempfile.TemporaryDirectory() as root:
+            trial = os.path.join(root, "trial")
+            with open(trial, "w") as f:
+                f.write("interface=v2\n")
+            with mock.patch.object(up, "tool", lambda name: "/usr/libexec/speakerguardd/speakerguardd-gate"), \
+                 mock.patch.object(os.path, "isdir", lambda p: True), \
+                 mock.patch.object(up, "interface_mode", lambda: ("v2-only", "0")), \
+                 mock.patch.object(up, "v2_unit", lambda: "speakerguardd-v2.service"), \
+                 mock.patch.object(up, "run", lambda *a, **kw: types.SimpleNamespace(returncode=1, stdout="", stderr="still running")):
+                with self.assertRaises(up.Retry):
+                    up._teardown_dead_trial_already_locked(trial, store_dir=root)
+
     def test_prep_watcher_arm_failure_unlinks_trial_before_provision(self):
         """S3a E8: if arming the -prep watcher fails on a live systemd host,
         /run/trial is unlinked and Refused is raised before provision runs."""

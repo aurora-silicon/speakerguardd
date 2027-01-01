@@ -1080,21 +1080,46 @@ def amp_fault_blocked(a=None, trial_path=None, *, boot_id_path=None):
     if not cur_bid:
         return True, f"cannot read kernel boot_id while {af_path} exists; speakers stay muted until the next start"
     if marker_bid == cur_bid:
-        return True, f"hardware amplifier fault latched in this boot ({af_path}); speakers stay muted until the next start"
+        if kv.get("amp_fault") == "confirmed":
+            return True, f"hardware amplifier fault latched in this boot ({af_path}); speakers stay muted until the next start"
+        return True, f"possible hardware amplifier fault latched in this boot ({af_path}); speakers stay muted until the next start"
     return False, ""
 
 
-def latch_amp_fault(trial_path=None, a=None):
+def _append_amp_fault_kind(af_path, kind):
+    """Best-effort append of `amp_fault=<confirmed|possible>` after atomic
+    rename(trial -> amp-fault). Ignored on ENOSPC/EIO so the already-latched
+    marker is never disturbed."""
+    try:
+        fd = os.open(af_path, os.O_RDWR | os.O_APPEND | os.O_CLOEXEC | os.O_NOFOLLOW)
+        try:
+            prefix = b""
+            st = os.fstat(fd)
+            if st.st_size > 0 and os.pread(fd, 1, st.st_size - 1) != b"\n":
+                prefix = b"\n"
+            os.write(fd, prefix + f"amp_fault={kind}\n".encode("utf-8"))
+            with contextlib.suppress(OSError):
+                os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def latch_amp_fault(trial_path=None, a=None, *, possible=False):
     """Latch the ephemeral /run amp-fault marker BEFORE stopping v2 or clearing
     the trial. Atomically renames `/run/.../trial` -> `/run/.../amp-fault` in
     the same directory (single step, needs no extra space, already carries
-    boot_id, wiped on reboot). Falls back to writing `amp-fault` directly only
-    when `trial_path` does not exist. Never swallows errors; if rename fails,
-    leaves `trial_path` in place (refused as a dead trial) and raises."""
+    boot_id, wiped on reboot), then best-effort tags `amp_fault=confirmed|possible`.
+    Falls back to writing `amp-fault` directly only when `trial_path` does not
+    exist. Never swallows rename errors; if rename fails, leaves `trial_path` in
+    place (refused as a dead trial) and raises."""
     tp = trial_path or (trial_setting_path(a) if a is not None else None)
     af_path = amp_fault_path(a=a, trial_path=tp)
+    kind = "possible" if possible else "confirmed"
     if tp and os.path.lexists(tp):
         os.replace(tp, af_path)
+        _append_amp_fault_kind(af_path, kind)
         try:
             _fsync_dir(os.path.dirname(af_path))
         except OSError as e:
@@ -1103,11 +1128,14 @@ def latch_amp_fault(trial_path=None, a=None):
     bid = boot_id()
     if not bid:
         raise OSError("cannot read kernel boot_id to write amp-fault marker")
-    write_atomic_root(af_path, f"boot_id={bid}\n", mode=0o600, dir_mode=0o700, ignore_dir_fsync_error=True)
+    write_atomic_root(
+        af_path, f"boot_id={bid}\namp_fault={kind}\n",
+        mode=0o600, dir_mode=0o700, ignore_dir_fsync_error=True,
+    )
     return af_path
 
 
-def write_trial(a, board, unit_id, bundle_path=None, *, trial_id=None, started_at=None):
+def write_trial(a, board, unit_id, bundle_path=None, *, trial_id=None, started_at=None, journal_cursor=None):
     if not board or not unit_id:
         raise Refused("cannot start speaker trial without board and unit identity")
     bid = boot_id()
@@ -1132,6 +1160,8 @@ def write_trial(a, board, unit_id, bundle_path=None, *, trial_id=None, started_a
         lines.append(f"bundle={bundle_path}")
     if started_at is not None:
         lines.append(f"started_at={int(started_at)}")
+    if journal_cursor:
+        lines.append(f"journal_cursor={journal_cursor}")
     write_atomic_root(path, "\n".join(lines) + "\n", mode=0o600, dir_mode=0o700)
     return path
 
@@ -1213,15 +1243,18 @@ def _arm_prep_watcher(a, board, unit_id, trial_path, bundle_path, mode):
     return True
 
 
-def _mark_trial_started(trial_path, started_at):
-    """Atomically record `started_at=<epoch_s>` in `/run/trial` right before
-    restarting speakerguardd-v2 so trial-watch and journal checks know the
-    exact trial window across any mid-trial v2 restart or sleep/wake."""
+def _mark_trial_started(trial_path, started_at, cursor=""):
+    """Atomically record `started_at=<epoch_s>` (and `journal_cursor=<cur>`) in
+    `/run/trial` right before restarting speakerguardd-v2 so trial-watch and
+    journal checks know the exact trial window across any mid-trial v2 restart,
+    sleep/wake, or wall-clock step-back."""
     kv = _read_trial_kv(trial_path)
     if not kv:
         return
     kv["started_at"] = str(int(started_at))
-    order = ("interface", "board", "unit", "boot_id", "pid", "start_time", "trial_id", "bundle", "started_at")
+    if cursor:
+        kv["journal_cursor"] = str(cursor)
+    order = ("interface", "board", "unit", "boot_id", "pid", "start_time", "trial_id", "bundle", "started_at", "journal_cursor")
     lines = [f"{k}={kv[k]}" for k in order if k in kv]
     for k, v in kv.items():
         if k not in order:
@@ -2531,20 +2564,52 @@ def older_stop():
         systemctl("stop", u)
 
 
-def v2_log(unit, since_epoch=None):
-    """The log of `unit`: when `since_epoch` is given, syncs the journal and
-    reads ALL starts of `unit` since `since_epoch` (floored by 1 s) so a mid-
-    trial restart or sleep+wake cannot hide an amp fault from an earlier start.
-    Without `since_epoch`, reads the current InvocationID."""
-    if since_epoch is not None:
+_CURSOR_RE = re.compile(r"^[A-Za-z0-9_=;:,./+-]+$")
+
+
+def _capture_journal_cursor():
+    """Capture the current boot journal cursor right before restarting
+    speakerguardd-v2 so post-trial amp-fault queries use `--after-cursor`
+    (immune to wall-clock adjustments backwards during the trial). Returns ''
+    if unavailable or when `v2_log` is mocked in tests."""
+    if v2_log is not _REAL_V2_LOG:
+        return ""
+    try:
+        rs = run(["journalctl", "--sync"], timeout=5)
+        if rs.returncode != 0:
+            return ""
+        rq = run(["journalctl", "-b", "-n", "0", "--show-cursor", "--no-pager"], timeout=5)
+        if rq.returncode != 0:
+            return ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    for line in reversed((rq.stdout or "").splitlines()):
+        s = line.strip()
+        if s.startswith("-- cursor: "):
+            cur = s[len("-- cursor: "):].strip()
+            if cur and _CURSOR_RE.match(cur):
+                return cur
+    return ""
+
+
+def v2_log(unit, since_epoch=None, *, cursor=""):
+    """The log of `unit`: when `cursor` is given, syncs the journal and reads
+    ALL starts of `unit` via `--after-cursor=<cursor>` (immune to wall-clock
+    step-back). When only `since_epoch` is given, syncs and uses
+    `--since=@<since>`. Without either, reads the current InvocationID."""
+    cur = (cursor or "").strip()
+    if cur or since_epoch is not None:
+        if cur and not _CURSOR_RE.match(cur):
+            raise OSError("invalid journal cursor")
         rs = run(["journalctl", "--sync"], timeout=5)
         if rs.returncode != 0:
             raise OSError(f"journalctl --sync exited {rs.returncode}")
-        since = max(0, int(since_epoch) - 1)
-        rq = run(
-            ["journalctl", "-b", "-u", unit, f"--since=@{since}", "--no-pager", "-o", "cat"],
-            timeout=10,
-        )
+        if cur:
+            qcmd = ["journalctl", "-b", "-u", unit, f"--after-cursor={cur}", "--no-pager", "-o", "cat"]
+        else:
+            since = max(0, int(since_epoch) - 1)
+            qcmd = ["journalctl", "-b", "-u", unit, f"--since=@{since}", "--no-pager", "-o", "cat"]
+        rq = run(qcmd, timeout=10)
         if rq.returncode != 0:
             raise OSError(f"journalctl query for {unit} exited {rq.returncode}")
         return rq.stdout or ""
@@ -2557,8 +2622,9 @@ def v2_log(unit, since_epoch=None):
 _REAL_V2_LOG = v2_log
 
 
-def _check_trial_journal_amp_fault(unit, since_epoch):
-    """Fail-closed journal check after a failed live trial.
+def _check_trial_journal_amp_fault(unit, since_epoch=None, *, cursor=""):
+    """Fail-closed journal check after a failed or interrupted live trial.
+    Prefers `--after-cursor=<cursor>` over wall-clock `--since`.
     Returns ('amp_fault', reason), ('journal_unreadable', reason), or ('clean', '')."""
     if v2_log is not _REAL_V2_LOG:
         try:
@@ -2568,10 +2634,11 @@ def _check_trial_journal_amp_fault(unit, since_epoch):
         if amp_fault(text or ""):
             return "amp_fault", AMP_FAULT
         return "clean", ""
-    if since_epoch is None:
-        return "journal_unreadable", "missing trial start timestamp for journal check; failing closed for this boot"
+    cur = (cursor or "").strip()
+    if not cur and since_epoch is None:
+        return "journal_unreadable", "missing trial journal cursor/timestamp for journal check; failing closed for this boot"
     try:
-        text = v2_log(unit, since_epoch=since_epoch)
+        text = v2_log(unit, since_epoch=since_epoch, cursor=cur)
     except (OSError, subprocess.SubprocessError) as e:
         return "journal_unreadable", f"journal sync/query failed ({e}); failing closed for this boot"
     if amp_fault(text):
@@ -2585,7 +2652,7 @@ def amp_fault(log):
     return re.search(r"^amp fault, protection withdrawn until restart", log, re.M) is not None
 
 
-def wait_v2(played, wait=GRANT_WAIT_S, since_epoch=None):
+def wait_v2(played, wait=GRANT_WAIT_S, since_epoch=None, *, cursor=""):
     """v2 runs and, once something played, its log says it had the speakers.
     An idle v2 may say nothing, and the kernel also logs the self-check's own
     grant. After a hard amp fault v2 keeps running but gives the speakers up
@@ -2597,8 +2664,8 @@ def wait_v2(played, wait=GRANT_WAIT_S, since_epoch=None):
             if not played:
                 return True
             try:
-                log_text = (v2_log(unit, since_epoch=since_epoch)
-                            if (v2_log is _REAL_V2_LOG and since_epoch is not None)
+                log_text = (v2_log(unit, since_epoch=since_epoch, cursor=cursor)
+                            if (v2_log is _REAL_V2_LOG and (cursor or since_epoch is not None))
                             else v2_log(unit))
             except (OSError, subprocess.SubprocessError):
                 log_text = ""
@@ -2634,7 +2701,7 @@ def _teardown_dead_trial_already_locked(trial_path, store_dir=None):
     if gate and systemctl is _REAL_SYSTEMCTL and os.path.isdir("/run/systemd/system"):
         mode, _ = interface_mode()
         kiface = "dual" if mode == "dual" else ("v2" if mode == "v2-only" else "")
-        run([
+        r = run([
             gate, "cleanup-trial",
             "--already-locked",
             "--setting", os.path.join(store_dir or STORE, "interface"),
@@ -2645,6 +2712,11 @@ def _teardown_dead_trial_already_locked(trial_path, store_dir=None):
             "--conf", V2_CONF,
             "--kernel-iface", kiface,
         ], timeout=60)
+        if r.returncode != 0:
+            raise Retry(
+                f"could not finish cleaning up previous speaker trial (cleanup-trial exited {r.returncode}): "
+                "try again"
+            )
         return has_trial
     return clear_trial(path=trial_path)
 
@@ -3328,13 +3400,14 @@ def _cmd_run(a):
             if retrying_loop:
                 continue
             trial_started_at = int(time.time())
+            trial_cursor = _capture_journal_cursor()
             try:
-                _mark_trial_started(trial_path, trial_started_at)
+                _mark_trial_started(trial_path, trial_started_at, cursor=trial_cursor)
                 systemctl("daemon-reload")
                 systemctl("reset-failed", v2_unit())
                 r = systemctl("restart", v2_unit())
                 # The pilots first: with nothing playing v2 has nothing to grant.
-                ok_idle = (wait_v2(False, since_epoch=trial_started_at)
+                ok_idle = (wait_v2(False, since_epoch=trial_started_at, cursor=trial_cursor)
                            if wait_v2 is _REAL_WAIT_V2 else wait_v2(False))
                 if r.returncode != 0 or not ok_idle:
                     raise Refused(f"speakerguardd v2 did not take the speakers within {GRANT_WAIT_S} s: {NO_SWITCH}")
@@ -3342,22 +3415,26 @@ def _cmd_run(a):
                 if live_owed:
                     with _watching_seat(seat):
                         live_played = selfcheck_live(a)
-                ok_live = (wait_v2(live_played, since_epoch=trial_started_at)
+                ok_live = (wait_v2(live_played, since_epoch=trial_started_at, cursor=trial_cursor)
                            if wait_v2 is _REAL_WAIT_V2 else wait_v2(live_played))
                 if not ok_live:
                     raise Refused(f"speakerguardd v2 did not take the speakers within {GRANT_WAIT_S} s: {NO_SWITCH}")
                 break
             except (Refused, Retry) as failed:
                 # A fault under the pilots also fails the live check, as a stalled
-                # graph for example: sync and read ALL v2 starts since trial start.
-                # Journal error, timeout, or empty output fails closed = OFF for this boot.
+                # graph for example: sync and read ALL v2 starts after the trial
+                # cursor (immune to clock step-back). Journal error, timeout, or
+                # empty output fails closed = OFF for this boot.
                 e = failed
-                j_state, j_why = _check_trial_journal_amp_fault(v2_unit(), trial_started_at)
+                j_state, j_why = _check_trial_journal_amp_fault(
+                    v2_unit(), trial_started_at, cursor=trial_cursor,
+                )
                 if j_state == "amp_fault":
                     e = AmpFault(AMP_FAULT)
                 elif j_state == "journal_unreadable":
                     say(j_why)
                 latch_fault = isinstance(e, AmpFault) or (j_state == "journal_unreadable")
+                latch_possible = latch_fault and not isinstance(e, AmpFault)
                 retrying_seat = (
                     attempt == 0 and getattr(a, "at_boot", False)
                     and not latch_fault
@@ -3372,6 +3449,7 @@ def _cmd_run(a):
                         trial_path=trial_path,
                         keep_verified=was_verified and not latch_fault,
                         amp_fault=latch_fault,
+                        amp_fault_possible=latch_possible,
                     )
                 if retrying_seat:
                     say("seat0 changed during the live check; repeating immediately in the new session")
@@ -3384,10 +3462,30 @@ def _cmd_run(a):
                         unsteady_notice(a, mode, e)
                     raise e
             except BaseException:
+                # Ctrl-C, a timeout or an I/O error can follow an amp fault too:
+                # inspect the trial journal fail-closed before ever restarting
+                # verified tuning.
+                latch_fault = True
+                latch_possible = True
+                try:
+                    j_state, j_why = _check_trial_journal_amp_fault(
+                        v2_unit(), trial_started_at, cursor=trial_cursor,
+                    )
+                    latch_fault = (j_state != "clean")
+                    latch_possible = (j_state != "amp_fault")
+                    if j_state == "journal_unreadable":
+                        say(j_why)
+                except Exception as je:
+                    say(f"journal check failed during interrupt rollback ({je}); failing closed for this boot")
+                    latch_fault = True
+                    latch_possible = True
                 with prepare_locked(a):
                     need_v2_restart = back_to_floor(
                         store, state, mode, card, restart_v2=False,
-                        trial_path=trial_path, keep_verified=was_verified,
+                        trial_path=trial_path,
+                        keep_verified=was_verified and not latch_fault,
+                        amp_fault=latch_fault,
+                        amp_fault_possible=latch_possible,
                     )
                 if need_v2_restart:
                     with contextlib.suppress(Exception):
@@ -3402,10 +3500,27 @@ def _cmd_run(a):
         try:
             write_interface(store.interface, board, unit_id, bundle_path=trial_bundle)
         except BaseException:
+            latch_fault = True
+            latch_possible = True
+            try:
+                j_state, j_why = _check_trial_journal_amp_fault(
+                    v2_unit(), trial_started_at, cursor=trial_cursor,
+                )
+                latch_fault = (j_state != "clean")
+                latch_possible = (j_state != "amp_fault")
+                if j_state == "journal_unreadable":
+                    say(j_why)
+            except Exception as je:
+                say(f"journal check failed during pre-commit rollback ({je}); failing closed for this boot")
+                latch_fault = True
+                latch_possible = True
             with prepare_locked(a):
                 need_v2_restart = back_to_floor(
                     store, state, mode, card, restart_v2=False,
-                    trial_path=trial_path, keep_verified=was_verified,
+                    trial_path=trial_path,
+                    keep_verified=was_verified and not latch_fault,
+                    amp_fault=latch_fault,
+                    amp_fault_possible=latch_possible,
                 )
             if need_v2_restart:
                 with contextlib.suppress(Exception):
@@ -3596,7 +3711,8 @@ def v2_owns_speakers(mode, card, *, include_activating=False):
     return mode != "dual" or interface_get(card) == IF_V2
 
 
-def back_to_floor(store, state, mode, card, *, restart_v2=True, trial_path=None, keep_verified=False, amp_fault=False):
+def back_to_floor(store, state, mode, card, *, restart_v2=True, trial_path=None, keep_verified=False,
+                  amp_fault=False, amp_fault_possible=False):
     """A trial that did not pass: remove only the ephemeral `/run` trial file
     (persistent `store.interface`, `provision.conf`, `store.bundle`, and
     `state.json` were never touched during the trial). No older speaker daemon
@@ -3621,7 +3737,7 @@ def back_to_floor(store, state, mode, card, *, restart_v2=True, trial_path=None,
         # place (refused as dead trial), stop v2 + deactivate, and re-raise.
         latch_err = None
         try:
-            latch_amp_fault(trial_path=trial_path)
+            latch_amp_fault(trial_path=trial_path, possible=amp_fault_possible)
         except OSError as e:
             latch_err = e
             say(f"error: failed to latch amp-fault marker ({e}); stopping v2 fail-closed and keeping speakers off")

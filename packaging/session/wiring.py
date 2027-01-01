@@ -1475,7 +1475,9 @@ def amp_fault_state(trial_path=None, *, marker_path=None, boot_id_path=None):
     if not cur_bid:
         return "unreadable", f"cannot read kernel boot_id while {af_path} exists; failing closed until next start"
     if marker_bid == cur_bid:
-        return "active", f"hardware amplifier fault latched in this boot ({af_path}); speakers stay off until the next start"
+        if kv.get("amp_fault") == "confirmed":
+            return "active", f"hardware amplifier fault latched in this boot ({af_path}); speakers stay off until the next start"
+        return "active", f"possible hardware amplifier fault latched in this boot ({af_path}); speakers stay off until the next start"
     return "clear", ""
 
 
@@ -1549,37 +1551,81 @@ def uncommitted_upgrade_bundle(tuning_path, setting_path, board, unit, *, state_
 
 
 AMP_FAULT_RE = re.compile(r"^amp fault, protection withdrawn until restart", re.M)
+_CURSOR_RE = re.compile(r"^[A-Za-z0-9_=;:,./+-]+$")
 
 
-def v2_journal_amp_fault(unit, since_epoch, *, runner=None, sync_timeout=5, query_timeout=10):
-    """Fail-closed journal check for amplifier faults across ALL starts of
-    `unit` since `since_epoch` (epoch seconds, floored by 1 s for timestamp
-    granularity). Runs `journalctl --sync` first.
-    Returns (blocked: bool, reason: str): True if an amp fault was logged OR if
-    journal sync/query failed, timed out, or returned zero entries for `unit`."""
+def capture_journal_cursor(*, runner=None, sync_timeout=5, query_timeout=5):
+    """Capture the current boot journal cursor right before restarting the
+    supervisor so later amp-fault queries use `--after-cursor` (immune to
+    wall-clock adjustments backwards during the trial). Returns '' if
+    unavailable."""
     run_fn = runner or subprocess.run
-    since = max(0, int(since_epoch) - 1)
+    try:
+        rs = run_fn(["journalctl", "--sync"], capture_output=True, text=True, timeout=sync_timeout)
+        if rs.returncode != 0:
+            return ""
+        rq = run_fn(["journalctl", "-b", "-n", "0", "--show-cursor", "--no-pager"],
+                    capture_output=True, text=True, timeout=query_timeout)
+        if rq.returncode != 0:
+            return ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    for line in reversed((rq.stdout or "").splitlines()):
+        s = line.strip()
+        if s.startswith("-- cursor: "):
+            cur = s[len("-- cursor: "):].strip()
+            if cur and _CURSOR_RE.match(cur):
+                return cur
+    return ""
+
+
+def v2_journal_amp_fault_state(unit, since_epoch=None, *, cursor="", runner=None, sync_timeout=5, query_timeout=10):
+    """Fail-closed journal check for amplifier faults across ALL starts of
+    `unit` during a trial. Prefers `--after-cursor=<cursor>` (immune to wall-
+    clock step-back), falling back to `--since=@<since>` when no cursor was
+    recorded. Runs `journalctl --sync` first.
+    Returns ('amp_fault', reason), ('journal_unreadable', reason), or ('clean', '')."""
+    run_fn = runner or subprocess.run
+    cur = (cursor or "").strip()
+    if cur and not _CURSOR_RE.match(cur):
+        return "journal_unreadable", f"invalid journal cursor for {unit}; failing closed for this boot"
+    if not cur and since_epoch is None:
+        return "journal_unreadable", f"missing journal cursor/timestamp for {unit}; failing closed for this boot"
     try:
         rs = run_fn(["journalctl", "--sync"], capture_output=True, text=True, timeout=sync_timeout)
     except (OSError, subprocess.SubprocessError) as e:
-        return True, f"journalctl --sync failed ({e}); failing closed for this boot"
+        return "journal_unreadable", f"journalctl --sync failed ({e}); failing closed for this boot"
     if rs.returncode != 0:
-        return True, f"journalctl --sync exited {rs.returncode}; failing closed for this boot"
+        return "journal_unreadable", f"journalctl --sync exited {rs.returncode}; failing closed for this boot"
+    if cur:
+        qcmd = ["journalctl", "-b", "-u", unit, f"--after-cursor={cur}", "--no-pager", "-o", "cat"]
+        where = "after trial cursor"
+    else:
+        since = max(0, int(since_epoch) - 1)
+        qcmd = ["journalctl", "-b", "-u", unit, f"--since=@{since}", "--no-pager", "-o", "cat"]
+        where = f"since @{since}"
     try:
-        rq = run_fn(
-            ["journalctl", "-b", "-u", unit, f"--since=@{since}", "--no-pager", "-o", "cat"],
-            capture_output=True, text=True, timeout=query_timeout,
-        )
+        rq = run_fn(qcmd, capture_output=True, text=True, timeout=query_timeout)
     except (OSError, subprocess.SubprocessError) as e:
-        return True, f"journalctl query for {unit} failed ({e}); failing closed for this boot"
+        return "journal_unreadable", f"journalctl query for {unit} failed ({e}); failing closed for this boot"
     if rq.returncode != 0:
-        return True, f"journalctl query for {unit} exited {rq.returncode}; failing closed for this boot"
+        return "journal_unreadable", f"journalctl query for {unit} exited {rq.returncode}; failing closed for this boot"
     out = rq.stdout or ""
     if AMP_FAULT_RE.search(out):
-        return True, f"amplifier fault logged for {unit} since @{since}"
+        return "amp_fault", f"amplifier fault logged for {unit} {where}"
     if not out.strip():
-        return True, f"journal has no entries for {unit} since @{since}; failing closed for this boot"
-    return False, ""
+        return "journal_unreadable", f"journal has no entries for {unit} {where}; failing closed for this boot"
+    return "clean", ""
+
+
+def v2_journal_amp_fault(unit, since_epoch=None, *, cursor="", runner=None, sync_timeout=5, query_timeout=10):
+    """Fail-closed boolean wrapper around `v2_journal_amp_fault_state()`.
+    Returns (blocked: bool, reason: str)."""
+    st, why = v2_journal_amp_fault_state(
+        unit, since_epoch, cursor=cursor, runner=runner,
+        sync_timeout=sync_timeout, query_timeout=query_timeout,
+    )
+    return (st != "clean"), why
 
 
 def active_trial_info(board, unit, *, trial_path=None, lock_path=None, boot_id_path=None, proc_root="/proc"):
